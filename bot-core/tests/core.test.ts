@@ -115,7 +115,11 @@ test('plugin engine isolates crashing plugins', async () => {
       reply: async (t) => {
         replies.push(t);
       },
-      sendMedia: async () => undefined,
+      sendMedia: async (p) => ({
+        messageId: 'core-test-media-1',
+        confirmed: true,
+        targetJid: p.toJid ?? 'test@s.whatsapp.net',
+      }),
       react: async () => undefined,
       downloadMedia: async () => null,
       groupOps: {

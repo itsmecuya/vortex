@@ -1,10 +1,10 @@
-package com.vortex.core.runtime
+package wa.agent.cuya.runtime
 
 import android.content.Context
 import android.util.Log
 import com.caoccao.javet.interop.NodeRuntime
 import com.caoccao.javet.interop.V8Host
-import com.vortex.core.security.KeystoreVault
+import wa.agent.cuya.security.KeystoreVault
 import java.io.File
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean

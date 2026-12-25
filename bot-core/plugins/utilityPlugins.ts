@@ -101,7 +101,28 @@ export function createUtilityPlugins(db: VortexDatabase): VortexPlugin[] {
         permission: 'sudo',
         handler: async (ctx) => {
           const toOwner = ctx.args[0]?.toLowerCase() === 'me';
-          const target = toOwner ? (ctx.getOwnerJid()?.replace(/:\d+/, '') ?? ctx.chatId) : ctx.chatId;
+          let target = ctx.chatId;
+          if (toOwner) {
+            if (ctx.resolveViewOnceDestination) {
+              const dest = ctx.resolveViewOnceDestination();
+              if (!dest.jid) {
+                await ctx.reply(
+                  `[DESTINATION_UNRESOLVED] ${dest.error ?? 'Tujuan pengiriman View Once belum dikonfigurasi.'}`
+                );
+                return;
+              }
+              target = dest.jid;
+            } else {
+              const ownerJid = ctx.getOwnerJid()?.replace(/:\d+/, '') ?? null;
+              if (!ownerJid) {
+                await ctx.reply(
+                  '[DESTINATION_UNRESOLVED] Nomor Owner belum dikonfigurasi. Atur Owner Number atau pilih SELF_CHAT / CUSTOM_JID.'
+                );
+                return;
+              }
+              target = ownerJid;
+            }
+          }
 
           // Preferred upstream-parity path: vocache -> msgcache original -> stripped quote -> relayMessage fallback
           if (ctx.resolveViewOnceMedia) {
@@ -118,7 +139,7 @@ export function createUtilityPlugins(db: VortexDatabase): VortexPlugin[] {
                         : resolved.type === 'sticker'
                           ? 'sticker'
                           : 'image';
-                await ctx.sendMedia({
+                const sent = await ctx.sendMedia({
                   kind: sendKind,
                   buffer: resolved.buffer,
                   mimeType: resolved.mimeType,
@@ -127,8 +148,14 @@ export function createUtilityPlugins(db: VortexDatabase): VortexPlugin[] {
                   ptt: resolved.ptt,
                   toJid: target,
                 });
+                if (!sent?.confirmed || !sent.messageId) {
+                  await ctx.reply(
+                    `[DELIVERY_FAILED] Media ${resolved.type} gagal dikonfirmasi WhatsApp ke tujuan (${target}). ${sent?.error ?? 'Tidak ada message ID balasan dari server.'}`
+                  );
+                  return;
+                }
                 if (toOwner && target !== ctx.chatId) {
-                  await ctx.reply('Saved to your DM.');
+                  await ctx.reply(`Saved to your DM (id: ${sent.messageId.slice(0, 10)}).`);
                 }
                 return;
               }
@@ -141,9 +168,15 @@ export function createUtilityPlugins(db: VortexDatabase): VortexPlugin[] {
                 ctx.relayMediaCopy
               ) {
                 try {
-                  await ctx.relayMediaCopy(target, resolved.mediaKeyField, resolved.rawMediaNode);
+                  const relayed = await ctx.relayMediaCopy(target, resolved.mediaKeyField, resolved.rawMediaNode);
+                  if (!relayed?.confirmed || !relayed.messageId) {
+                    await ctx.reply(
+                      `[DELIVERY_FAILED] Relay copy ${resolved.type} gagal dikonfirmasi WhatsApp ke tujuan (${target}). ${relayed?.error ?? ''}`
+                    );
+                    return;
+                  }
                   if (toOwner && target !== ctx.chatId) {
-                    await ctx.reply('Saved to your DM.');
+                    await ctx.reply(`Saved to your DM (id: ${relayed.messageId.slice(0, 10)}).`);
                   }
                   return;
                 } catch (relayErr) {
@@ -210,15 +243,21 @@ export function createUtilityPlugins(db: VortexDatabase): VortexPlugin[] {
                   : downloaded.kind === 'STICKER'
                     ? 'sticker'
                     : 'image';
-          await ctx.sendMedia({
+          const sent = await ctx.sendMedia({
             kind: sendKind,
             buffer: downloaded.buffer,
             mimeType: downloaded.mimeType,
             ptt: downloaded.kind === 'VOICE_NOTE',
             toJid: target,
           });
+          if (!sent?.confirmed || !sent.messageId) {
+            await ctx.reply(
+              `[DELIVERY_FAILED] Media gagal dikonfirmasi WhatsApp ke tujuan (${target}). ${sent?.error ?? ''}`
+            );
+            return;
+          }
           if (toOwner && target !== ctx.chatId) {
-            await ctx.reply('Saved to your DM.');
+            await ctx.reply(`Saved to your DM (id: ${sent.messageId.slice(0, 10)}).`);
           }
         },
       },

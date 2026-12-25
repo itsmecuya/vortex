@@ -175,8 +175,8 @@ export function MediaPipelineView({
 
   const handleSyncExif = () => {
     onUpdateConfig({
-      stickerPack: packName.trim() || 'Vortex Core',
-      stickerAuthor: authorName.trim() || 'Vortex Android',
+      stickerPack: packName.trim() || 'WA AGENT',
+      stickerAuthor: authorName.trim() || 'WA AGENT',
     });
     setExifSaved(true);
     onLog('INFO', `Saved sticker EXIF metadata to bot config: "${packName}" / "${authorName}".`);

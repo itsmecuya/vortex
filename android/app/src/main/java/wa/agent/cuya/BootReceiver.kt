@@ -1,4 +1,4 @@
-package com.vortex.core
+package wa.agent.cuya
 
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -13,7 +13,7 @@ class BootReceiver : BroadcastReceiver() {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
         val prefs = context.getSharedPreferences("vortex_prefs", Context.MODE_PRIVATE)
         if (!prefs.getBoolean("auto_start_on_boot", false)) return
-        val serviceIntent = Intent(context, com.vortex.core.service.BotForegroundService::class.java)
+        val serviceIntent = Intent(context, wa.agent.cuya.service.BotForegroundService::class.java)
         context.startForegroundService(serviceIntent)
     }
 }

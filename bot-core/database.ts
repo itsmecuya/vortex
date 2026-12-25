@@ -5,6 +5,8 @@ import {
   DEFAULT_ACCOUNT_CONFIG,
   type AccountConfig,
   type AccountRecord,
+  type AutomationLog,
+  type AutomationRule,
   type ConversationSummary,
   type GroupPolicyRecord,
   type MessageKind,
@@ -13,6 +15,7 @@ import {
   type StickerBindingRecord,
   type StoredMedia,
   type StoredMessage,
+  type VaultItem,
 } from './types.ts';
 import { SecretVault, resolveSafeSubpath } from './security.ts';
 
@@ -190,6 +193,65 @@ export class VortexDatabase {
             value TEXT NOT NULL,
             updated_at INTEGER NOT NULL
           );
+        `,
+      },
+      {
+        version: 2,
+        sql: `
+          CREATE TABLE IF NOT EXISTS automation_rules (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            scope TEXT NOT NULL DEFAULT 'all',
+            match_type TEXT NOT NULL DEFAULT 'contains',
+            keyword TEXT NOT NULL DEFAULT '',
+            sender_filter TEXT NOT NULL DEFAULT '',
+            time_start TEXT NOT NULL DEFAULT '',
+            time_end TEXT NOT NULL DEFAULT '',
+            response_text TEXT NOT NULL DEFAULT '',
+            else_response_text TEXT NOT NULL DEFAULT '',
+            cooldown_seconds INTEGER NOT NULL DEFAULT 30,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_automation_rules_account
+            ON automation_rules(account_id, enabled, created_at ASC);
+
+          CREATE TABLE IF NOT EXISTS automation_logs (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            rule_id TEXT NOT NULL,
+            rule_name TEXT NOT NULL,
+            chat_id TEXT NOT NULL,
+            sender_jid TEXT NOT NULL,
+            branch TEXT NOT NULL,
+            status TEXT NOT NULL,
+            detail TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_automation_logs_account
+            ON automation_logs(account_id, created_at DESC);
+
+          CREATE TABLE IF NOT EXISTS vault_items (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'note',
+            title TEXT NOT NULL,
+            content TEXT NOT NULL DEFAULT '',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            source_chat_id TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_vault_items_account
+            ON vault_items(account_id, category, updated_at DESC);
         `,
       },
     ];
@@ -1093,5 +1155,235 @@ export class VortexDatabase {
     const dbPath = resolveSafeSubpath(this.dataDir, 'vortex.sqlite');
     const sizeBytes = fs.existsSync(dbPath) ? fs.statSync(dbPath).size : 0;
     return { accounts, conversations, messages, mediaItems, sizeBytes };
+  }
+
+  // --- Automation Studio (Rules & Logs) ---
+
+  private mapAutomationRule(r: Record<string, unknown>): AutomationRule {
+    return {
+      id: String(r.id),
+      accountId: String(r.account_id),
+      name: String(r.name),
+      enabled: Number(r.enabled) === 1,
+      scope: (String(r.scope || 'all') as AutomationRule['scope']),
+      matchType: (String(r.match_type || 'contains') as AutomationRule['matchType']),
+      keyword: String(r.keyword || ''),
+      senderFilter: String(r.sender_filter || ''),
+      timeStart: String(r.time_start || ''),
+      timeEnd: String(r.time_end || ''),
+      responseText: String(r.response_text || ''),
+      elseResponseText: String(r.else_response_text || ''),
+      cooldownSeconds: Number(r.cooldown_seconds ?? 30),
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    };
+  }
+
+  listAutomationRules(accountId: string): AutomationRule[] {
+    const rows = this.db
+      .prepare('SELECT * FROM automation_rules WHERE account_id = ? ORDER BY created_at ASC')
+      .all(accountId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapAutomationRule(r));
+  }
+
+  createAutomationRule(
+    input: Omit<AutomationRule, 'createdAt' | 'updatedAt'>
+  ): AutomationRule {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO automation_rules (
+          id, account_id, name, enabled, scope, match_type, keyword, sender_filter,
+          time_start, time_end, response_text, else_response_text, cooldown_seconds, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.id,
+        input.accountId,
+        input.name.trim(),
+        input.enabled ? 1 : 0,
+        input.scope,
+        input.matchType,
+        input.keyword,
+        input.senderFilter,
+        input.timeStart,
+        input.timeEnd,
+        input.responseText,
+        input.elseResponseText,
+        Math.max(0, Math.floor(input.cooldownSeconds)),
+        now,
+        now
+      );
+    const row = this.db.prepare('SELECT * FROM automation_rules WHERE id = ?').get(input.id) as Record<string, unknown>;
+    return this.mapAutomationRule(row);
+  }
+
+  updateAutomationRule(
+    accountId: string,
+    ruleId: string,
+    patch: Partial<Omit<AutomationRule, 'id' | 'accountId' | 'createdAt' | 'updatedAt'>>
+  ): AutomationRule | null {
+    const curRow = this.db
+      .prepare('SELECT * FROM automation_rules WHERE account_id = ? AND id = ?')
+      .get(accountId, ruleId) as Record<string, unknown> | undefined;
+    if (!curRow) return null;
+    const cur = this.mapAutomationRule(curRow);
+    const next: AutomationRule = {
+      ...cur,
+      ...patch,
+      updatedAt: Date.now(),
+    };
+    this.db
+      .prepare(
+        `UPDATE automation_rules SET
+          name = ?, enabled = ?, scope = ?, match_type = ?, keyword = ?, sender_filter = ?,
+          time_start = ?, time_end = ?, response_text = ?, else_response_text = ?, cooldown_seconds = ?, updated_at = ?
+         WHERE account_id = ? AND id = ?`
+      )
+      .run(
+        next.name.trim(),
+        next.enabled ? 1 : 0,
+        next.scope,
+        next.matchType,
+        next.keyword,
+        next.senderFilter,
+        next.timeStart,
+        next.timeEnd,
+        next.responseText,
+        next.elseResponseText,
+        Math.max(0, Math.floor(next.cooldownSeconds)),
+        next.updatedAt,
+        accountId,
+        ruleId
+      );
+    return next;
+  }
+
+  deleteAutomationRule(accountId: string, ruleId: string): boolean {
+    const info = this.db
+      .prepare('DELETE FROM automation_rules WHERE account_id = ? AND id = ?')
+      .run(accountId, ruleId);
+    return Number(info.changes) > 0;
+  }
+
+  addAutomationLog(input: Omit<AutomationLog, 'createdAt'>): AutomationLog {
+    const createdAt = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO automation_logs (id, account_id, rule_id, rule_name, chat_id, sender_jid, branch, status, detail, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.id,
+        input.accountId,
+        input.ruleId,
+        input.ruleName,
+        input.chatId,
+        input.senderJid,
+        input.branch,
+        input.status,
+        input.detail.slice(0, 400),
+        createdAt
+      );
+    return { ...input, createdAt };
+  }
+
+  listAutomationLogs(accountId: string, limit = 100): AutomationLog[] {
+    const safeLimit = Math.max(1, Math.min(300, limit));
+    const rows = this.db
+      .prepare('SELECT * FROM automation_logs WHERE account_id = ? ORDER BY created_at DESC LIMIT ?')
+      .all(accountId, safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      accountId: String(r.account_id),
+      ruleId: String(r.rule_id),
+      ruleName: String(r.rule_name),
+      chatId: String(r.chat_id),
+      senderJid: String(r.sender_jid),
+      branch: String(r.branch) as AutomationLog['branch'],
+      status: String(r.status) as AutomationLog['status'],
+      detail: String(r.detail || ''),
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  // --- Personal Vault ---
+
+  private mapVaultItem(r: Record<string, unknown>): VaultItem {
+    let tags: string[] = [];
+    try {
+      const parsed = JSON.parse(String(r.tags_json || '[]'));
+      if (Array.isArray(parsed)) tags = parsed.map(String);
+    } catch {
+      tags = [];
+    }
+    return {
+      id: String(r.id),
+      accountId: String(r.account_id),
+      category: String(r.category || 'note') as VaultItem['category'],
+      title: String(r.title),
+      content: String(r.content || ''),
+      tags,
+      sourceChatId: r.source_chat_id ? String(r.source_chat_id) : null,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    };
+  }
+
+  listVaultItems(accountId: string, opts?: { category?: string; search?: string }): VaultItem[] {
+    const where: string[] = ['account_id = ?'];
+    const params: Array<string | number> = [accountId];
+    if (opts?.category && opts.category !== 'all') {
+      where.push('category = ?');
+      params.push(opts.category);
+    }
+    if (opts?.search?.trim()) {
+      const q = `%${opts.search.trim().toLowerCase()}%`;
+      where.push('(LOWER(title) LIKE ? OR LOWER(content) LIKE ? OR LOWER(tags_json) LIKE ?)');
+      params.push(q, q, q);
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM vault_items WHERE ${where.join(' AND ')} ORDER BY updated_at DESC`)
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapVaultItem(r));
+  }
+
+  upsertVaultItem(input: Omit<VaultItem, 'createdAt' | 'updatedAt'>): VaultItem {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO vault_items (id, account_id, category, title, content, tags_json, source_chat_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           category = excluded.category,
+           title = excluded.title,
+           content = excluded.content,
+           tags_json = excluded.tags_json,
+           source_chat_id = excluded.source_chat_id,
+           updated_at = excluded.updated_at
+         WHERE vault_items.account_id = excluded.account_id`
+      )
+      .run(
+        input.id,
+        input.accountId,
+        input.category,
+        input.title.trim(),
+        input.content,
+        JSON.stringify(input.tags.slice(0, 12)),
+        input.sourceChatId,
+        now,
+        now
+      );
+    const row = this.db
+      .prepare('SELECT * FROM vault_items WHERE account_id = ? AND id = ?')
+      .get(input.accountId, input.id) as Record<string, unknown>;
+    return this.mapVaultItem(row);
+  }
+
+  deleteVaultItem(accountId: string, itemId: string): boolean {
+    const info = this.db
+      .prepare('DELETE FROM vault_items WHERE account_id = ? AND id = ?')
+      .run(accountId, itemId);
+    return Number(info.changes) > 0;
   }
 }

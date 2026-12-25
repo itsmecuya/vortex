@@ -1,4 +1,4 @@
-package com.vortex.core.runtime
+package wa.agent.cuya.runtime
 
 import android.content.Context
 import java.io.File

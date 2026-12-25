@@ -1,6 +1,6 @@
 {
-  "name": "Vortex Core — Android WhatsApp AI Bot",
-  "description": "Standalone Android 16 (arm64-v8a) WhatsApp AI Bot importing Vortex-WhatsApp-AI-Bot with Node.js 22, Baileys 7.0.2, FFmpeg/FFprobe/ImageMagick, Foreground Service, and Liquid Glass × Material You dashboard inspired by CUYARA-Core.",
+  "name": "WA AGENT",
+  "description": "WA AGENT (wa.agent.cuya v1.0.0) — Multi-account WhatsApp automation, View Once retrieval, Automation Studio, AFK & Business Hours, and Personal Vault with a Light Liquid Glass × Material You dashboard inspired by CUYARA-Core.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

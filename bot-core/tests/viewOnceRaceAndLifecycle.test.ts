@@ -704,3 +704,292 @@ test('V13: stop() preserves database messages and auth directory on disk', async
   }
 });
 
+test('V14: .save and .vv me verify confirmed delivery to resolved destination (never false success)', async () => {
+  const env = createTempEnv('v14');
+  try {
+    env.db.createAccount({ id: 'acc-v14', label: 'V14' });
+    env.db.updateAccount('acc-v14', {
+      config: {
+        autoSaveViewOnce: false,
+        ownerNumber: '628777888999',
+        viewOnceDestinationMode: 'OWNER_DM',
+      },
+    });
+    const fake = makeFakeSocket();
+    const expectedBytes = Buffer.from('V14_CONFIRMED_MEDIA');
+    const rt = new WhatsAppAccountRuntime({
+      accountId: 'acc-v14',
+      db: env.db,
+      logger: env.logger,
+      plugins: env.plugins,
+      media: env.media,
+      mediaDownloader: async () => expectedBytes,
+    });
+    rt.attachSocketForTesting(fake.sock, '628111000111:1@s.whatsapp.net');
+
+    const chatId = '628999111222@s.whatsapp.net';
+    await rt.handleMessagesUpsert({ type: 'notify', messages: [makeViewOnceImageMsg('VO-V14', chatId)] });
+    await rt.handleMessagesUpsert({ type: 'notify', messages: [makeVvCommandMsg('CMD-SAVE-14', chatId, 'VO-V14', '.save')] });
+    await rt.handleMessagesUpsert({ type: 'notify', messages: [makeVvCommandMsg('CMD-VVME-14', chatId, 'VO-V14', '.vv me')] });
+
+    const mediaToOwner = fake.sent.filter(
+      (s) => s.jid === '628777888999@s.whatsapp.net' && Buffer.isBuffer(s.content.image)
+    );
+    assert.equal(mediaToOwner.length, 2, '.save and .vv me must deliver to explicit OWNER_DM, never bot SELF_CHAT');
+    const replies = fake.sent.filter((s) => s.jid === chatId && typeof s.content.text === 'string').map((s) => String(s.content.text));
+    assert.ok(replies.some((t) => t.includes('id:') && t.toLowerCase().includes('saved')));
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('V15: unconfirmed sendMessage (no messageId) never replies "Saved"', async () => {
+  const env = createTempEnv('v15');
+  try {
+    env.db.createAccount({ id: 'acc-v15', label: 'V15' });
+    env.db.updateAccount('acc-v15', {
+      config: {
+        autoSaveViewOnce: false,
+        viewOnceDestinationMode: 'SELF_CHAT',
+      },
+    });
+    const fake = makeFakeSocket();
+    const origSend = fake.sock.sendMessage.bind(fake.sock);
+    (fake.sock as unknown as { sendMessage: typeof fake.sock.sendMessage }).sendMessage = async (
+      jid: string,
+      content: Record<string, unknown>
+    ) => {
+      if (Buffer.isBuffer(content.image)) {
+        // Simulate unconfirmed WhatsApp send (missing key.id)
+        fake.sent.push({ jid, content });
+        return { key: {} } as never;
+      }
+      return origSend(jid, content as never);
+    };
+
+    const rt = new WhatsAppAccountRuntime({
+      accountId: 'acc-v15',
+      db: env.db,
+      logger: env.logger,
+      plugins: env.plugins,
+      media: env.media,
+      mediaDownloader: async () => Buffer.from('V15_UNCONFIRMED'),
+    });
+    rt.attachSocketForTesting(fake.sock, '628111000111:1@s.whatsapp.net');
+
+    const chatId = '628999333444@s.whatsapp.net';
+    await rt.handleMessagesUpsert({ type: 'notify', messages: [makeViewOnceImageMsg('VO-V15', chatId)] });
+    await rt.handleMessagesUpsert({ type: 'notify', messages: [makeVvCommandMsg('CMD-SAVE-15', chatId, 'VO-V15', '.save')] });
+
+    const textReplies = fake.sent.filter((s) => s.jid === chatId && typeof s.content.text === 'string').map((s) => String(s.content.text));
+    assert.ok(!textReplies.some((t) => t.toLowerCase().includes('saved media copy')), 'Must NOT falsely report Saved when messageId is missing');
+    assert.ok(textReplies.some((t) => t.toLowerCase().includes('gagal') || t.toLowerCase().includes('fail') || t.toLowerCase().includes('konfirmasi') || t.toLowerCase().includes('not confirmed')));
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('V16: reaction trigger forwards genuine View Once ONLY and ignores normal images', async () => {
+  const env = createTempEnv('v16');
+  try {
+    env.db.createAccount({ id: 'acc-v16', label: 'V16' });
+    env.db.updateAccount('acc-v16', {
+      config: {
+        autoSaveViewOnce: false,
+        viewOnceAutoReaction: true,
+        viewOnceReactionAnyEmoji: true,
+        viewOnceDestinationMode: 'SELF_CHAT',
+      },
+    });
+    const fake = makeFakeSocket();
+    let dlCalls = 0;
+    const rt = new WhatsAppAccountRuntime({
+      accountId: 'acc-v16',
+      db: env.db,
+      logger: env.logger,
+      plugins: env.plugins,
+      media: env.media,
+      mediaDownloader: async () => {
+        dlCalls += 1;
+        return Buffer.from('V16_REACT_BYTES');
+      },
+    });
+    rt.attachSocketForTesting(fake.sock, '628111000111:1@s.whatsapp.net');
+
+    const chatId = '628999555666@s.whatsapp.net';
+    // Normal non-View-Once image
+    await rt.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        {
+          key: { remoteJid: chatId, id: 'NORM-IMG-1', fromMe: false },
+          messageTimestamp: Math.floor(Date.now() / 1000),
+          message: { imageMessage: { mimetype: 'image/jpeg', url: 'https://mmg.whatsapp.net/x', directPath: '/x', mediaKey: VALID_KEY_32 } },
+        } as unknown as WAMessage,
+      ],
+    });
+    const dlAfterNormalInbox = dlCalls;
+    await rt.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        {
+          key: { remoteJid: chatId, id: 'REACT-NORM', fromMe: true },
+          message: { reactionMessage: { text: '🔥', key: { remoteJid: chatId, id: 'NORM-IMG-1' } } },
+        } as unknown as WAMessage,
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(dlCalls, dlAfterNormalInbox, 'Reaction on normal image must NOT trigger View Once download');
+    assert.equal(fake.sent.filter((s) => Buffer.isBuffer(s.content.image)).length, 0, 'Reaction on normal image must NOT forward media');
+
+    // Genuine View Once image
+    const dlBeforeVo = dlCalls;
+    await rt.handleMessagesUpsert({ type: 'notify', messages: [makeViewOnceImageMsg('VO-V16', chatId)] });
+    await rt.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        {
+          key: { remoteJid: chatId, id: 'REACT-VO', fromMe: true },
+          message: { reactionMessage: { text: '🔥', key: { remoteJid: chatId, id: 'VO-V16' } } },
+        } as unknown as WAMessage,
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(dlCalls - dlBeforeVo, 1);
+    const forwarded = fake.sent.filter((s) => s.jid === '628111000111@s.whatsapp.net' && Buffer.isBuffer(s.content.image));
+    assert.equal(forwarded.length, 1);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('V17: single-character reply trigger fires on genuine View Once only and ignores multi-char replies', async () => {
+  const env = createTempEnv('v17');
+  try {
+    env.db.createAccount({ id: 'acc-v17', label: 'V17' });
+    env.db.updateAccount('acc-v17', {
+      config: {
+        autoSaveViewOnce: false,
+        viewOnceAutoReply: true,
+        viewOnceDestinationMode: 'CUSTOM_JID',
+        viewOnceCustomJid: '628555666777@s.whatsapp.net',
+      },
+    });
+    const fake = makeFakeSocket();
+    const rt = new WhatsAppAccountRuntime({
+      accountId: 'acc-v17',
+      db: env.db,
+      logger: env.logger,
+      plugins: env.plugins,
+      media: env.media,
+      mediaDownloader: async () => Buffer.from('V17_REPLY_BYTES'),
+    });
+    rt.attachSocketForTesting(fake.sock, '628111000111:1@s.whatsapp.net');
+
+    const chatId = '628999777888@s.whatsapp.net';
+    await rt.handleMessagesUpsert({ type: 'notify', messages: [makeViewOnceImageMsg('VO-V17', chatId)] });
+
+    // Multi-char reply must NOT trigger
+    await rt.handleMessagesUpsert({ type: 'notify', messages: [makeVvCommandMsg('R-MULTI', chatId, 'VO-V17', 'ok')] });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(fake.sent.filter((s) => s.jid === '628555666777@s.whatsapp.net').length, 0);
+
+    // Single emoji reply MUST trigger and deliver to CUSTOM_JID
+    await rt.handleMessagesUpsert({ type: 'notify', messages: [makeVvCommandMsg('R-ONE', chatId, 'VO-V17', '👌')] });
+    await new Promise((r) => setTimeout(r, 60));
+    const delivered = fake.sent.filter((s) => s.jid === '628555666777@s.whatsapp.net' && Buffer.isBuffer(s.content.image));
+    assert.equal(delivered.length, 1);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('V18: OWNER_DM mode does NOT fall back to connected bot JID when ownerNumber is missing or placeholder', async () => {
+  const env = createTempEnv('v18');
+  try {
+    env.db.createAccount({ id: 'acc-v18', label: 'V18' });
+    env.db.updateAccount('acc-v18', {
+      config: {
+        autoSaveViewOnce: false,
+        ownerNumber: '6281234567890', // placeholder
+        viewOnceDestinationMode: 'OWNER_DM',
+      },
+    });
+    const fake = makeFakeSocket();
+    const rt = new WhatsAppAccountRuntime({
+      accountId: 'acc-v18',
+      db: env.db,
+      logger: env.logger,
+      plugins: env.plugins,
+      media: env.media,
+      mediaDownloader: async () => Buffer.from('V18_BYTES'),
+    });
+    rt.attachSocketForTesting(fake.sock, '628111000111:1@s.whatsapp.net');
+
+    const dest = rt.getViewOnceDestination();
+    assert.equal(dest.jid, null);
+    assert.ok(dest.error !== null);
+
+    const chatId = '628999000123@s.whatsapp.net';
+    await rt.handleMessagesUpsert({ type: 'notify', messages: [makeViewOnceImageMsg('VO-V18', chatId)] });
+    await rt.handleMessagesUpsert({ type: 'notify', messages: [makeVvCommandMsg('CMD-SAVE-18', chatId, 'VO-V18', '.save')] });
+
+    // Must not silently send to bot JID or back to sender chat
+    assert.equal(fake.sent.filter((s) => Buffer.isBuffer(s.content.image)).length, 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('V19: delivery deduplication prevents duplicate forwards across reaction + single-char reply + autosave', async () => {
+  const env = createTempEnv('v19');
+  try {
+    env.db.createAccount({ id: 'acc-v19', label: 'V19' });
+    env.db.updateAccount('acc-v19', {
+      config: {
+        autoSaveViewOnce: true,
+        viewOnceAutoReaction: true,
+        viewOnceReactionAnyEmoji: true,
+        viewOnceAutoReply: true,
+        viewOnceDestinationMode: 'SELF_CHAT',
+      },
+    });
+    const fake = makeFakeSocket();
+    let dlCalls = 0;
+    const rt = new WhatsAppAccountRuntime({
+      accountId: 'acc-v19',
+      db: env.db,
+      logger: env.logger,
+      plugins: env.plugins,
+      media: env.media,
+      mediaDownloader: async () => {
+        dlCalls += 1;
+        return Buffer.from('V19_DEDUP_BYTES');
+      },
+    });
+    rt.attachSocketForTesting(fake.sock, '628111000111:1@s.whatsapp.net');
+
+    const chatId = '628999000456@s.whatsapp.net';
+    await rt.handleMessagesUpsert({ type: 'notify', messages: [makeViewOnceImageMsg('VO-V19', chatId)] });
+    await Promise.all([
+      rt.handleMessagesUpsert({
+        type: 'notify',
+        messages: [
+          {
+            key: { remoteJid: chatId, id: 'REACT-V19', fromMe: true },
+            message: { reactionMessage: { text: '💾', key: { remoteJid: chatId, id: 'VO-V19' } } },
+          } as unknown as WAMessage,
+        ],
+      }),
+      rt.handleMessagesUpsert({ type: 'notify', messages: [makeVvCommandMsg('REPLY-V19', chatId, 'VO-V19', 'x')] }),
+    ]);
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(dlCalls, 1, 'Expected exactly 1 download');
+    const delivered = fake.sent.filter((s) => s.jid === '628111000111@s.whatsapp.net' && Buffer.isBuffer(s.content.image));
+    assert.equal(delivered.length, 1, 'Expected exactly 1 forwarded copy despite autosave + reaction + reply');
+    assert.equal(fake.readCalls.length, 0, 'Must never call sock.readMessages()');
+  } finally {
+    env.cleanup();
+  }
+});

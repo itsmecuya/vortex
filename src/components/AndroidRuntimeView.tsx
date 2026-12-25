@@ -242,7 +242,7 @@ export function AndroidRuntimeView({
               <div>
                 <p className="text-[var(--md-on-surface-muted)]">Package ID</p>
                 <p className="mt-0.5 font-mono font-semibold text-[var(--md-on-surface)]">
-                  {manifest?.meta.packageId ?? 'com.vortex.core'}
+                  {manifest?.meta.packageId ?? 'wa.agent.cuya'}
                 </p>
               </div>
               <div>

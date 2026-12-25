@@ -22,49 +22,57 @@ export const MATERIAL_YOU_SEEDS: MaterialYouSeedOption[] = [
     labelEn: 'Iris Glass',
     swatchHex: '#5B3FD9',
     secondaryHex: '#917AFF',
-    descriptionId: 'Ungu iris lembut khas Liquid Glass',
+    descriptionId: 'Porcelain ungu iris lembut khas CUYARA Core',
     descriptionEn: 'Signature soft iris Liquid Glass palette',
   },
   {
     id: 'ocean',
-    labelId: 'Samudra',
-    labelEn: 'Ocean',
+    labelId: 'Nordic Sky',
+    labelEn: 'Nordic Sky',
     swatchHex: '#0F6CBD',
     secondaryHex: '#4BA3E3',
-    descriptionId: 'Biru tenang berkejernihan tinggi',
-    descriptionEn: 'Calm high-clarity oceanic slate blue',
+    descriptionId: 'Biru langit dingin berkejernihan tinggi',
+    descriptionEn: 'Calm high-clarity Nordic sky blue',
   },
   {
     id: 'sage',
-    labelId: 'Sage',
-    labelEn: 'Sage',
+    labelId: 'Mineral Moss',
+    labelEn: 'Mineral Moss',
     swatchHex: '#1A7A5E',
     secondaryHex: '#4FB896',
-    descriptionId: 'Hijau zamrud lembut & natural',
-    descriptionEn: 'Balanced botanical emerald neutral',
+    descriptionId: 'Hijau lumut mineral yang tenang & seimbang',
+    descriptionEn: 'Balanced botanical mineral moss tone',
   },
   {
     id: 'peach',
-    labelId: 'Persik',
-    labelEn: 'Peach',
-    swatchHex: '#C2593F',
+    labelId: 'Warm Pearl',
+    labelEn: 'Warm Pearl',
+    swatchHex: '#B84A30',
     secondaryHex: '#EE8B6D',
-    descriptionId: 'Koral hangat bernuansa porcelain',
-    descriptionEn: 'Warm porcelain coral tone',
+    descriptionId: 'Mutiara koral hangat bernuansa porcelain',
+    descriptionEn: 'Warm pearl coral porcelain tone',
   },
   {
     id: 'monochrome',
-    labelId: 'Monokrom',
-    labelEn: 'Monochrome',
-    swatchHex: '#2C2F3A',
+    labelId: 'Studio Silver',
+    labelEn: 'Studio Silver',
+    swatchHex: '#252934',
     secondaryHex: '#7A8094',
-    descriptionId: 'Grafit presisi tanpa saturasi berlebih',
-    descriptionEn: 'Crisp precision graphite neutral',
+    descriptionId: 'Perak grafit presisi tanpa saturasi berlebih',
+    descriptionEn: 'Crisp studio silver neutral',
   },
 ];
 
 export type Language = 'id' | 'en';
 export type ThemeMode = 'light' | 'dark';
+export type ExperienceMode = 'BEGINNER' | 'TECHNICAL';
+
+export const APP_IDENTITY = {
+  appName: 'WA AGENT',
+  packageId: 'wa.agent.cuya',
+  versionName: '1.0.0',
+  versionCode: 1,
+} as const;
 
 export type NavRoute =
   | 'dashboard'
@@ -72,6 +80,8 @@ export type NavRoute =
   | 'pairing'
   | 'connections'
   | 'inbox'
+  | 'automations'
+  | 'vault'
   | 'commands'
   | 'plugins'
   | 'parity'
@@ -83,7 +93,8 @@ export type NavRoute =
   | 'logs'
   | 'dependencies'
   | 'android'
-  | 'settings';
+  | 'settings'
+  | 'about';
 
 export interface BotRuntimeConfig {
   botName: string;
@@ -115,20 +126,20 @@ export interface BotRuntimeConfig {
 }
 
 export const DEFAULT_BOT_CONFIG: BotRuntimeConfig = {
-  botName: 'Vortex',
+  botName: 'WA AGENT',
   ownerName: 'Owner',
-  ownerNumber: '6281234567890',
+  ownerNumber: '',
   prefix: '.',
   mode: 'private',
   usePairingCode: true,
-  stickerPack: 'Vortex Core',
-  stickerAuthor: 'Vortex Android',
+  stickerPack: 'WA AGENT',
+  stickerAuthor: 'WA AGENT',
   autoSaveViewOnce: true,
   antiDeleteMode: 'private',
   antiEditEnabled: true,
   autoLikeStatus: false,
-  autoReadStatus: true,
-  antiCallEnabled: true,
+  autoReadStatus: false,
+  antiCallEnabled: false,
   reactionCommands: true,
   maxMb: 60,
   maxSongMinutes: 20,
@@ -137,10 +148,10 @@ export const DEFAULT_BOT_CONFIG: BotRuntimeConfig = {
   warnLimit: 3,
   aiName: 'Riri',
   aiGroupMode: 'private',
-  startupMessage: true,
-  updateNotify: true,
-  sudoNumbers: ['6281234567890'],
-  saveEmojis: ['💾', '🔥', '😍'],
+  startupMessage: false,
+  updateNotify: false,
+  sudoNumbers: [],
+  saveEmojis: ['💾'],
 };
 
 export interface StickerCommandBinding {

@@ -5,6 +5,7 @@ import type {
   Language,
   StickerCommandBinding,
 } from '../core/designTokens';
+import type { RealPluginSummaryDto } from '../core/apiClient';
 import {
   PLUGIN_CATEGORIES,
   VORTEX_PLUGINS,
@@ -18,6 +19,7 @@ export interface PluginsViewProps {
   config: BotRuntimeConfig;
   enabledPlugins: Record<string, boolean>;
   stickerBinds: StickerCommandBinding[];
+  realPlugins?: RealPluginSummaryDto[];
   onTogglePlugin: (pluginId: string) => void;
   onUpdateConfig: (patch: Partial<BotRuntimeConfig>) => void;
   onAddStickerBind: (label: string, command: string) => void;
@@ -29,6 +31,7 @@ export function PluginsView({
   config,
   enabledPlugins,
   stickerBinds,
+  realPlugins = [],
   onTogglePlugin,
   onUpdateConfig,
   onAddStickerBind,
@@ -67,12 +70,12 @@ export function PluginsView({
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h2 className="text-xl sm:text-2xl font-bold text-[var(--md-on-surface)]">
-            {isId ? 'Fitur & Perintah Vortex' : 'Vortex Features & Commands'}
+            {isId ? 'Plugin & Perintah WA AGENT' : 'WA AGENT Plugins & Commands'}
           </h2>
           <p className="mt-1 text-sm text-[var(--md-on-surface-variant)]">
             {isId
-              ? 'Seluruh 20 plugin hasil impor dari teethaking/Vortex-WhatsApp-AI-Bot beserta kontrol mode, sudo, dan .setcmd.'
-              : 'All 20 plugins imported from teethaking/Vortex-WhatsApp-AI-Bot with mode, sudo, and .setcmd controls.'}
+              ? 'Daftar modul plugin dengan isolasi error, verifikasi integritas SHA-256, kontrol mode, sudo, dan .setcmd.'
+              : 'Error-isolated plugin modules with SHA-256 integrity digests, mode, sudo, and .setcmd controls.'}
           </p>
         </div>
 
@@ -107,7 +110,7 @@ export function PluginsView({
             aria-hidden="true"
           />
           <label htmlFor="plugin-search-input" className="sr-only">
-            {isId ? 'Cari plugin atau perintah Vortex' : 'Search Vortex plugins or commands'}
+            {isId ? 'Cari plugin atau perintah WA AGENT' : 'Search WA AGENT plugins or commands'}
           </label>
           <input
             id="plugin-search-input"
@@ -209,6 +212,10 @@ export function PluginsView({
 
                 <p className="text-[11px] font-mono text-[var(--md-on-surface-muted)]">
                   {isId ? 'Dependensi:' : 'Requires:'} {plugin.requires.join(' · ')}
+                  {(() => {
+                    const live = realPlugins.find((rp) => rp.id === plugin.id);
+                    return live?.sha256 ? ` · sha256:${live.sha256}` : '';
+                  })()}
                 </p>
               </GlassCard>
             );

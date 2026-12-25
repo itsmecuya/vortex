@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Bot,
@@ -11,14 +11,19 @@ import {
   ClipboardCheck,
   Cpu,
   Film,
+  Home,
   Inbox,
+  Info,
   LayoutDashboard,
   Lock,
   Menu,
   Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
   Puzzle,
   QrCode,
   ScrollText,
+  Search,
   Settings,
   Shield,
   ShieldCheck,
@@ -26,28 +31,34 @@ import {
   Sun,
   Terminal,
   Users,
+  Vault,
+  Workflow,
   X,
 } from 'lucide-react';
 import {
+  APP_IDENTITY,
   DEFAULT_BOT_CONFIG,
-  DEFAULT_STICKER_BINDS,
-  GENERATED_ASSETS,
   type BotRuntimeConfig,
-  type Language,
-  type MaterialYouSeedId,
+  type ExperienceMode,
   type NavRoute,
   type StickerCommandBinding,
-  type ThemeMode,
 } from './core/designTokens';
+import {
+  WA_AGENT_PREFS_KEY,
+  getDefaultPreferences,
+  loadWaAgentPreferences,
+  saveWaAgentPreferences,
+  type WaAgentPreferences,
+} from './core/corePreferences';
 import {
   setSessionApiToken,
   vortexApi,
   withApiTokenQuery,
   type AccountWithRuntimeDto,
   type DependencyHealthReportDto,
+  type RealPluginSummaryDto,
   type SystemCapacityDto,
 } from './core/apiClient';
-import { VORTEX_PLUGINS } from './core/vortexCatalog';
 import { DashboardView } from './components/DashboardView';
 import { AccountsView } from './components/AccountsView';
 import { StudioInboxView } from './components/StudioInboxView';
@@ -65,52 +76,12 @@ import { AndroidRuntimeView } from './components/AndroidRuntimeView';
 import { LogsView, type LogEntry, type LogLevel } from './components/LogsView';
 import { SettingsView } from './components/SettingsView';
 import { FeatureParityView } from './components/FeatureParityView';
+import { AutomationStudioView } from './components/AutomationStudioView';
+import { PersonalVaultView } from './components/PersonalVaultView';
+import { AboutView } from './components/AboutView';
+import { WaAgentLogo } from './components/WaAgentLogo';
+import { MobileQuickActionsSheet } from './components/MobileQuickActionsSheet';
 import type { VortexBackupPayload } from './utils/vortexCore';
-
-const STORAGE_KEY = 'vortex_core_prefs_v2';
-
-interface PersistedPrefs {
-  language: Language;
-  themeMode: ThemeMode;
-  seed: MaterialYouSeedId;
-  blurScale: number;
-  config: BotRuntimeConfig;
-  enabledPlugins: Record<string, boolean>;
-  stickerBinds: StickerCommandBinding[];
-}
-
-function loadInitialPrefs(): PersistedPrefs {
-  const defaultPlugins: Record<string, boolean> = {};
-  for (const p of VORTEX_PLUGINS) {
-    defaultPlugins[p.id] = p.enabledByDefault;
-  }
-
-  const fallback: PersistedPrefs = {
-    language: 'id',
-    themeMode: 'light',
-    seed: 'lavender',
-    blurScale: 1,
-    config: DEFAULT_BOT_CONFIG,
-    enabledPlugins: defaultPlugins,
-    stickerBinds: DEFAULT_STICKER_BINDS,
-  };
-
-  if (typeof window === 'undefined') return fallback;
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return fallback;
-    const parsed = JSON.parse(raw) as Partial<PersistedPrefs>;
-    return {
-      ...fallback,
-      ...parsed,
-      config: { ...DEFAULT_BOT_CONFIG, ...(parsed.config ?? {}) },
-      enabledPlugins: { ...defaultPlugins, ...(parsed.enabledPlugins ?? {}) },
-      stickerBinds: Array.isArray(parsed.stickerBinds) ? parsed.stickerBinds : DEFAULT_STICKER_BINDS,
-    };
-  } catch {
-    return fallback;
-  }
-}
 
 function mapServerLevel(lvl: string): LogLevel {
   if (lvl === 'WA' || lvl === 'AI' || lvl === 'WARN' || lvl === 'ERROR') return lvl;
@@ -118,10 +89,37 @@ function mapServerLevel(lvl: string): LogLevel {
   return 'INFO';
 }
 
+function shortConnectionLabel(state: string | undefined, isId: boolean): string {
+  switch (state) {
+    case 'CONNECTED':
+      return isId ? 'WA Terhubung' : 'WA Connected';
+    case 'CONNECTING':
+    case 'INITIALIZING':
+      return isId ? 'Menghubungkan…' : 'Connecting…';
+    case 'RECONNECTING':
+      return isId ? 'Menyambung ulang…' : 'Reconnecting…';
+    case 'AWAITING_QR':
+      return isId ? 'Menunggu QR' : 'Awaiting QR';
+    case 'AWAITING_PAIRING_CODE':
+      return isId ? 'Menunggu Pairing' : 'Awaiting Pairing';
+    case 'LOGGED_OUT':
+      return isId ? 'Logout' : 'Logged Out';
+    case 'AUTH_INVALID':
+      return isId ? 'Auth Tidak Valid' : 'Auth Invalid';
+    case 'STOPPED':
+    case 'DISCONNECTED':
+      return isId ? 'Terputus' : 'Disconnected';
+    default:
+      return isId ? 'Belum Ada Akun' : 'No Account';
+  }
+}
+
 export default function App() {
-  const [state, setState] = useState<PersistedPrefs>(loadInitialPrefs);
+  const [state, setState] = useState<WaAgentPreferences>(loadWaAgentPreferences);
   const [route, setRoute] = useState<NavRoute>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [quickSheetOpen, setQuickSheetOpen] = useState(false);
+  const [navSearch, setNavSearch] = useState('');
   const [exporting, setExporting] = useState(false);
 
   // Real backend state
@@ -131,6 +129,8 @@ export default function App() {
   const [dependencyReport, setDependencyReport] = useState<DependencyHealthReportDto | null>(null);
   const [pluginCount, setPluginCount] = useState<number | null>(null);
   const [commandCount, setCommandCount] = useState<number | null>(null);
+  const [realPlugins, setRealPlugins] = useState<RealPluginSummaryDto[]>([]);
+  const [activeAutomationsCount, setActiveAutomationsCount] = useState<number>(0);
   const [explorerTab, setExplorerTab] = useState<'plugins' | 'parity'>('plugins');
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [liveMessageTick, setLiveMessageTick] = useState(0);
@@ -139,6 +139,7 @@ export default function App() {
   const [authUnlocked, setAuthUnlocked] = useState(true);
 
   const isId = state.language === 'id';
+  const collapsed = state.sidebarCollapsed;
 
   const appendLocalLog = useCallback((level: LogLevel, message: string) => {
     const time = new Date().toLocaleTimeString('en-GB', {
@@ -203,6 +204,26 @@ export default function App() {
     })();
   }, [refreshBackendState]);
 
+  const selectedAccount = accounts.find((a) => a.id === selectedAccountId) ?? accounts[0] ?? null;
+
+  // Fetch per-account real plugin SHA-256 digests and active automation count
+  useEffect(() => {
+    if (!authUnlocked || !selectedAccount) {
+      setRealPlugins([]);
+      setActiveAutomationsCount(0);
+      return;
+    }
+    const id = selectedAccount.id;
+    void vortexApi
+      .listPlugins(id)
+      .then((res) => setRealPlugins(res.plugins))
+      .catch(() => undefined);
+    void vortexApi
+      .listAutomations(id)
+      .then((res) => setActiveAutomationsCount(res.rules.filter((r) => r.enabled).length))
+      .catch(() => undefined);
+  }, [authUnlocked, selectedAccount?.id, route]);
+
   // Real-time SSE subscription for account snapshots, incoming messages, and redacted logs
   useEffect(() => {
     if (!authUnlocked) return;
@@ -261,14 +282,8 @@ export default function App() {
 
   // Persist UI preferences only (no auth tokens or API keys)
   useEffect(() => {
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch {
-      // Ignore quota errors
-    }
+    saveWaAgentPreferences(state);
   }, [state]);
-
-  const selectedAccount = accounts.find((a) => a.id === selectedAccountId) ?? accounts[0] ?? null;
 
   const handleStartAccount = async (accountId: string, resetCrashLock = false) => {
     await vortexApi.startAccount(accountId, resetCrashLock);
@@ -323,12 +338,12 @@ export default function App() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'vortex-android-project.zip';
+      a.download = 'wa-agent-android-project.zip';
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      appendLocalLog('INFO', `Exported vortex-android-project.zip (${Math.round(blob.size / 1024)} KB).`);
+      appendLocalLog('INFO', `Exported wa-agent-android-project.zip (${Math.round(blob.size / 1024)} KB).`);
     } catch (err) {
       appendLocalLog('ERROR', `Android ZIP export failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
     } finally {
@@ -352,12 +367,12 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `vortex-core-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `wa-agent-backup-${new Date().toISOString().slice(0, 10)}.json`;
     document.body.appendChild(a);
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-    appendLocalLog('INFO', 'Exported Vortex Core preferences JSON (no secrets included).');
+    appendLocalLog('INFO', 'Exported WA AGENT preferences JSON (no secrets included).');
   };
 
   const handleImportBackup = (payload: VortexBackupPayload) => {
@@ -417,51 +432,67 @@ export default function App() {
     titleId: string;
     titleEn: string;
     items: Array<{ id: NavRoute; labelId: string; labelEn: string; icon: React.ReactNode }>;
-  }> = [
-    {
-      titleId: 'Operasional',
-      titleEn: 'Operations',
-      items: [
-        { id: 'dashboard', labelId: 'Beranda', labelEn: 'Dashboard', icon: <LayoutDashboard className="h-4 w-4" /> },
-        { id: 'accounts', labelId: 'Multi-Akun WhatsApp', labelEn: 'Multi-Account', icon: <Users className="h-4 w-4" /> },
-        { id: 'pairing', labelId: 'Pairing & Sesi', labelEn: 'Pairing & Session', icon: <QrCode className="h-4 w-4" /> },
-        { id: 'connections', labelId: 'Monitor Koneksi', labelEn: 'Connection Monitor', icon: <Activity className="h-4 w-4" /> },
-      ],
-    },
-    {
-      titleId: 'Pesan & Fitur',
-      titleEn: 'Messaging & Features',
-      items: [
-        { id: 'inbox', labelId: 'Studio Inbox', labelEn: 'Studio Inbox', icon: <Inbox className="h-4 w-4" /> },
-        { id: 'commands', labelId: 'Command Center', labelEn: 'Command Center', icon: <Terminal className="h-4 w-4" /> },
-        { id: 'plugins', labelId: 'Plugin & Paritas', labelEn: 'Plugins & Parity', icon: <Puzzle className="h-4 w-4" /> },
-        { id: 'groups', labelId: 'Manajemen Grup', labelEn: 'Group Management', icon: <Shield className="h-4 w-4" /> },
-        { id: 'moderation', labelId: 'Moderasi & Keamanan', labelEn: 'Moderation & Security', icon: <ShieldCheck className="h-4 w-4" /> },
-        { id: 'media', labelId: 'Media & Downloader', labelEn: 'Media & Downloader', icon: <Film className="h-4 w-4" /> },
-        { id: 'scheduler', labelId: 'Jadwal & Otomasi', labelEn: 'Scheduler', icon: <CalendarClock className="h-4 w-4" /> },
-        { id: 'ai', labelId: 'Konfigurasi AI', labelEn: 'AI Config', icon: <Bot className="h-4 w-4" /> },
-      ],
-    },
-    {
-      titleId: 'Sistem',
-      titleEn: 'System',
-      items: [
-        { id: 'logs', labelId: 'Log & Diagnostik', labelEn: 'Logs & Diagnostics', icon: <ScrollText className="h-4 w-4" /> },
-        { id: 'dependencies', labelId: 'Dependensi & Runtime', labelEn: 'Dependencies', icon: <Cpu className="h-4 w-4" /> },
-        { id: 'settings', labelId: 'Setelan', labelEn: 'Settings', icon: <Settings className="h-4 w-4" /> },
-      ],
-    },
-  ];
+  }> = useMemo(
+    () => [
+      {
+        titleId: 'Operasional',
+        titleEn: 'Operations',
+        items: [
+          { id: 'dashboard', labelId: 'Beranda', labelEn: 'Dashboard', icon: <LayoutDashboard className="h-4 w-4" /> },
+          { id: 'accounts', labelId: 'Multi-Akun WhatsApp', labelEn: 'Multi-Account', icon: <Users className="h-4 w-4" /> },
+          { id: 'pairing', labelId: 'Pairing & Sesi', labelEn: 'Pairing & Session', icon: <QrCode className="h-4 w-4" /> },
+          { id: 'connections', labelId: 'Monitor Koneksi', labelEn: 'Connection Monitor', icon: <Activity className="h-4 w-4" /> },
+        ],
+      },
+      {
+        titleId: 'Otomasi & Pesan',
+        titleEn: 'Automation & Messaging',
+        items: [
+          { id: 'inbox', labelId: 'Studio Inbox', labelEn: 'Studio Inbox', icon: <Inbox className="h-4 w-4" /> },
+          { id: 'automations', labelId: 'Automation Studio', labelEn: 'Automation Studio', icon: <Workflow className="h-4 w-4" /> },
+          { id: 'vault', labelId: 'Personal Vault', labelEn: 'Personal Vault', icon: <Vault className="h-4 w-4" /> },
+          { id: 'commands', labelId: 'Command Center', labelEn: 'Command Center', icon: <Terminal className="h-4 w-4" /> },
+          { id: 'plugins', labelId: 'Plugin & Paritas', labelEn: 'Plugins & Parity', icon: <Puzzle className="h-4 w-4" /> },
+          { id: 'groups', labelId: 'Manajemen Grup', labelEn: 'Group Management', icon: <Shield className="h-4 w-4" /> },
+          { id: 'moderation', labelId: 'Moderasi & Keamanan', labelEn: 'Moderation & Security', icon: <ShieldCheck className="h-4 w-4" /> },
+          { id: 'media', labelId: 'Media & Downloader', labelEn: 'Media & Downloader', icon: <Film className="h-4 w-4" /> },
+          { id: 'scheduler', labelId: 'Pengingat', labelEn: 'Reminders', icon: <CalendarClock className="h-4 w-4" /> },
+          { id: 'ai', labelId: 'Konfigurasi AI', labelEn: 'AI Config', icon: <Bot className="h-4 w-4" /> },
+        ],
+      },
+      {
+        titleId: 'Sistem',
+        titleEn: 'System',
+        items: [
+          { id: 'logs', labelId: 'Log & Diagnostik', labelEn: 'Logs & Diagnostics', icon: <ScrollText className="h-4 w-4" /> },
+          { id: 'dependencies', labelId: 'Dependensi & Runtime', labelEn: 'Dependencies', icon: <Cpu className="h-4 w-4" /> },
+          { id: 'android', labelId: 'Proyek Android', labelEn: 'Android Project', icon: <Smartphone className="h-4 w-4" /> },
+          { id: 'settings', labelId: 'Setelan', labelEn: 'Settings', icon: <Settings className="h-4 w-4" /> },
+          { id: 'about', labelId: 'Tentang WA AGENT', labelEn: 'About WA AGENT', icon: <Info className="h-4 w-4" /> },
+        ],
+      },
+    ],
+    []
+  );
+
+  const filteredNavSections = useMemo(() => {
+    const q = navSearch.trim().toLowerCase();
+    if (!q) return navSections;
+    return navSections
+      .map((section) => ({
+        ...section,
+        items: section.items.filter((item) =>
+          (isId ? item.labelId : item.labelEn).toLowerCase().includes(q)
+        ),
+      }))
+      .filter((section) => section.items.length > 0);
+  }, [isId, navSearch, navSections]);
 
   const allNavItems = navSections.flatMap((s) => s.items);
-  const extraRouteTitle: Partial<Record<NavRoute, { id: string; en: string }>> = {
-    parity: { id: 'Paritas 166 Fitur', en: 'Parity (166)' },
-    android: { id: 'Proyek Android', en: 'Android Project' },
-  };
   const activeNav = allNavItems.find((n) => n.id === route) ?? {
     id: route,
-    labelId: extraRouteTitle[route]?.id ?? 'Beranda',
-    labelEn: extraRouteTitle[route]?.en ?? 'Dashboard',
+    labelId: route === 'parity' ? 'Audit Paritas' : 'Beranda',
+    labelEn: route === 'parity' ? 'Parity Audit' : 'Dashboard',
     icon: <LayoutDashboard className="h-4 w-4" />,
   };
 
@@ -475,6 +506,21 @@ export default function App() {
     setMobileMenuOpen(false);
   };
 
+  const handleExperienceModeChange = (experienceMode: ExperienceMode) => {
+    setState((prev) => ({ ...prev, experienceMode }));
+  };
+
+  const connLabel = shortConnectionLabel(selectedAccount?.runtime.state, isId);
+  const connColorClass =
+    selectedAccount?.runtime.state === 'CONNECTED'
+      ? 'text-[var(--lg-success-text)]'
+      : selectedAccount?.runtime.state === 'AWAITING_QR' ||
+          selectedAccount?.runtime.state === 'AWAITING_PAIRING_CODE' ||
+          selectedAccount?.runtime.state === 'RECONNECTING' ||
+          selectedAccount?.runtime.state === 'CONNECTING'
+        ? 'text-[var(--lg-warning-text)]'
+        : 'text-[var(--md-on-surface-muted)]';
+
   if (authRequired && !authUnlocked) {
     return (
       <div className="min-h-screen flex items-center justify-center p-6">
@@ -482,7 +528,7 @@ export default function App() {
           <div className="flex items-center gap-3">
             <Lock className="h-5 w-5 text-[var(--md-primary)]" />
             <h1 className="text-lg font-bold text-[var(--md-on-surface)]">
-              {isId ? 'Akses API Vortex Dilindungi' : 'Vortex API Protected'}
+              {isId ? `Akses API ${APP_IDENTITY.appName} Dilindungi` : `${APP_IDENTITY.appName} API Protected`}
             </h1>
           </div>
           <p className="text-sm text-[var(--md-on-surface-muted)]">
@@ -519,46 +565,98 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col lg:flex-row">
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 lg:left-0 lg:z-30 lg-nav-glass border-r">
-        <div className="p-5 flex items-center gap-3 border-b border-[var(--md-outline-variant)]">
-          <img
-            src={GENERATED_ASSETS.appIcon}
-            alt="Vortex Core"
-            referrerPolicy="no-referrer"
-            className="h-9 w-9 rounded-xl object-cover shadow-sm shrink-0"
-          />
-          <div className="min-w-0">
-            <p className="text-sm font-bold text-[var(--md-on-surface)] truncate font-display">
-              Vortex Core
-            </p>
-            <p className="text-[11px] font-mono text-[var(--md-on-surface-muted)] truncate">
-              {capacity ? `${capacity.platform}/${capacity.arch}` : 'Runtime Studio'}
-            </p>
+      {/* Desktop Collapsible Sidebar */}
+      <aside
+        className={`hidden lg:flex lg:flex-col lg:fixed lg:inset-y-0 lg:left-0 lg:z-30 lg-nav-glass border-r transition-all duration-200 ${
+          collapsed ? 'lg:w-[72px]' : 'lg:w-64'
+        }`}
+      >
+        <div
+          className={`flex items-center border-b border-[var(--md-outline-variant)] h-16 ${
+            collapsed ? 'justify-center px-2' : 'justify-between px-4'
+          }`}
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <WaAgentLogo size={34} className="shrink-0" />
+            {!collapsed && (
+              <div className="min-w-0">
+                <p className="text-sm font-bold text-[var(--md-on-surface)] truncate font-display">
+                  {APP_IDENTITY.appName}
+                </p>
+                <p className="text-[11px] font-mono text-[var(--md-on-surface-muted)] truncate">
+                  {APP_IDENTITY.packageId}
+                </p>
+              </div>
+            )}
           </div>
+          {!collapsed && (
+            <button
+              type="button"
+              onClick={() => setState((prev) => ({ ...prev, sidebarCollapsed: true }))}
+              aria-label={isId ? 'Ciutkan sidebar' : 'Collapse sidebar'}
+              className="p-1.5 rounded-lg text-[var(--md-on-surface-muted)] hover:bg-[var(--md-surface-container)] hover:text-[var(--md-on-surface)] cursor-pointer"
+            >
+              <PanelLeftClose className="h-4 w-4" />
+            </button>
+          )}
         </div>
 
-        <nav className="flex-1 p-3 space-y-4 overflow-y-auto" aria-label="Main navigation">
-          {navSections.map((section) => (
+        {collapsed ? (
+          <div className="flex justify-center pt-2">
+            <button
+              type="button"
+              onClick={() => setState((prev) => ({ ...prev, sidebarCollapsed: false }))}
+              aria-label={isId ? 'Perluas sidebar' : 'Expand sidebar'}
+              className="p-2 rounded-lg text-[var(--md-on-surface-muted)] hover:bg-[var(--md-surface-container)] hover:text-[var(--md-on-surface)] cursor-pointer"
+            >
+              <PanelLeftOpen className="h-4 w-4" />
+            </button>
+          </div>
+        ) : (
+          <div className="px-3 pt-3">
+            <div className="relative">
+              <Search className="h-3.5 w-3.5 text-[var(--md-on-surface-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={navSearch}
+                onChange={(e) => setNavSearch(e.target.value)}
+                placeholder={isId ? 'Cari menu…' : 'Search menu…'}
+                aria-label={isId ? 'Cari menu navigasi' : 'Search navigation menu'}
+                className="w-full h-8 pl-8 pr-2.5 rounded-lg bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-xs text-[var(--md-on-surface)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--md-primary)]"
+              />
+            </div>
+          </div>
+        )}
+
+        <nav className="flex-1 p-2.5 space-y-3.5 overflow-y-auto" aria-label="Main navigation">
+          {filteredNavSections.map((section) => (
             <div key={section.titleEn} className="space-y-0.5">
-              <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--md-on-surface-muted)]">
-                {isId ? section.titleId : section.titleEn}
-              </p>
+              {!collapsed && (
+                <p className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--md-on-surface-muted)]">
+                  {isId ? section.titleId : section.titleEn}
+                </p>
+              )}
               {section.items.map((item) => {
                 const active = item.id === route;
                 return (
                   <button
                     key={item.id}
                     type="button"
+                    title={collapsed ? (isId ? item.labelId : item.labelEn) : undefined}
+                    aria-current={active ? 'page' : undefined}
                     onClick={() => selectRoute(item.id)}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-[13px] font-medium transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--md-primary)] ${
+                    className={`w-full flex items-center rounded-xl text-[13px] font-medium transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--md-primary)] ${
+                      collapsed ? 'justify-center p-2.5' : 'gap-2.5 px-2.5 py-2'
+                    } ${
                       active
                         ? 'bg-[var(--md-secondary-container)] text-[var(--md-primary)] font-semibold'
                         : 'text-[var(--md-on-surface-variant)] hover:bg-[var(--md-surface-container-low)] hover:text-[var(--md-on-surface)]'
                     }`}
                   >
-                    <span className="shrink-0" aria-hidden="true">{item.icon}</span>
-                    <span className="truncate">{isId ? item.labelId : item.labelEn}</span>
+                    <span className="shrink-0" aria-hidden="true">
+                      {item.icon}
+                    </span>
+                    {!collapsed && <span className="truncate">{isId ? item.labelId : item.labelEn}</span>}
                   </button>
                 );
               })}
@@ -566,17 +664,29 @@ export default function App() {
           ))}
         </nav>
 
-        <div className="p-4 border-t border-[var(--md-outline-variant)] text-xs text-[var(--md-on-surface-muted)] space-y-1.5">
-          <button
-            type="button"
-            onClick={() => selectRoute('android')}
-            className="w-full flex items-center gap-2 text-left text-[11px] font-medium text-[var(--md-on-surface-variant)] hover:text-[var(--md-primary)] cursor-pointer"
-          >
-            <Smartphone className="h-3.5 w-3.5 shrink-0" />
-            <span className="truncate">{isId ? 'Inspektor Proyek Android' : 'Android Project Inspector'}</span>
-          </button>
-          <p className="text-[11px] font-mono tabular-nums">
-            {capacity ? `Node ${capacity.nodeVersion}` : 'Node.js'} · {accounts.length} {isId ? 'akun' : 'acc'}
+        <div className="p-3 border-t border-[var(--md-outline-variant)] space-y-2">
+          {!collapsed && (
+            <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-[var(--md-surface-container)] border border-[var(--md-outline-variant)]">
+              {(['BEGINNER', 'TECHNICAL'] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => handleExperienceModeChange(mode)}
+                  className={`py-1 text-[11px] font-medium rounded-md cursor-pointer transition-colors ${
+                    state.experienceMode === mode
+                      ? 'bg-[var(--md-primary)] text-[var(--md-on-primary)]'
+                      : 'text-[var(--md-on-surface-variant)] hover:text-[var(--md-on-surface)]'
+                  }`}
+                >
+                  {mode === 'BEGINNER' ? (isId ? 'Pemula' : 'Simple') : isId ? 'Teknis' : 'Tech'}
+                </button>
+              ))}
+            </div>
+          )}
+          <p className={`text-[11px] font-mono tabular-nums text-[var(--md-on-surface-muted)] ${collapsed ? 'text-center' : ''}`}>
+            {collapsed
+              ? `v${APP_IDENTITY.versionName}`
+              : `v${APP_IDENTITY.versionName} · ${accounts.length} ${isId ? 'akun' : 'acc'}`}
           </p>
         </div>
       </aside>
@@ -592,15 +702,15 @@ export default function App() {
           <aside className="relative z-10 w-72 max-w-[85vw] h-full lg-surface-elevated border-r flex flex-col">
             <div className="p-4 flex items-center justify-between border-b border-[var(--md-outline-variant)]">
               <div className="flex items-center gap-2.5">
-                <img
-                  src={GENERATED_ASSETS.appIcon}
-                  alt="Vortex Core"
-                  referrerPolicy="no-referrer"
-                  className="h-8 w-8 rounded-xl object-cover"
-                />
-                <span className="text-sm font-bold text-[var(--md-on-surface)] font-display">
-                  Vortex Core
-                </span>
+                <WaAgentLogo size={32} />
+                <div>
+                  <span className="block text-sm font-bold text-[var(--md-on-surface)] font-display">
+                    {APP_IDENTITY.appName}
+                  </span>
+                  <span className="block text-[10px] font-mono text-[var(--md-on-surface-muted)]">
+                    {APP_IDENTITY.packageId}
+                  </span>
+                </div>
               </div>
               <button
                 type="button"
@@ -643,8 +753,8 @@ export default function App() {
       )}
 
       {/* Main Content Area */}
-      <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
-        <header className="sticky top-0 z-20 lg-nav-glass border-b px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
+      <div className={`flex-1 flex flex-col min-w-0 transition-all duration-200 ${collapsed ? 'lg:pl-[72px]' : 'lg:pl-64'}`}>
+        <header className="sticky top-0 z-20 lg-nav-glass border-b px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -654,12 +764,19 @@ export default function App() {
             >
               <Menu className="h-5 w-5" />
             </button>
-            <h1 className="text-base sm:text-lg font-bold text-[var(--md-on-surface)] whitespace-nowrap truncate">
-              {isId ? activeNav.labelId : activeNav.labelEn}
-            </h1>
+            <div className="min-w-0">
+              <h1 className="text-base sm:text-lg font-bold text-[var(--md-on-surface)] whitespace-nowrap truncate">
+                {isId ? activeNav.labelId : activeNav.labelEn}
+              </h1>
+              <p className={`text-[11px] font-medium truncate sm:hidden ${connColorClass}`}>{connLabel}</p>
+            </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <span className={`hidden sm:inline-block text-xs font-medium pr-1 ${connColorClass}`}>
+              {connLabel}
+            </span>
+
             <button
               type="button"
               onClick={() =>
@@ -668,7 +785,7 @@ export default function App() {
                   language: prev.language === 'id' ? 'en' : 'id',
                 }))
               }
-              className="h-9 px-3 rounded-xl text-xs font-semibold text-[var(--md-on-surface-variant)] hover:bg-[var(--md-secondary-container)] hover:text-[var(--md-on-surface)] transition-colors cursor-pointer"
+              className="h-9 px-2.5 rounded-xl text-xs font-semibold text-[var(--md-on-surface-variant)] hover:bg-[var(--md-secondary-container)] hover:text-[var(--md-on-surface)] transition-colors cursor-pointer"
             >
               {state.language.toUpperCase()}
             </button>
@@ -689,16 +806,18 @@ export default function App() {
           </div>
         </header>
 
-        <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 py-6">
+        <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 py-6 pb-24 lg:pb-8">
           {route === 'dashboard' && (
             <DashboardView
               language={state.language}
+              experienceMode={state.experienceMode}
               accounts={accounts}
               selectedAccount={selectedAccount}
               capacity={capacity}
               dependencyReport={dependencyReport}
               pluginCount={pluginCount}
               commandCount={commandCount}
+              activeAutomationsCount={activeAutomationsCount}
               logs={logs}
               onSelectAccount={setSelectedAccountId}
               onStartAccount={handleStartAccount}
@@ -746,6 +865,22 @@ export default function App() {
               selectedAccountId={selectedAccountId}
               onSelectAccount={setSelectedAccountId}
               liveMessageTick={liveMessageTick}
+            />
+          )}
+
+          {route === 'automations' && (
+            <AutomationStudioView
+              language={state.language}
+              experienceMode={state.experienceMode}
+              activeAccount={selectedAccount}
+              onRefreshAccounts={() => void refreshBackendState()}
+            />
+          )}
+
+          {route === 'vault' && (
+            <PersonalVaultView
+              language={state.language}
+              activeAccount={selectedAccount}
             />
           )}
 
@@ -809,6 +944,7 @@ export default function App() {
                   config={state.config}
                   enabledPlugins={state.enabledPlugins}
                   stickerBinds={state.stickerBinds}
+                  realPlugins={realPlugins}
                   onTogglePlugin={(pluginId) => {
                     setState((prev) => {
                       const nextVal = !(prev.enabledPlugins[pluginId] ?? true);
@@ -928,22 +1064,83 @@ export default function App() {
               themeMode={state.themeMode}
               seed={state.seed}
               blurScale={state.blurScale}
+              experienceMode={state.experienceMode}
               config={state.config}
+              activeAccount={selectedAccount}
               onChangeLanguage={(language) => setState((prev) => ({ ...prev, language }))}
               onChangeThemeMode={(themeMode) => setState((prev) => ({ ...prev, themeMode }))}
               onChangeSeed={(seed) => setState((prev) => ({ ...prev, seed }))}
               onChangeBlurScale={(blurScale) => setState((prev) => ({ ...prev, blurScale }))}
+              onChangeExperienceMode={handleExperienceModeChange}
               onUpdateConfig={updateConfig}
+              onRefreshAccounts={() => void refreshBackendState()}
               onExportBackup={handleExportBackup}
               onImportBackup={handleImportBackup}
               onResetDefaults={() => {
-                window.localStorage.removeItem(STORAGE_KEY);
-                setState(loadInitialPrefs());
+                window.localStorage.removeItem(WA_AGENT_PREFS_KEY);
+                setState(getDefaultPreferences());
               }}
             />
           )}
+
+          {route === 'about' && <AboutView language={state.language} />}
         </main>
       </div>
+
+      {/* Mobile Floating Bottom Navigation */}
+      <nav
+        aria-label={isId ? 'Navigasi bawah seluler' : 'Mobile bottom navigation'}
+        className="fixed bottom-3 left-3 right-3 z-30 lg:hidden lg-surface-elevated rounded-2xl border border-[var(--lg-glass-border-strong)] px-1.5 py-1.5 grid grid-cols-5 gap-1 shadow-lg"
+      >
+        {[
+          { id: 'dashboard' as NavRoute, label: 'Home', icon: <Home className="h-4 w-4" /> },
+          { id: 'accounts' as NavRoute, label: 'Bots', icon: <Bot className="h-4 w-4" /> },
+          { id: 'pairing' as NavRoute, label: 'Pair', icon: <QrCode className="h-4 w-4" /> },
+          { id: 'logs' as NavRoute, label: 'Log', icon: <ScrollText className="h-4 w-4" /> },
+        ].map((item) => {
+          const active = route === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => selectRoute(item.id)}
+              aria-current={active ? 'page' : undefined}
+              className={`flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-xl text-[10px] font-medium cursor-pointer transition-colors ${
+                active
+                  ? 'bg-[var(--md-secondary-container)] text-[var(--md-primary)] font-semibold'
+                  : 'text-[var(--md-on-surface-variant)]'
+              }`}
+            >
+              {item.icon}
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+        <button
+          type="button"
+          onClick={() => setQuickSheetOpen(true)}
+          className="flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-xl text-[10px] font-medium text-[var(--md-on-surface-variant)] hover:bg-[var(--md-surface-container-low)] cursor-pointer"
+        >
+          <Menu className="h-4 w-4" />
+          <span>Menu</span>
+        </button>
+      </nav>
+
+      <MobileQuickActionsSheet
+        open={quickSheetOpen}
+        language={state.language}
+        themeMode={state.themeMode}
+        seed={state.seed}
+        experienceMode={state.experienceMode}
+        connectionLabel={connLabel}
+        onClose={() => setQuickSheetOpen(false)}
+        onNavigate={selectRoute}
+        onToggleTheme={() =>
+          setState((prev) => ({ ...prev, themeMode: prev.themeMode === 'light' ? 'dark' : 'light' }))
+        }
+        onChangeSeed={(seed) => setState((prev) => ({ ...prev, seed }))}
+        onChangeExperienceMode={handleExperienceModeChange}
+      />
     </div>
   );
 }

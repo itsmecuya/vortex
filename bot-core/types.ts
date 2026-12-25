@@ -32,6 +32,23 @@ export type ViewOnceStatus =
   | 'PAYLOAD_EXPIRED'
   | 'PAYLOAD_UNAVAILABLE';
 
+export type ViewOnceDestinationMode = 'OWNER_DM' | 'SELF_CHAT' | 'CUSTOM_JID';
+
+export type ViewOnceDeliveryStatus =
+  | 'NOT_ATTEMPTED'
+  | 'PENDING'
+  | 'SENT_CONFIRMED'
+  | 'SEND_FAILED'
+  | 'SKIPPED_DUPLICATE'
+  | 'DESTINATION_UNRESOLVED';
+
+export interface MediaSendResult {
+  messageId: string | null;
+  confirmed: boolean;
+  targetJid: string;
+  error?: string | null;
+}
+
 export type SessionHealth =
   | 'healthy'
   | 'unlinked'
@@ -84,6 +101,19 @@ export interface AccountConfig {
   stickerPack: string;
   stickerAuthor: string;
   autoSaveViewOnce: boolean;
+  viewOnceAutoReaction: boolean;
+  viewOnceReactionAnyEmoji: boolean;
+  viewOnceAutoReply: boolean;
+  viewOnceDestinationMode: ViewOnceDestinationMode;
+  viewOnceCustomJid: string;
+  afkEnabled: boolean;
+  afkMessage: string;
+  afkCooldownSeconds: number;
+  businessHoursEnabled: boolean;
+  businessHoursStart: string;
+  businessHoursEnd: string;
+  businessHoursDays: number[];
+  businessHoursAwayMessage: string;
   antiDeleteMode: 'off' | 'private' | 'chat';
   antiEditEnabled: boolean;
   autoReadStatus: boolean;
@@ -105,16 +135,29 @@ export interface AccountConfig {
 }
 
 export const DEFAULT_ACCOUNT_CONFIG: AccountConfig = {
-  botName: 'Vortex',
+  botName: 'WA AGENT',
   ownerName: 'Owner',
   ownerNumber: '',
   prefix: '.',
   mode: 'private',
   aiName: 'Riri',
   aiGroupMode: 'private',
-  stickerPack: 'Vortex Core',
-  stickerAuthor: 'Vortex',
+  stickerPack: 'WA AGENT',
+  stickerAuthor: 'WA AGENT',
   autoSaveViewOnce: true,
+  viewOnceAutoReaction: true,
+  viewOnceReactionAnyEmoji: true,
+  viewOnceAutoReply: true,
+  viewOnceDestinationMode: 'OWNER_DM',
+  viewOnceCustomJid: '',
+  afkEnabled: false,
+  afkMessage: 'Saat ini sedang tidak aktif (AFK). Pesan Anda akan dibalas segera.',
+  afkCooldownSeconds: 60,
+  businessHoursEnabled: false,
+  businessHoursStart: '09:00',
+  businessHoursEnd: '17:00',
+  businessHoursDays: [1, 2, 3, 4, 5],
+  businessHoursAwayMessage: 'Halo, saat ini di luar jam operasional (09:00–17:00 WIB). Kami akan membalas pada jam kerja berikutnya.',
   antiDeleteMode: 'private',
   antiEditEnabled: true,
   autoReadStatus: false,
@@ -134,6 +177,49 @@ export const DEFAULT_ACCOUNT_CONFIG: AccountConfig = {
   saveEmojis: ['💾'],
   maxMediaCacheMb: 250,
 };
+
+export interface AutomationRule {
+  id: string;
+  accountId: string;
+  name: string;
+  enabled: boolean;
+  scope: 'all' | 'private' | 'group';
+  matchType: 'contains' | 'equals' | 'starts_with' | 'regex';
+  keyword: string;
+  senderFilter: string;
+  timeStart: string;
+  timeEnd: string;
+  responseText: string;
+  elseResponseText: string;
+  cooldownSeconds: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AutomationLog {
+  id: string;
+  accountId: string;
+  ruleId: string;
+  ruleName: string;
+  chatId: string;
+  senderJid: string;
+  branch: 'IF' | 'ELSE' | 'SKIPPED_LOOP' | 'SKIPPED_COOLDOWN';
+  status: 'SENT' | 'FAILED' | 'SKIPPED';
+  detail: string;
+  createdAt: number;
+}
+
+export interface VaultItem {
+  id: string;
+  accountId: string;
+  category: 'note' | 'message' | 'media_ref' | 'template' | 'contact';
+  title: string;
+  content: string;
+  tags: string[];
+  sourceChatId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
 
 export interface AccountRecord {
   id: string;
@@ -326,7 +412,7 @@ export interface PluginCommandContext {
     fileName?: string;
     ptt?: boolean;
     toJid?: string;
-  }) => Promise<void>;
+  }) => Promise<MediaSendResult>;
   react: (emoji: string) => Promise<void>;
   downloadMedia: (target: 'current' | 'quoted') => Promise<{ buffer: Buffer; mimeType: string; kind: MessageKind } | null>;
   groupOps: {
@@ -353,6 +439,7 @@ export interface PluginCommandContext {
   };
   updateConfig: (patch: Partial<AccountConfig>) => AccountConfig;
   getOwnerJid: () => string | null;
+  resolveViewOnceDestination?: () => { jid: string | null; mode: ViewOnceDestinationMode; error: string | null };
   getUptimeSeconds: () => number;
   getPluginSummaries: () => Array<{ id: string; name: string; enabled: boolean; commands: string[] }>;
   resolveViewOnceMedia?: (stanzaId?: string) => Promise<{
@@ -370,7 +457,7 @@ export interface PluginCommandContext {
     rawMediaNode?: Record<string, unknown>;
     mediaKeyField?: string;
   } | null>;
-  relayMediaCopy?: (jid: string, mediaKeyField: string, rawMediaNode: Record<string, unknown>) => Promise<void>;
+  relayMediaCopy?: (jid: string, mediaKeyField: string, rawMediaNode: Record<string, unknown>) => Promise<MediaSendResult>;
   sendSoundSticker?: (payload: {
     sticker: Buffer;
     audio: Buffer;

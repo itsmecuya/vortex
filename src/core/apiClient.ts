@@ -49,6 +49,19 @@ export interface AccountConfigDto {
   stickerPack: string;
   stickerAuthor: string;
   autoSaveViewOnce: boolean;
+  viewOnceAutoReaction: boolean;
+  viewOnceReactionAnyEmoji: boolean;
+  viewOnceAutoReply: boolean;
+  viewOnceDestinationMode: 'OWNER_DM' | 'SELF_CHAT' | 'CUSTOM_JID';
+  viewOnceCustomJid: string;
+  afkEnabled: boolean;
+  afkMessage: string;
+  afkCooldownSeconds: number;
+  businessHoursEnabled: boolean;
+  businessHoursStart: string;
+  businessHoursEnd: string;
+  businessHoursDays: number[];
+  businessHoursAwayMessage: string;
   antiDeleteMode: 'off' | 'private' | 'chat';
   antiEditEnabled: boolean;
   autoReadStatus: boolean;
@@ -67,6 +80,80 @@ export interface AccountConfigDto {
   startupMessage: boolean;
   saveEmojis: string[];
   maxMediaCacheMb: number;
+}
+
+export interface AutomationRuleDto {
+  id: string;
+  accountId: string;
+  name: string;
+  enabled: boolean;
+  scope: 'all' | 'private' | 'group';
+  matchType: 'contains' | 'equals' | 'starts_with' | 'regex';
+  keyword: string;
+  senderFilter: string;
+  timeStart: string;
+  timeEnd: string;
+  responseText: string;
+  elseResponseText: string;
+  cooldownSeconds: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AutomationLogDto {
+  id: string;
+  accountId: string;
+  ruleId: string;
+  ruleName: string;
+  chatId: string;
+  senderJid: string;
+  branch: 'IF' | 'ELSE' | 'SKIPPED_LOOP' | 'SKIPPED_COOLDOWN';
+  status: 'SENT' | 'FAILED' | 'SKIPPED';
+  detail: string;
+  createdAt: number;
+}
+
+export interface VaultItemDto {
+  id: string;
+  accountId: string;
+  category: 'note' | 'message' | 'media_ref' | 'template' | 'contact';
+  title: string;
+  content: string;
+  tags: string[];
+  sourceChatId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ViewOnceStatusResponseDto {
+  accountId: string;
+  destination: { jid: string | null; mode: 'OWNER_DM' | 'SELF_CHAT' | 'CUSTOM_JID'; error: string | null };
+  config: {
+    autoSaveViewOnce: boolean;
+    viewOnceAutoReaction: boolean;
+    viewOnceReactionAnyEmoji: boolean;
+    viewOnceAutoReply: boolean;
+    viewOnceDestinationMode: 'OWNER_DM' | 'SELF_CHAT' | 'CUSTOM_JID';
+    viewOnceCustomJid: string;
+    saveEmojis: string[];
+    readReceiptPolicy: ReadReceiptPolicy;
+  };
+  downloadStates: Array<{
+    id: string;
+    status: string;
+    updatedAt: number;
+    error: string | null;
+    source: string | null;
+  }>;
+  deliveryStates: Array<{
+    id: string;
+    status: string;
+    trigger: string;
+    targetJid: string | null;
+    messageId: string | null;
+    error: string | null;
+    updatedAt: number;
+  }>;
 }
 
 export interface AccountRuntimeDto {
@@ -284,6 +371,7 @@ export interface RealPluginSummaryDto {
   enabled: boolean;
   requires: string[];
   missingDeps: string[];
+  sha256?: string;
   commands: Array<{
     name: string;
     aliases: string[];
@@ -662,4 +750,82 @@ export const vortexApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  getViewOnceStatus: (accountId: string) =>
+    requestJson<ViewOnceStatusResponseDto>(`/api/accounts/${encodeURIComponent(accountId)}/view-once-status`),
+
+  listAutomations: (accountId: string) =>
+    requestJson<{ rules: AutomationRuleDto[] }>(`/api/accounts/${encodeURIComponent(accountId)}/automations`),
+
+  createAutomation: (
+    accountId: string,
+    payload: Omit<AutomationRuleDto, 'id' | 'accountId' | 'createdAt' | 'updatedAt'>
+  ) =>
+    requestJson<{ rule: AutomationRuleDto }>(`/api/accounts/${encodeURIComponent(accountId)}/automations`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateAutomation: (
+    accountId: string,
+    ruleId: string,
+    patch: Partial<Omit<AutomationRuleDto, 'id' | 'accountId' | 'createdAt' | 'updatedAt'>>
+  ) =>
+    requestJson<{ rule: AutomationRuleDto }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/automations/${encodeURIComponent(ruleId)}`,
+      { method: 'PATCH', body: JSON.stringify(patch) }
+    ),
+
+  deleteAutomation: (accountId: string, ruleId: string) =>
+    requestJson<{ ok: boolean }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/automations/${encodeURIComponent(ruleId)}`,
+      { method: 'DELETE' }
+    ),
+
+  listAutomationLogs: (accountId: string, limit = 100) =>
+    requestJson<{ logs: AutomationLogDto[] }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/automation-logs?limit=${limit}`
+    ),
+
+  listVaultItems: (accountId: string, opts?: { category?: string; search?: string }) => {
+    const qs = new URLSearchParams();
+    if (opts?.category && opts.category !== 'all') qs.set('category', opts.category);
+    if (opts?.search) qs.set('search', opts.search);
+    return requestJson<{ items: VaultItemDto[] }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/vault?${qs.toString()}`
+    );
+  },
+
+  saveVaultItem: (
+    accountId: string,
+    payload: {
+      id?: string;
+      category: VaultItemDto['category'];
+      title: string;
+      content: string;
+      tags?: string[];
+      sourceChatId?: string | null;
+    }
+  ) =>
+    requestJson<{ item: VaultItemDto }>(`/api/accounts/${encodeURIComponent(accountId)}/vault`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteVaultItem: (accountId: string, itemId: string) =>
+    requestJson<{ ok: boolean }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/vault/${encodeURIComponent(itemId)}`,
+      { method: 'DELETE' }
+    ),
+
+  exportVault: (accountId: string) =>
+    requestJson<{ appName: string; packageId: string; schemaVersion: number; exportedAt: string; accountId: string; items: VaultItemDto[] }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/vault/export`
+    ),
+
+  importVault: (accountId: string, items: Array<Partial<VaultItemDto> & { title: string; category: VaultItemDto['category'] }>) =>
+    requestJson<{ ok: boolean; imported: number }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/vault/import`,
+      { method: 'POST', body: JSON.stringify({ items }) }
+    ),
 };

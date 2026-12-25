@@ -12,10 +12,12 @@
     <application
         android:allowBackup="false"
         android:fullBackupContent="false"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
         android:networkSecurityConfig="@xml/network_security_config"
         android:supportsRtl="true"
-        android:theme="@style/Theme.VortexCore">
+        android:theme="@style/Theme.WaAgent">
 
         <activity
             android:name=".MainActivity"

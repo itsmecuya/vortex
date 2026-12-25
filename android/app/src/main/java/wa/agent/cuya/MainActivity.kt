@@ -1,4 +1,4 @@
-package com.vortex.core
+package wa.agent.cuya
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -15,7 +15,7 @@ import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
-import com.vortex.core.service.BotForegroundService
+import wa.agent.cuya.service.BotForegroundService
 
 /**
  * Origin-locked WebView dashboard loading the local Vortex server on 127.0.0.1:4822.
@@ -40,10 +40,10 @@ class MainActivity : ComponentActivity() {
             allowFileAccess = false
             allowContentAccess = false
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            userAgentString = "$userAgentString VortexAndroid/2.0.0"
+            userAgentString = "$userAgentString WaAgentAndroid/2.0.0"
         }
 
-        webView.addJavascriptInterface(RestrictedNativeBridge(), "VortexNative")
+        webView.addJavascriptInterface(RestrictedNativeBridge(), "WaAgentNative")
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(

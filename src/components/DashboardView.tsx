@@ -16,7 +16,7 @@ import {
   Trash2,
   Wifi,
 } from 'lucide-react';
-import type { Language, NavRoute } from '../core/designTokens';
+import { APP_IDENTITY, type ExperienceMode, type Language, type NavRoute } from '../core/designTokens';
 import type {
   AccountWithRuntimeDto,
   ConnectionTestResultDto,
@@ -29,12 +29,14 @@ import { GlassButton, GlassCard } from './LiquidGlass';
 
 export interface DashboardViewProps {
   language: Language;
+  experienceMode?: ExperienceMode;
   accounts: AccountWithRuntimeDto[];
   selectedAccount: AccountWithRuntimeDto | null;
   capacity: SystemCapacityDto | null;
   dependencyReport: DependencyHealthReportDto | null;
   pluginCount: number | null;
   commandCount: number | null;
+  activeAutomationsCount?: number;
   logs: LogEntry[];
   onSelectAccount: (accountId: string) => void;
   onStartAccount: (accountId: string, resetCrashLock?: boolean) => Promise<void>;
@@ -89,12 +91,14 @@ function stateToneClass(state: string): string {
 
 export function DashboardView({
   language,
+  experienceMode = 'BEGINNER',
   accounts,
   selectedAccount,
   capacity,
   dependencyReport,
   pluginCount,
   commandCount,
+  activeAutomationsCount = 0,
   logs,
   onSelectAccount,
   onStartAccount,
@@ -176,7 +180,7 @@ export function DashboardView({
               {commandCount ?? '—'} {isId ? 'perintah' : 'commands'}
             </p>
             <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-[var(--md-on-surface)] font-display">
-              {isId ? 'Ringkasan Operasional Vortex Core' : 'Vortex Core Operations'}
+              {isId ? `Ringkasan Operasional ${APP_IDENTITY.appName}` : `${APP_IDENTITY.appName} Operations`}
             </h2>
             <p className="text-sm text-[var(--md-on-surface-variant)] max-w-2xl leading-relaxed">
               {accounts.length === 0
@@ -410,13 +414,17 @@ export function DashboardView({
 
         <GlassCard compact>
           <p className="text-xs font-medium text-[var(--md-on-surface-muted)]">
-            {isId ? 'Uptime & Reconnect' : 'Uptime & Reconnect'}
+            {isId ? 'Otomasi & View Once' : 'Automation & View Once'}
           </p>
           <p className="mt-1.5 text-2xl font-bold text-[var(--md-on-surface)] font-mono tabular-nums">
-            {formatUptime(activeRuntime?.uptimeSeconds ?? 0)}
+            {experienceMode === 'TECHNICAL'
+              ? formatUptime(activeRuntime?.uptimeSeconds ?? 0)
+              : activeAutomationsCount}
           </p>
           <p className="mt-1 text-xs text-[var(--md-on-surface-muted)] tabular-nums">
-            {totalReconnects} {isId ? 'percobaan reconnect' : 'reconnect events'}
+            {experienceMode === 'TECHNICAL'
+              ? `${totalReconnects} ${isId ? 'reconnect' : 'reconnects'} · ${activeAutomationsCount} ${isId ? 'aturan' : 'rules'}`
+              : `${activeRuntime?.viewOnceCacheCount ?? 0} VO cache · ${pluginCount ?? '—'} plugin`}
           </p>
         </GlassCard>
 

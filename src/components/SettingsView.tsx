@@ -1,29 +1,42 @@
-import React, { useRef, useState } from 'react';
-import { Check, Download, Moon, RotateCcw, Sun, Upload } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Download, EyeOff, Moon, RefreshCw, RotateCcw, Save, Sun, Upload } from 'lucide-react';
 import {
-  MATERIAL_YOU_SEEDS,
+  APP_IDENTITY,
   type BotRuntimeConfig,
+  type ExperienceMode,
   type Language,
   type MaterialYouSeedId,
   type ThemeMode,
 } from '../core/designTokens';
 import {
+  vortexApi,
+  type AccountConfigDto,
+  type AccountWithRuntimeDto,
+  type ViewOnceStatusResponseDto,
+} from '../core/apiClient';
+import {
   validateBackupPayload,
   type VortexBackupPayload,
 } from '../utils/vortexCore';
 import { GlassButton, GlassCard, GlassToggle } from './LiquidGlass';
+import { MaterialYouPalettePicker } from './MaterialYouPalettePicker';
+import { GlassDropdown } from './GlassDropdown';
 
 export interface SettingsViewProps {
   language: Language;
   themeMode: ThemeMode;
   seed: MaterialYouSeedId;
   blurScale: number;
+  experienceMode: ExperienceMode;
   config: BotRuntimeConfig;
+  activeAccount: AccountWithRuntimeDto | null;
   onChangeLanguage: (lang: Language) => void;
   onChangeThemeMode: (mode: ThemeMode) => void;
   onChangeSeed: (seed: MaterialYouSeedId) => void;
   onChangeBlurScale: (scale: number) => void;
+  onChangeExperienceMode: (mode: ExperienceMode) => void;
   onUpdateConfig: (patch: Partial<BotRuntimeConfig>) => void;
+  onRefreshAccounts: () => void;
   onExportBackup: () => void;
   onImportBackup: (payload: VortexBackupPayload) => void;
   onResetDefaults: () => void;
@@ -34,12 +47,16 @@ export function SettingsView({
   themeMode,
   seed,
   blurScale,
+  experienceMode,
   config,
+  activeAccount,
   onChangeLanguage,
   onChangeThemeMode,
   onChangeSeed,
   onChangeBlurScale,
+  onChangeExperienceMode,
   onUpdateConfig,
+  onRefreshAccounts,
   onExportBackup,
   onImportBackup,
   onResetDefaults,
@@ -47,6 +64,89 @@ export function SettingsView({
   const isId = language === 'id';
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [backupStatus, setBackupStatus] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  // Backend-synced View Once Automation state
+  const accountId = activeAccount?.id ?? null;
+  const [voStatus, setVoStatus] = useState<ViewOnceStatusResponseDto | null>(null);
+  const [voNotice, setVoNotice] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [voLoading, setVoLoading] = useState(false);
+  const [voAutoSave, setVoAutoSave] = useState(false);
+  const [voAutoReaction, setVoAutoReaction] = useState(true);
+  const [voAnyEmoji, setVoAnyEmoji] = useState(false);
+  const [voAutoReply, setVoAutoReply] = useState(true);
+  const [voDestMode, setVoDestMode] = useState<AccountConfigDto['viewOnceDestinationMode']>('SELF_CHAT');
+  const [voCustomJid, setVoCustomJid] = useState('');
+  const [voOwnerNumber, setVoOwnerNumber] = useState('');
+  const [voSaveEmojis, setVoSaveEmojis] = useState('💾');
+
+  const refreshVoStatus = useCallback(async () => {
+    if (!accountId) {
+      setVoStatus(null);
+      return;
+    }
+    setVoLoading(true);
+    try {
+      const data = await vortexApi.getViewOnceStatus(accountId);
+      setVoStatus(data);
+    } catch {
+      setVoStatus(null);
+    } finally {
+      setVoLoading(false);
+    }
+  }, [accountId]);
+
+  useEffect(() => {
+    if (!activeAccount) {
+      setVoStatus(null);
+      return;
+    }
+    const c = activeAccount.config;
+    setVoAutoSave(Boolean(c.autoSaveViewOnce));
+    setVoAutoReaction(Boolean(c.viewOnceAutoReaction));
+    setVoAnyEmoji(Boolean(c.viewOnceReactionAnyEmoji));
+    setVoAutoReply(Boolean(c.viewOnceAutoReply));
+    setVoDestMode(c.viewOnceDestinationMode ?? 'SELF_CHAT');
+    setVoCustomJid(c.viewOnceCustomJid ?? '');
+    setVoOwnerNumber(c.ownerNumber ?? '');
+    setVoSaveEmojis((c.saveEmojis ?? ['💾']).join(' '));
+    void refreshVoStatus();
+  }, [activeAccount, refreshVoStatus]);
+
+  const handleSaveViewOnceConfig = async () => {
+    if (!accountId) return;
+    setVoNotice(null);
+    const parsedEmojis = voSaveEmojis
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    try {
+      await vortexApi.updateAccount(accountId, {
+        config: {
+          autoSaveViewOnce: voAutoSave,
+          viewOnceAutoReaction: voAutoReaction,
+          viewOnceReactionAnyEmoji: voAnyEmoji,
+          viewOnceAutoReply: voAutoReply,
+          viewOnceDestinationMode: voDestMode,
+          viewOnceCustomJid: voCustomJid.trim(),
+          ownerNumber: voOwnerNumber.trim(),
+          saveEmojis: parsedEmojis.length > 0 ? parsedEmojis : ['💾'],
+        },
+      });
+      onRefreshAccounts();
+      await refreshVoStatus();
+      setVoNotice({
+        ok: true,
+        msg: isId
+          ? 'Konfigurasi View Once Automation tersimpan ke runtime.'
+          : 'View Once Automation settings saved to runtime.',
+      });
+    } catch (err) {
+      setVoNotice({
+        ok: false,
+        msg: err instanceof Error ? err.message : isId ? 'Gagal menyimpan konfigurasi.' : 'Failed to save settings.',
+      });
+    }
+  };
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -90,8 +190,8 @@ export function SettingsView({
           </h2>
           <p className="mt-1 text-sm text-[var(--md-on-surface-variant)]">
             {isId
-              ? 'Sesuaikan palet Liquid Glass × Material You ala CUYARA-Core serta konfigurasi inti Vortex.'
-              : 'Customize CUYARA-Core inspired Liquid Glass × Material You palettes and core Vortex settings.'}
+              ? `Sesuaikan palet Liquid Glass × Material You, mode pengalaman, View Once Automation, dan konfigurasi inti ${APP_IDENTITY.appName}.`
+              : `Customize Liquid Glass × Material You palettes, experience mode, View Once Automation, and core ${APP_IDENTITY.appName} settings.`}
           </p>
         </div>
 
@@ -105,17 +205,17 @@ export function SettingsView({
         </GlassButton>
       </div>
 
-      {/* Theme & Material You Palette */}
+      {/* Theme, Experience Mode & Material You Palette */}
       <GlassCard className="space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h3 className="text-base font-semibold text-[var(--md-on-surface)]">
-              {isId ? 'Tampilan & Palet Dinamis' : 'Appearance & Dynamic Palette'}
+              {isId ? 'Tampilan, Mode & Palet Dinamis' : 'Appearance, Mode & Dynamic Palette'}
             </h3>
             <p className="text-xs text-[var(--md-on-surface-muted)] mt-0.5">
               {isId
-                ? 'Porcelain Liquid Glass (Terang) atau Obsidian Liquid Glass (Gelap).'
-                : 'Porcelain Liquid Glass (Light) or Obsidian Liquid Glass (Dark).'}
+                ? 'Default Terang Porcelain Liquid Glass × Material You (opsional Gelap Obsidian).'
+                : 'Default Light Porcelain Liquid Glass × Material You (optional Obsidian Dark).'}
             </p>
           </div>
 
@@ -148,6 +248,23 @@ export function SettingsView({
             </div>
 
             <div className="inline-flex p-1 rounded-xl bg-[var(--md-surface-container)] border border-[var(--md-outline-variant)]">
+              {(['BEGINNER', 'TECHNICAL'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => onChangeExperienceMode(m)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-lg cursor-pointer ${
+                    experienceMode === m
+                      ? 'bg-[var(--md-primary)] text-[var(--md-on-primary)]'
+                      : 'text-[var(--md-on-surface-variant)]'
+                  }`}
+                >
+                  {m === 'BEGINNER' ? (isId ? 'Pemula' : 'Beginner') : isId ? 'Teknis' : 'Technical'}
+                </button>
+              ))}
+            </div>
+
+            <div className="inline-flex p-1 rounded-xl bg-[var(--md-surface-container)] border border-[var(--md-outline-variant)]">
               {(['id', 'en'] as const).map((lng) => (
                 <button
                   key={lng}
@@ -166,39 +283,11 @@ export function SettingsView({
           </div>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-          {MATERIAL_YOU_SEEDS.map((opt) => {
-            const active = opt.id === seed;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => onChangeSeed(opt.id)}
-                className={`text-left rounded-2xl p-3 border transition-colors cursor-pointer ${
-                  active
-                    ? 'border-[var(--md-primary)] bg-[var(--md-secondary-container)]'
-                    : 'border-[var(--md-outline-variant)] bg-[var(--md-surface-container-low)] hover:bg-[var(--md-surface-container)]'
-                }`}
-              >
-                <div className="flex items-center justify-between">
-                  <span
-                    className="h-7 w-7 rounded-full border border-white/40 shadow-sm"
-                    style={{
-                      background: `linear-gradient(135deg, ${opt.swatchHex}, ${opt.secondaryHex})`,
-                    }}
-                  />
-                  {active && <Check className="h-4 w-4 text-[var(--md-primary)]" />}
-                </div>
-                <p className="mt-2.5 text-xs font-semibold text-[var(--md-on-surface)]">
-                  {isId ? opt.labelId : opt.labelEn}
-                </p>
-                <p className="mt-0.5 text-[11px] text-[var(--md-on-surface-muted)] leading-snug">
-                  {isId ? opt.descriptionId : opt.descriptionEn}
-                </p>
-              </button>
-            );
-          })}
-        </div>
+        <MaterialYouPalettePicker
+          language={language}
+          seed={seed}
+          onChangeSeed={onChangeSeed}
+        />
 
         <div>
           <div className="flex justify-between text-xs mb-1">
@@ -220,6 +309,191 @@ export function SettingsView({
             className="w-full accent-[var(--md-primary)]"
           />
         </div>
+      </GlassCard>
+
+      {/* View Once Automation (Real Backend-Synced) */}
+      <GlassCard className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <EyeOff className="h-4.5 w-4.5 text-[var(--md-primary)]" />
+            <div>
+              <h3 className="text-base font-semibold text-[var(--md-on-surface)]">
+                {isId ? 'View Once Automation & Pengiriman' : 'View Once Automation & Delivery'}
+              </h3>
+              <p className="text-xs text-[var(--md-on-surface-muted)]">
+                {isId
+                  ? 'Mengatur tujuan eksplisit untuk .save, .vv me, pemicu reaksi emoji, serta pemicu balasan 1 karakter.'
+                  : 'Explicit destination routing for .save, .vv me, reaction trigger, and single-character reply trigger.'}
+              </p>
+            </div>
+          </div>
+          {accountId && (
+            <div className="flex items-center gap-2">
+              <GlassButton
+                size="sm"
+                variant="ghost"
+                icon={<RefreshCw className={`h-3.5 w-3.5 ${voLoading ? 'animate-spin' : ''}`} />}
+                onClick={() => void refreshVoStatus()}
+                disabled={voLoading}
+              >
+                {isId ? 'Cek Status' : 'Check Status'}
+              </GlassButton>
+              <GlassButton
+                size="sm"
+                icon={<Save className="h-3.5 w-3.5" />}
+                onClick={() => void handleSaveViewOnceConfig()}
+              >
+                {isId ? 'Simpan View Once' : 'Save View Once'}
+              </GlassButton>
+            </div>
+          )}
+        </div>
+
+        {!accountId ? (
+          <p className="text-sm text-[var(--md-on-surface-muted)]">
+            {isId
+              ? 'Pilih atau buat akun WhatsApp untuk mengatur View Once Automation.'
+              : 'Select or create a WhatsApp account to configure View Once Automation.'}
+          </p>
+        ) : (
+          <div className="space-y-4 pt-2 border-t border-[var(--md-outline-variant)]">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="space-y-1">
+                <GlassToggle
+                  id="tgl-vo-autosave"
+                  label={isId ? 'Auto-Save View Once' : 'Auto-Save View Once'}
+                  description={isId ? 'Otomatis unduh dan teruskan media sekali lihat ke tujuan yang dipilih.' : 'Automatically download and forward view-once media to the resolved target.'}
+                  checked={voAutoSave}
+                  onChange={setVoAutoSave}
+                />
+                <GlassToggle
+                  id="tgl-vo-reaction"
+                  label={isId ? 'Pemicu Reaksi Emoji (View Once Saja)' : 'Emoji Reaction Trigger (View Once Only)'}
+                  description={isId ? 'Bereaksi pada pesan View Once akan menyimpan & meneruskannya ke tujuan.' : 'Reacting to a genuine View Once message saves & forwards it.'}
+                  checked={voAutoReaction}
+                  onChange={setVoAutoReaction}
+                />
+                <GlassToggle
+                  id="tgl-vo-any-emoji"
+                  label={isId ? 'Terima Semua Emoji Reaksi' : 'Accept Any Reaction Emoji'}
+                  description={isId ? 'Jika mati, hanya emoji pada daftar Save Emojis yang memicu penyimpanan.' : 'When off, only emojis in Save Emojis trigger saving.'}
+                  checked={voAnyEmoji}
+                  onChange={setVoAnyEmoji}
+                />
+                <GlassToggle
+                  id="tgl-vo-reply"
+                  label={isId ? 'Pemicu Balasan 1 Karakter (View Once Saja)' : 'Single-Char Reply Trigger (View Once Only)'}
+                  description={isId ? 'Owner/Sudo cukup membalas pesan View Once dengan 1 karakter (mis. "." atau emoji).' : 'Owner/Sudo replies to a View Once message with 1 grapheme to trigger save.'}
+                  checked={voAutoReply}
+                  onChange={setVoAutoReply}
+                />
+              </div>
+
+              <div className="space-y-3">
+                <GlassDropdown
+                  label={isId ? 'Mode Tujuan Pengiriman' : 'Destination Mode'}
+                  value={voDestMode}
+                  onChange={setVoDestMode}
+                  options={[
+                    { value: 'SELF_CHAT', label: isId ? 'Self-Chat (Akun Bot Sendiri)' : 'Self-Chat (Bot Account)' },
+                    { value: 'OWNER_DM', label: isId ? 'DM Pemilik (Owner Number)' : 'Owner DM (Explicit Number)' },
+                    { value: 'CUSTOM_JID', label: isId ? 'JID Kustom' : 'Custom JID' },
+                  ]}
+                />
+
+                {voDestMode === 'OWNER_DM' && (
+                  <div>
+                    <label htmlFor="vo-owner-num" className="block text-xs text-[var(--md-on-surface-variant)] mb-1">
+                      {isId ? 'Nomor Pemilik (Format Internasional)' : 'Owner Number (International Format)'}
+                    </label>
+                    <input
+                      id="vo-owner-num"
+                      type="tel"
+                      value={voOwnerNumber}
+                      onChange={(e) => setVoOwnerNumber(e.target.value)}
+                      placeholder="628xxxxxxxxxx"
+                      className="w-full rounded-xl border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] px-3 py-2 text-sm font-mono text-[var(--md-on-surface)]"
+                    />
+                  </div>
+                )}
+
+                {voDestMode === 'CUSTOM_JID' && (
+                  <div>
+                    <label htmlFor="vo-custom-jid" className="block text-xs text-[var(--md-on-surface-variant)] mb-1">
+                      {isId ? 'JID Tujuan Kustom' : 'Custom Destination JID'}
+                    </label>
+                    <input
+                      id="vo-custom-jid"
+                      type="text"
+                      value={voCustomJid}
+                      onChange={(e) => setVoCustomJid(e.target.value)}
+                      placeholder="628xxxxxxxxxx@s.whatsapp.net"
+                      className="w-full rounded-xl border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] px-3 py-2 text-sm font-mono text-[var(--md-on-surface)]"
+                    />
+                  </div>
+                )}
+
+                {!voAnyEmoji && (
+                  <div>
+                    <label htmlFor="vo-save-emojis" className="block text-xs text-[var(--md-on-surface-variant)] mb-1">
+                      {isId ? 'Daftar Save Emojis (pisahkan spasi)' : 'Save Emojis (space-separated)'}
+                    </label>
+                    <input
+                      id="vo-save-emojis"
+                      type="text"
+                      value={voSaveEmojis}
+                      onChange={(e) => setVoSaveEmojis(e.target.value)}
+                      className="w-full rounded-xl border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] px-3 py-2 text-sm text-[var(--md-on-surface)]"
+                    />
+                  </div>
+                )}
+
+                {voStatus && (
+                  <div className="rounded-xl border border-[var(--md-outline-variant)] bg-[var(--md-surface-container-low)] p-3 text-xs space-y-1">
+                    <p className="font-semibold text-[var(--md-on-surface)]">
+                      {isId ? 'Tujuan Terverifikasi:' : 'Resolved Destination:'}{' '}
+                      <span className="font-mono text-[var(--md-primary)]">
+                        {voStatus.destination.jid ?? (isId ? 'Belum siap' : 'Unresolved')}
+                      </span>
+                    </p>
+                    {voStatus.destination.error && (
+                      <p className="text-[var(--lg-warning-text)]">{voStatus.destination.error}</p>
+                    )}
+                    <p className="text-[var(--md-on-surface-muted)] font-mono tabular-nums">
+                      Mode: {voStatus.destination.mode} · Read Receipts: {voStatus.config.readReceiptPolicy} · Downloads: {voStatus.downloadStates.length} · Deliveries: {voStatus.deliveryStates.length}
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {voNotice && (
+              <p
+                role={voNotice.ok ? 'status' : 'alert'}
+                className={`text-xs font-medium ${
+                  voNotice.ok ? 'text-[var(--lg-success-text)]' : 'text-[var(--lg-error-text)]'
+                }`}
+              >
+                {voNotice.msg}
+              </p>
+            )}
+
+            {experienceMode === 'TECHNICAL' && voStatus && voStatus.deliveryStates.length > 0 && (
+              <div className="rounded-xl border border-[var(--md-outline-variant)] bg-[var(--md-surface-container-low)] p-3 space-y-1.5">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--md-on-surface-muted)]">
+                  {isId ? 'Riwayat Pengiriman View Once Terbaru' : 'Recent View Once Delivery States'}
+                </p>
+                <div className="space-y-1 max-h-40 overflow-y-auto">
+                  {voStatus.deliveryStates.slice(0, 8).map((d) => (
+                    <p key={`${d.id}-${d.updatedAt}`} className="text-[11px] font-mono text-[var(--md-on-surface-variant)] truncate">
+                      {d.status} · {d.trigger} · {d.targetJid ?? '—'} · msgId={d.messageId ?? '—'}{d.error ? ` · err=${d.error}` : ''}
+                    </p>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </GlassCard>
 
       {/* Core Identity & Privacy Toggles */}
@@ -396,7 +670,7 @@ export function SettingsView({
 
             <div>
               <p className="text-xs font-medium text-[var(--md-on-surface-variant)] mb-1.5">
-                {isId ? 'Mode AI Riri di Grup' : 'Riri AI Group Mode'}
+                {isId ? 'Mode AI di Grup' : 'AI Group Mode'}
               </p>
               <div
                 className="inline-flex w-full p-1 rounded-xl bg-[var(--md-surface-container)] border border-[var(--md-outline-variant)]"
@@ -426,13 +700,6 @@ export function SettingsView({
           <h3 className="text-base font-semibold text-[var(--md-on-surface)] mb-2">
             {isId ? 'Otomatisasi & Privasi' : 'Automation & Privacy'}
           </h3>
-          <GlassToggle
-            id="tgl-viewonce"
-            label={isId ? 'Simpan View-Once Otomatis' : 'Auto Save View-Once'}
-            description={isId ? 'Teruskan media sekali lihat ke DM pemilik secara otomatis.' : 'Automatically copy view-once media to owner DM.'}
-            checked={config.autoSaveViewOnce}
-            onChange={(val) => onUpdateConfig({ autoSaveViewOnce: val })}
-          />
           <GlassToggle
             id="tgl-antiedit"
             label={isId ? 'Anti-Edit Pesan' : 'Anti-Edit Messages'}
@@ -488,8 +755,8 @@ export function SettingsView({
             </h3>
             <p className="text-xs text-[var(--md-on-surface-muted)] mt-0.5">
               {isId
-                ? 'Simpan atau muat ulang seluruh konfigurasi Vortex, daftar sudo, plugin aktif, ikatan stiker, dan tema Material You.'
-                : 'Export or restore your full Vortex config, sudo list, enabled plugins, sticker bindings, and Material You theme.'}
+                ? `Simpan atau muat ulang konfigurasi ${APP_IDENTITY.appName}, daftar sudo, plugin aktif, ikatan stiker, dan tema Material You.`
+                : `Export or restore your full ${APP_IDENTITY.appName} config, sudo list, enabled plugins, sticker bindings, and Material You theme.`}
             </p>
           </div>
 

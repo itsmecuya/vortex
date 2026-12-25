@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import JSZip from 'jszip';
@@ -21,6 +22,7 @@ import {
   type ReadReceiptPolicy,
 } from './bot-core/index.ts';
 import { ANDROID_BUNDLE_META } from './src/core/androidBundle.ts';
+import { resolveViewOnceDestination } from './bot-core/automationEngine.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -45,6 +47,19 @@ const accountConfigPatchSchema = z
     stickerPack: z.string().trim().min(1).max(60).optional(),
     stickerAuthor: z.string().trim().min(1).max(60).optional(),
     autoSaveViewOnce: z.boolean().optional(),
+    viewOnceAutoReaction: z.boolean().optional(),
+    viewOnceReactionAnyEmoji: z.boolean().optional(),
+    viewOnceAutoReply: z.boolean().optional(),
+    viewOnceDestinationMode: z.enum(['OWNER_DM', 'SELF_CHAT', 'CUSTOM_JID']).optional(),
+    viewOnceCustomJid: z.string().max(100).optional(),
+    afkEnabled: z.boolean().optional(),
+    afkMessage: z.string().max(1000).optional(),
+    afkCooldownSeconds: z.number().int().min(10).max(3600).optional(),
+    businessHoursEnabled: z.boolean().optional(),
+    businessHoursStart: z.string().regex(/^([01]?\d|2[0-3]):[0-5]\d$/).optional(),
+    businessHoursEnd: z.string().regex(/^([01]?\d|2[0-3]):[0-5]\d$/).optional(),
+    businessHoursDays: z.array(z.number().int().min(0).max(6)).max(7).optional(),
+    businessHoursAwayMessage: z.string().max(1000).optional(),
     antiDeleteMode: z.enum(['off', 'private', 'chat']).optional(),
     antiEditEnabled: z.boolean().optional(),
     autoReadStatus: z.boolean().optional(),
@@ -134,7 +149,7 @@ async function createApp() {
   const manager = new MultiAccountManager(DATA_DIR);
   manager.logger.info(
     'Server',
-    `Vortex Core booted on Node ${process.version} (data dir initialized, API auth: ${API_TOKEN ? 'enabled' : 'local-open'}).`
+    `WA AGENT booted on Node ${process.version} (data dir initialized, API auth: ${API_TOKEN ? 'enabled' : 'local-open'}).`
   );
 
   // Public health endpoint (non-sensitive summary)
@@ -142,7 +157,10 @@ async function createApp() {
     const caps = manager.getCapabilities();
     res.json({
       ok: true,
-      service: 'vortex-core-runtime',
+      appName: 'WA AGENT',
+      packageId: 'wa.agent.cuya',
+      version: '1.0.0',
+      service: 'wa-agent-runtime',
       node: process.version,
       authRequired: Boolean(API_TOKEN),
       geminiConfigured: caps.geminiAvailable,
@@ -420,6 +438,7 @@ async function createApp() {
       sendMedia: async (payload) => {
         const maxInline = 2 * 1024 * 1024;
         const truncated = payload.buffer.length > maxInline;
+        const targetJid = payload.toJid ?? chatId;
         mediaOutputs.push({
           kind: payload.kind,
           mimeType: payload.mimeType,
@@ -432,6 +451,7 @@ async function createApp() {
             : `data:${payload.mimeType};base64,${payload.buffer.toString('base64')}`,
           truncated,
         });
+        return { messageId: `preview-${Date.now()}`, confirmed: true, targetJid, error: null };
       },
       react: async (emoji) => {
         reactions.push(emoji);
@@ -499,7 +519,8 @@ async function createApp() {
         }
         return liveConfig;
       },
-      getOwnerJid: () => null,
+      getOwnerJid: () => resolveViewOnceDestination({ ...liveConfig, viewOnceDestinationMode: 'OWNER_DM' }, null).jid,
+      resolveViewOnceDestination: () => resolveViewOnceDestination(liveConfig, null),
       getUptimeSeconds: () => Math.floor(process.uptime()),
       getPluginSummaries: () =>
         manager.plugins.getPlugins().map((p) => ({
@@ -804,8 +825,16 @@ async function createApp() {
         ...manager.getCapabilities(),
         geminiAvailable: Boolean(account.hasCustomGeminiKey || process.env.GEMINI_API_KEY?.trim()),
       };
+      const summaries = manager.plugins.getPluginSummaries(account.pluginStates, caps).map((p) => ({
+        ...p,
+        sha256: crypto
+          .createHash('sha256')
+          .update(`${p.id}:${p.name}:${p.category}:${p.commands.map((c) => c.name).sort().join(',')}`)
+          .digest('hex')
+          .slice(0, 16),
+      }));
       res.json({
-        plugins: manager.plugins.getPluginSummaries(account.pluginStates, caps),
+        plugins: summaries,
       });
     } catch (err) {
       res.status(400).json({ error: sanitizeErrorMessage(err) });
@@ -949,6 +978,242 @@ async function createApp() {
       }
       const policy = manager.db.updateGroupPolicy(accountId, groupJid, parsed.data);
       res.json({ policy });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  // --- View Once Live Download & Delivery Status ---
+
+  api.get('/accounts/:id/view-once-status', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const account = manager.db.getAccount(accountId);
+      if (!account) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const rt = manager.getRuntime(accountId);
+      const dest = rt ? rt.getViewOnceDestination(account) : resolveViewOnceDestination(account.config, null);
+      res.json({
+        accountId,
+        destination: dest,
+        config: {
+          autoSaveViewOnce: account.config.autoSaveViewOnce,
+          viewOnceAutoReaction: account.config.viewOnceAutoReaction,
+          viewOnceReactionAnyEmoji: account.config.viewOnceReactionAnyEmoji,
+          viewOnceAutoReply: account.config.viewOnceAutoReply,
+          viewOnceDestinationMode: account.config.viewOnceDestinationMode,
+          viewOnceCustomJid: account.config.viewOnceCustomJid,
+          saveEmojis: account.config.saveEmojis,
+          readReceiptPolicy: account.config.readReceiptPolicy,
+        },
+        downloadStates: rt?.listViewOnceStates() ?? [],
+        deliveryStates: rt?.listViewOnceDeliveryStates() ?? [],
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  // --- Automation Studio (IF/ELSE Rules & Logs) ---
+
+  const automationRuleSchema = z.object({
+    name: z.string().trim().min(1).max(80),
+    enabled: z.boolean().default(true),
+    scope: z.enum(['all', 'private', 'group']).default('all'),
+    matchType: z.enum(['contains', 'equals', 'starts_with', 'regex']).default('contains'),
+    keyword: z.string().max(200).default(''),
+    senderFilter: z.string().max(300).default(''),
+    timeStart: z.string().max(10).default(''),
+    timeEnd: z.string().max(10).default(''),
+    responseText: z.string().max(2000).default(''),
+    elseResponseText: z.string().max(2000).default(''),
+    cooldownSeconds: z.number().int().min(0).max(86400).default(30),
+  });
+
+  api.get('/accounts/:id/automations', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      res.json({ rules: manager.db.listAutomationRules(accountId) });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/automations', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const parsed = automationRuleSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid automation rule.' });
+        return;
+      }
+      const rule = manager.db.createAutomationRule({
+        id: `ar-${crypto.randomBytes(6).toString('hex')}`,
+        accountId,
+        ...parsed.data,
+      });
+      res.status(201).json({ rule });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.patch('/accounts/:id/automations/:ruleId', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const parsed = automationRuleSchema.partial().safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid automation rule patch.' });
+        return;
+      }
+      const rule = manager.db.updateAutomationRule(accountId, String(req.params.ruleId), parsed.data);
+      if (!rule) {
+        res.status(404).json({ error: 'Automation rule not found.' });
+        return;
+      }
+      res.json({ rule });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.delete('/accounts/:id/automations/:ruleId', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const ok = manager.db.deleteAutomationRule(accountId, String(req.params.ruleId));
+      res.json({ ok });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/automation-logs', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const limit = Number(req.query.limit || 100);
+      res.json({ logs: manager.db.listAutomationLogs(accountId, limit) });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  // --- Personal Vault (CRUD, Search, JSON Export/Import) ---
+
+  const vaultItemSchema = z.object({
+    id: z.string().trim().min(1).max(64).optional(),
+    category: z.enum(['note', 'message', 'media_ref', 'template', 'contact']).default('note'),
+    title: z.string().trim().min(1).max(120),
+    content: z.string().max(10000).default(''),
+    tags: z.array(z.string().trim().max(32)).max(12).default([]),
+    sourceChatId: z.string().max(100).nullable().default(null),
+  });
+
+  api.get('/accounts/:id/vault', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const category = typeof req.query.category === 'string' ? req.query.category : undefined;
+      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+      res.json({ items: manager.db.listVaultItems(accountId, { category, search }) });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/vault', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const parsed = vaultItemSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid vault item.' });
+        return;
+      }
+      const item = manager.db.upsertVaultItem({
+        id: parsed.data.id ?? `vi-${crypto.randomBytes(6).toString('hex')}`,
+        accountId,
+        category: parsed.data.category,
+        title: parsed.data.title,
+        content: parsed.data.content,
+        tags: parsed.data.tags,
+        sourceChatId: parsed.data.sourceChatId,
+      });
+      res.status(201).json({ item });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.delete('/accounts/:id/vault/:itemId', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const ok = manager.db.deleteVaultItem(accountId, String(req.params.itemId));
+      res.json({ ok });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/vault/export', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const items = manager.db.listVaultItems(accountId);
+      res.json({
+        appName: 'WA AGENT',
+        packageId: 'wa.agent.cuya',
+        schemaVersion: 1,
+        exportedAt: new Date().toISOString(),
+        accountId,
+        items,
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/vault/import', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const schema = z.object({ items: z.array(vaultItemSchema).max(500) });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid vault import payload.' });
+        return;
+      }
+      let imported = 0;
+      for (const raw of parsed.data.items) {
+        manager.db.upsertVaultItem({
+          id: raw.id ?? `vi-${crypto.randomBytes(6).toString('hex')}`,
+          accountId,
+          category: raw.category,
+          title: raw.title,
+          content: raw.content,
+          tags: raw.tags,
+          sourceChatId: raw.sourceChatId,
+        });
+        imported += 1;
+      }
+      res.json({ ok: true, imported });
     } catch (err) {
       res.status(400).json({ error: sanitizeErrorMessage(err) });
     }
@@ -1264,11 +1529,11 @@ async function createApp() {
   }
 
   const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Vortex Core Studio running at http://localhost:${PORT}`);
+    console.log(`WA AGENT Console running at http://localhost:${PORT}`);
   });
 
   const gracefulShutdown = async (signal: string) => {
-    console.log(`Received ${signal}; shutting down Vortex runtimes cleanly...`);
+    console.log(`Received ${signal}; shutting down WA AGENT runtimes cleanly...`);
     await manager.shutdownAll();
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 5000).unref();

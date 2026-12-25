@@ -147,8 +147,8 @@ export function buildMediaCommand(opts: MediaCommandOptions): MediaCommandResult
   const duration = Math.max(1, Math.min(12, Math.round(opts.maxDurationSec)));
   const quality = Math.max(25, Math.min(100, Math.round(opts.quality)));
   const bitrate = Math.max(32, Math.min(320, Math.round(opts.audioBitrateKbps)));
-  const pack = escapeShellArg(opts.packName.trim() || 'Vortex Core');
-  const author = escapeShellArg(opts.authorName.trim() || 'Vortex Android');
+  const pack = escapeShellArg(opts.packName.trim() || 'WA AGENT');
+  const author = escapeShellArg(opts.authorName.trim() || 'WA AGENT');
 
   switch (opts.preset) {
     case 'sticker-fit':
@@ -395,7 +395,7 @@ export function buildVortexExportConfig(input: BuildVortexExportConfigInput): Vo
     typeof cfg.ownerNumber === 'string' ? normalizePhoneNumber(cfg.ownerNumber).slice(0, 15) : '';
 
   return {
-    botName: clampString(cfg.botName, 'Vortex', 40),
+    botName: clampString(cfg.botName, 'WA AGENT', 40),
     ownerName: clampString(cfg.ownerName, 'Owner', 40),
     ownerNumber: ownerDigits,
     prefix: clampString(cfg.prefix, '.', 3),
@@ -403,8 +403,8 @@ export function buildVortexExportConfig(input: BuildVortexExportConfigInput): Vo
     usePairingCode: typeof cfg.usePairingCode === 'boolean' ? cfg.usePairingCode : true,
     aiName: clampString(cfg.aiName, 'Riri', 30),
     aiGroupMode: safeAiGroup,
-    stickerPack: clampString(cfg.stickerPack, 'Vortex Core', 40),
-    stickerAuthor: clampString(cfg.stickerAuthor, 'Vortex Android', 40),
+    stickerPack: clampString(cfg.stickerPack, 'WA AGENT', 40),
+    stickerAuthor: clampString(cfg.stickerAuthor, 'WA AGENT', 40),
     autoSaveViewOnce: typeof cfg.autoSaveViewOnce === 'boolean' ? cfg.autoSaveViewOnce : true,
     antiDeleteMode: safeAntiDelete,
     antiEditEnabled: typeof cfg.antiEditEnabled === 'boolean' ? cfg.antiEditEnabled : true,
@@ -654,8 +654,8 @@ export function simulateVortexCommand(rawInput: string, ctx: SimulatorContext): 
   // Natural language mention of runtime stack
   if (normalized.includes('node') || normalized.includes('baileys') || normalized.includes('android')) {
     return isId
-      ? `Arsitektur Vortex Core Android 16 (API 36 / arm64-v8a):\n1. BotForegroundService (dataSync) menjaga proses tetap hidup.\n2. RuntimeAssetExtractor mengekstrak Node.js 22, FFmpeg, FFprobe & ImageMagick.\n3. Socket @whiskeysockets/baileys 7.0.2 memuat vortex.config.json (${activePlugins.length} plugin aktif).`
-      : `Vortex Core Android 16 (API 36 / arm64-v8a) architecture:\n1. BotForegroundService (dataSync) keeps the runtime alive.\n2. RuntimeAssetExtractor unpacks Node.js 22, FFmpeg, FFprobe & ImageMagick.\n3. @whiskeysockets/baileys 7.0.2 loads vortex.config.json (${activePlugins.length} enabled plugins).`;
+      ? `Arsitektur WA AGENT Android 16 (API 36 / arm64-v8a):\n1. BotForegroundService (dataSync) menjaga proses tetap hidup.\n2. RuntimeAssetExtractor mengekstrak Node.js 22, FFmpeg, FFprobe & ImageMagick.\n3. Socket @whiskeysockets/baileys 7.0.2 memuat konfigurasi (${activePlugins.length} plugin aktif).`
+      : `WA AGENT Android 16 (API 36 / arm64-v8a) architecture:\n1. BotForegroundService (dataSync) keeps the runtime alive.\n2. RuntimeAssetExtractor unpacks Node.js 22, FFmpeg, FFprobe & ImageMagick.\n3. @whiskeysockets/baileys 7.0.2 loads configuration (${activePlugins.length} enabled plugins).`;
   }
 
   return isId

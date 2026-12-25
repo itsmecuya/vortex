@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Vortex Core</string>
-    <string name="notification_channel_name">Vortex Bot Runtime</string>
-    <string name="notification_channel_desc">Keeps the local WhatsApp bot runtime active in the background.</string>
+    <string name="app_name">WA AGENT</string>
+    <string name="notification_channel_name">WA AGENT Runtime</string>
+    <string name="notification_channel_desc">Keeps the local WA AGENT WhatsApp runtime active in the background.</string>
 </resources>

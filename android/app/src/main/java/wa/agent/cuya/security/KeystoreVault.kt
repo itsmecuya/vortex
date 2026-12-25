@@ -1,4 +1,4 @@
-package com.vortex.core.security
+package wa.agent.cuya.security
 
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties

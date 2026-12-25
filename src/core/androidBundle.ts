@@ -8,8 +8,8 @@ export interface AndroidBundleFile {
 }
 
 export const ANDROID_BUNDLE_META = {
-  appName: 'Vortex Core',
-  packageId: 'com.vortex.core',
+  appName: 'WA AGENT',
+  packageId: 'wa.agent.cuya',
   versionName: '1.0.0',
   versionCode: 1,
   compileSdk: 36,
@@ -29,8 +29,8 @@ export function buildAndroidProjectFiles(): AndroidBundleFile[] {
       path: 'settings.gradle.kts',
       language: 'kotlin',
       category: 'gradle',
-      summaryId: 'Konfigurasi repositori Gradle Kotlin DSL untuk proyek Vortex Core',
-      summaryEn: 'Gradle Kotlin DSL repository settings for Vortex Core',
+      summaryId: 'Konfigurasi repositori Gradle Kotlin DSL untuk proyek WA AGENT',
+      summaryEn: 'Gradle Kotlin DSL repository settings for WA AGENT',
       content: `pluginManagement {
     repositories {
         google()
@@ -47,7 +47,7 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "VortexCore"
+rootProject.name = "WA-AGENT"
 include(":app")
 `,
     },
@@ -73,11 +73,11 @@ include(":app")
 }
 
 android {
-    namespace = "com.vortex.core"
+    namespace = "wa.agent.cuya"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.vortex.core"
+        applicationId = "wa.agent.cuya"
         minSdk = 26
         targetSdk = 36
         versionCode = 1
@@ -149,9 +149,11 @@ dependencies {
         android:enableOnBackInvokedCallback="true"
         android:resizeableActivity="true"
         android:extractNativeLibs="false"
-        android:label="Vortex Core"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="WA AGENT"
         android:supportsRtl="true"
-        android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
+        android:theme="@style/Theme.WaAgent">
 
         <activity
             android:name=".MainActivity"
@@ -205,12 +207,12 @@ dependencies {
 `,
     },
     {
-      path: 'android/app/src/main/java/com/vortex/core/MainActivity.kt',
+      path: 'android/app/src/main/java/wa/agent/cuya/MainActivity.kt',
       language: 'kotlin',
       category: 'kotlin',
       summaryId: 'Host WebView Liquid Glass × Material You dengan jembatan Android native',
       summaryEn: 'WebView host for the Liquid Glass × Material You dashboard with native Android bridge',
-      content: `package com.vortex.core
+      content: `package wa.agent.cuya
 
 import android.annotation.SuppressLint
 import android.content.Intent
@@ -222,7 +224,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import com.vortex.core.service.BotForegroundService
+import wa.agent.cuya.service.BotForegroundService
 
 class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
@@ -271,12 +273,12 @@ class MainActivity : AppCompatActivity() {
 `,
     },
     {
-      path: 'android/app/src/main/java/com/vortex/core/service/BotForegroundService.kt',
+      path: 'android/app/src/main/java/wa/agent/cuya/service/BotForegroundService.kt',
       language: 'kotlin',
       category: 'kotlin',
       summaryId: 'Foreground Service Android 16 (dataSync) pengelola proses Node.js 22 & WakeLock',
       summaryEn: 'Android 16 dataSync Foreground Service managing the local Node.js 22 runtime & WakeLock',
-      content: `package com.vortex.core.service
+      content: `package wa.agent.cuya.service
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -289,17 +291,17 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
-import com.vortex.core.MainActivity
-import com.vortex.core.runtime.LocalNodeRuntimeEngine
-import com.vortex.core.runtime.RuntimeAssetExtractor
+import wa.agent.cuya.MainActivity
+import wa.agent.cuya.runtime.LocalNodeRuntimeEngine
+import wa.agent.cuya.runtime.RuntimeAssetExtractor
 
 class BotForegroundService : Service() {
 
     companion object {
         const val CHANNEL_ID = "vortex_bot_runtime"
         const val NOTIFICATION_ID = 2207
-        const val ACTION_START = "com.vortex.core.ACTION_START"
-        const val ACTION_STOP = "com.vortex.core.ACTION_STOP"
+        const val ACTION_START = "wa.agent.cuya.ACTION_START"
+        const val ACTION_STOP = "wa.agent.cuya.ACTION_STOP"
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -374,7 +376,7 @@ class BotForegroundService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Vortex Core")
+            .setContentTitle("WA AGENT")
             .setContentText(statusText)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setOngoing(true)
@@ -386,7 +388,7 @@ class BotForegroundService : Service() {
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Vortex WhatsApp Bot Runtime",
+            "WA AGENT Runtime",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
             description = "Keeps the embedded Node.js 22 & Baileys 7.0.2 runtime active"
@@ -406,12 +408,12 @@ class BotForegroundService : Service() {
 `,
     },
     {
-      path: 'android/app/src/main/java/com/vortex/core/runtime/RuntimeAssetExtractor.kt',
+      path: 'android/app/src/main/java/wa/agent/cuya/runtime/RuntimeAssetExtractor.kt',
       language: 'kotlin',
       category: 'kotlin',
-      summaryId: 'Ekstraktor aset runtime Node.js 22, plugins Vortex, dan binary arm64-v8a ke internal storage',
-      summaryEn: 'Extracts Node.js 22 runtime, Vortex plugins, and arm64-v8a binaries into internal storage',
-      content: `package com.vortex.core.runtime
+      summaryId: 'Ekstraktor aset runtime Node.js 22, plugins WA AGENT, dan binary arm64-v8a ke internal storage',
+      summaryEn: 'Extracts Node.js 22 runtime, WA AGENT plugins, and arm64-v8a binaries into internal storage',
+      content: `package wa.agent.cuya.runtime
 
 import android.content.Context
 import java.io.File
@@ -467,12 +469,12 @@ class RuntimeAssetExtractor(private val context: Context) {
 `,
     },
     {
-      path: 'android/app/src/main/java/com/vortex/core/runtime/LocalNodeRuntimeEngine.kt',
+      path: 'android/app/src/main/java/wa/agent/cuya/runtime/LocalNodeRuntimeEngine.kt',
       language: 'kotlin',
       category: 'kotlin',
       summaryId: 'Peluncur subproses Node.js 22 lokal dengan injeksi PATH untuk FFmpeg, FFprobe, dan ImageMagick',
       summaryEn: 'Local Node.js 22 subprocess launcher injecting PATH for FFmpeg, FFprobe, and ImageMagick',
-      content: `package com.vortex.core.runtime
+      content: `package wa.agent.cuya.runtime
 
 import android.content.Context
 import android.util.Log
@@ -540,12 +542,12 @@ class LocalNodeRuntimeEngine(
 `,
     },
     {
-      path: 'android/app/src/main/java/com/vortex/core/runtime/AndroidNativeMediaBridge.kt',
+      path: 'android/app/src/main/java/wa/agent/cuya/runtime/AndroidNativeMediaBridge.kt',
       language: 'kotlin',
       category: 'kotlin',
       summaryId: 'Jembatan native eksekusi FFmpeg, FFprobe, dan ImageMagick arm64-v8a dari Kotlin',
       summaryEn: 'Native Kotlin bridge executing bundled arm64-v8a FFmpeg, FFprobe, and ImageMagick binaries',
-      content: `package com.vortex.core.runtime
+      content: `package wa.agent.cuya.runtime
 
 import java.io.File
 
@@ -604,12 +606,12 @@ class AndroidNativeMediaBridge(private val binDir: File) {
 `,
     },
     {
-      path: 'android/app/src/main/java/com/vortex/core/service/BootCompletedReceiver.kt',
+      path: 'android/app/src/main/java/wa/agent/cuya/service/BootCompletedReceiver.kt',
       language: 'kotlin',
       category: 'kotlin',
       summaryId: 'Penerima boot Android untuk memulihkan sesi Foreground Service setelah restart',
       summaryEn: 'Boot receiver restoring the Foreground Service notification after reboot',
-      content: `package com.vortex.core.service
+      content: `package wa.agent.cuya.service
 
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -640,10 +642,10 @@ class BootCompletedReceiver : BroadcastReceiver() {
       path: 'android/app/src/main/assets/bot-runtime/package.json',
       language: 'json',
       category: 'nodejs',
-      summaryId: 'Manifest runtime Node.js 22 & @whiskeysockets/baileys 7.0.2 untuk Vortex Core',
-      summaryEn: 'Node.js 22 & @whiskeysockets/baileys 7.0.2 runtime manifest for Vortex Core',
+      summaryId: 'Manifest runtime Node.js 22 & @whiskeysockets/baileys 7.0.2 untuk WA AGENT',
+      summaryEn: 'Node.js 22 & @whiskeysockets/baileys 7.0.2 runtime manifest for WA AGENT',
       content: `{
-  "name": "vortex-core-android-runtime",
+  "name": "wa-agent-android-runtime",
   "version": "1.0.0",
   "description": "Standalone Node.js 22 + Baileys 7.0.2 runtime importing teethaking/Vortex-WhatsApp-AI-Bot",
   "main": "index.js",
@@ -719,7 +721,7 @@ async function startSocket({ phoneNumber, usePairingCode } = {}) {
     version,
     logger: pino({ level: 'silent' }),
     auth: state,
-    browser: ['Vortex Core Android', 'Chrome', '1.0.0'],
+    browser: ['WA AGENT Android', 'Chrome', '1.0.0'],
   });
 
   sock.ev.on('creds.update', saveCreds);
@@ -768,7 +770,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(\`Vortex Core local bridge ready on http://\${HOST}:\${PORT}\`);
+  console.log(\`WA AGENT local bridge ready on http://\${HOST}:\${PORT}\`);
 });
 `,
     },
@@ -801,7 +803,7 @@ Place prebuilt static **arm64-v8a** binaries (16 KB ELF page-aligned for Android
       category: 'ci',
       summaryId: 'Workflow GitHub Actions otomatis untuk build APK arm64-v8a Android 16',
       summaryEn: 'Automated GitHub Actions workflow compiling the Android 16 arm64-v8a APK',
-      content: `name: Build Vortex Core Android 16 APK
+      content: `name: Build WA AGENT Android 16 APK
 
 on:
   push:
@@ -832,7 +834,7 @@ jobs:
           mkdir -p android/app/src/main/assets/web
           cp -r dist/* android/app/src/main/assets/web/
 
-      - name: Install Vortex Bot Runtime Dependencies
+      - name: Install WA AGENT Bot Runtime Dependencies
         working-directory: android/app/src/main/assets/bot-runtime
         run: npm install --omit=dev
 
@@ -843,7 +845,7 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: vortex-core-arm64-v8a-apk
+          name: wa-agent-arm64-v8a-apk
           path: android/app/build/outputs/apk/debug/*.apk
 `,
     },

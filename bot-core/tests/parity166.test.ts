@@ -159,6 +159,11 @@ function createHarness(tmpDir: string) {
           fileName: payload.fileName,
           toJid: payload.toJid,
         });
+        return {
+          messageId: `parity-media-${mediaOut.length}`,
+          confirmed: true,
+          targetJid: payload.toJid ?? '628000000000@s.whatsapp.net',
+        };
       },
       sendSoundSticker: async (payload) => {
         mediaOut.push({

@@ -276,9 +276,25 @@ export function createToolsExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
         category: 'Privacy',
         permission: 'sudo',
         handler: async (ctx) => {
-          const target = ctx.getOwnerJid();
+          let target: string | null = null;
+          let destMode = 'OWNER_DM';
+          if (ctx.resolveViewOnceDestination) {
+            const dest = ctx.resolveViewOnceDestination();
+            destMode = dest.mode;
+            if (!dest.jid) {
+              await ctx.reply(
+                `[DESTINATION_UNRESOLVED] ${dest.error ?? 'Tujuan pengiriman View Once belum dikonfigurasi.'}`
+              );
+              return;
+            }
+            target = dest.jid;
+          } else {
+            target = ctx.getOwnerJid()?.replace(/:\d+/, '') ?? null;
+          }
           if (!target) {
-            await ctx.reply('Owner JID is not configured yet.');
+            await ctx.reply(
+              '[DESTINATION_UNRESOLVED] Owner JID not configured (belum dikonfigurasi). Atur Owner Number di Pengaturan atau pilih SELF_CHAT / CUSTOM_JID.'
+            );
             return;
           }
           if (ctx.resolveViewOnceMedia) {
@@ -295,7 +311,7 @@ export function createToolsExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
                         : resolved.type === 'sticker'
                           ? 'sticker'
                           : 'image';
-                await ctx.sendMedia({
+                const sent = await ctx.sendMedia({
                   kind: sendKind,
                   buffer: resolved.buffer,
                   mimeType: resolved.mimeType,
@@ -304,7 +320,13 @@ export function createToolsExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
                   ptt: resolved.ptt,
                   toJid: target,
                 });
-                await ctx.reply('Saved media copy to owner DM.');
+                if (!sent?.confirmed || !sent.messageId) {
+                  await ctx.reply(
+                    `[DELIVERY_FAILED] Media ${resolved.type} gagal dikonfirmasi WhatsApp ke ${destMode} (${target}). ${sent?.error ?? ''}`
+                  );
+                  return;
+                }
+                await ctx.reply(`Saved media copy to ${destMode} (id: ${sent.messageId.slice(0, 10)}).`);
                 return;
               }
               if (
@@ -314,8 +336,14 @@ export function createToolsExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
                 ctx.relayMediaCopy
               ) {
                 try {
-                  await ctx.relayMediaCopy(target, resolved.mediaKeyField, resolved.rawMediaNode);
-                  await ctx.reply('Saved media copy to owner DM.');
+                  const relayed = await ctx.relayMediaCopy(target, resolved.mediaKeyField, resolved.rawMediaNode);
+                  if (!relayed?.confirmed || !relayed.messageId) {
+                    await ctx.reply(
+                      `[DELIVERY_FAILED] Relay copy ${resolved.type} gagal dikonfirmasi WhatsApp ke ${destMode} (${target}). ${relayed?.error ?? ''}`
+                    );
+                    return;
+                  }
+                  await ctx.reply(`Saved media copy to ${destMode} (id: ${relayed.messageId.slice(0, 10)}).`);
                   return;
                 } catch (relayErr) {
                   const statusLabel = resolved.status ? ` [${resolved.status}]` : '';
@@ -349,14 +377,20 @@ export function createToolsExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
                     : media.kind === 'DOCUMENT'
                       ? 'document'
                       : 'image';
-            await ctx.sendMedia({
+            const sent = await ctx.sendMedia({
               kind: sendKind,
               buffer: media.buffer,
               mimeType: media.mimeType,
               caption: ctx.quoted?.text || 'Saved message',
               toJid: target,
             });
-            await ctx.reply('Saved media copy to owner DM.');
+            if (!sent?.confirmed || !sent.messageId) {
+              await ctx.reply(
+                `[DELIVERY_FAILED] Media gagal dikonfirmasi WhatsApp ke ${destMode} (${target}). ${sent?.error ?? ''}`
+              );
+              return;
+            }
+            await ctx.reply(`Saved media copy to ${destMode} (id: ${sent.messageId.slice(0, 10)}).`);
             return;
           }
           if (ctx.quoted?.text) {

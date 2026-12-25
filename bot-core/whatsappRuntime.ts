@@ -22,11 +22,13 @@ import type {
   ConnectionState,
   ConversationSummary,
   DisconnectCategory,
+  MediaSendResult,
   MessageKind,
   QuotedRef,
   ReconnectHistoryEvent,
   SessionHealth,
   StoredMessage,
+  ViewOnceDeliveryStatus,
   ViewOnceStatus,
 } from './types.ts';
 import { VortexDatabase } from './database.ts';
@@ -43,6 +45,12 @@ import { resolveSafeSubpath, sanitizeFileName } from './security.ts';
 import { AccountMessageCache, SentMessageTracker } from './messageCache.ts';
 import { ViewOnceCache } from './viewOnceCache.ts';
 import { installSoundStickerSupport, sendSoundSticker as sendSoundStickerRelay } from './soundSticker.ts';
+import {
+  evaluateAutomationRules,
+  isSingleGraphemeTrigger,
+  isWithinBusinessHours,
+  resolveViewOnceDestination,
+} from './automationEngine.ts';
 
 // Install Baileys protobuf encode/decode support for field-134 sound stickers once before any socket is created.
 installSoundStickerSupport(proto as never, { warn: () => undefined });
@@ -533,7 +541,23 @@ export class WhatsAppAccountRuntime {
     { status: ViewOnceStatus; updatedAt: number; error: string | null; source: string | null }
   >();
   private readonly viewOnceInFlight = new Map<string, Promise<Buffer | null>>();
+  private readonly viewOnceDeliveryStates = new Map<
+    string,
+    {
+      status: ViewOnceDeliveryStatus;
+      trigger: 'command' | 'reaction' | 'reply' | 'autosave';
+      targetJid: string | null;
+      messageId: string | null;
+      error: string | null;
+      updatedAt: number;
+    }
+  >();
+  private readonly viewOnceDelivered = new Map<string, { at: number; messageId: string }>();
+  private readonly viewOnceSendInFlight = new Map<string, Promise<MediaSendResult>>();
   private readonly messageReady = new Map<string, Promise<void>>();
+  private readonly automationLastFired = new Map<string, number>();
+  private readonly afkLastFired = new Map<string, number>();
+  private readonly businessHoursLastFired = new Map<string, number>();
   private readonly mediaDownloader?: (waMsg: WAMessage) => Promise<Buffer>;
 
   private readonly silentLogger = pino({ level: 'silent' });
@@ -617,6 +641,65 @@ export class WhatsAppAccountRuntime {
     source: string | null;
   }> {
     return Array.from(this.viewOnceStates.entries()).map(([id, s]) => ({ id, ...s }));
+  }
+
+  private setViewOnceDeliveryStatus(
+    waMessageId: string,
+    info: {
+      status: ViewOnceDeliveryStatus;
+      trigger: 'command' | 'reaction' | 'reply' | 'autosave';
+      targetJid: string | null;
+      messageId: string | null;
+      error: string | null;
+    }
+  ): void {
+    this.viewOnceDeliveryStates.delete(waMessageId);
+    this.viewOnceDeliveryStates.set(waMessageId, { ...info, updatedAt: Date.now() });
+    while (this.viewOnceDeliveryStates.size > 500) {
+      const oldest = this.viewOnceDeliveryStates.keys().next().value;
+      if (!oldest) break;
+      this.viewOnceDeliveryStates.delete(oldest);
+    }
+  }
+
+  listViewOnceDeliveryStates(): Array<{
+    id: string;
+    status: ViewOnceDeliveryStatus;
+    trigger: 'command' | 'reaction' | 'reply' | 'autosave';
+    targetJid: string | null;
+    messageId: string | null;
+    error: string | null;
+    updatedAt: number;
+  }> {
+    return Array.from(this.viewOnceDeliveryStates.entries()).map(([id, s]) => ({ id, ...s }));
+  }
+
+  getViewOnceDestination(account?: AccountRecord) {
+    const resolved = account ?? this.db.getAccount(this.accountId);
+    if (!resolved) {
+      return { jid: null, mode: 'OWNER_DM' as const, error: 'Account not found.' };
+    }
+    return resolveViewOnceDestination(resolved.config, this.connectedJid);
+  }
+
+  private isGenuineViewOnceMessage(
+    remoteJid: string,
+    targetId: string,
+    quotedRaw?: unknown
+  ): boolean {
+    if (this.voCache.has(targetId)) return true;
+    const cachedMsg = this.msgCache.get(remoteJid, targetId) ?? this.msgCache.find(targetId);
+    if (cachedMsg?.message) {
+      const u = unwrapMessageContent(cachedMsg.message);
+      if (u.isViewOnce) return true;
+    }
+    if (quotedRaw) {
+      const qu = unwrapMessageContent(quotedRaw);
+      if (qu.isViewOnce) return true;
+    }
+    const stored = this.db.getMessageByWaId(this.accountId, remoteJid, targetId);
+    if (stored?.isViewOnce) return true;
+    return false;
   }
 
   private classifyDownloadError(err: unknown): {
@@ -1143,6 +1226,9 @@ export class WhatsAppAccountRuntime {
     this.sentTracker.clear();
     this.viewOnceStates.clear();
     this.viewOnceInFlight.clear();
+    this.viewOnceDeliveryStates.clear();
+    this.viewOnceDelivered.clear();
+    this.viewOnceSendInFlight.clear();
     this.messageReady.clear();
     this.cachedStatuses.clear();
     this.groupMetaCache.clear();
@@ -1490,15 +1576,26 @@ export class WhatsAppAccountRuntime {
 
         const { content, isViewOnce } = unwrapMessageContent(waMsg.message);
 
-        // Handle reaction emoji-save (owner / sudo only)
+        // Handle View Once reaction trigger (owner / sudo only, strictly verified View Once)
         const reaction = content.reactionMessage as { text?: string; key?: { remoteJid?: string; id?: string; participant?: string } } | undefined;
         if (reaction?.text && reaction.key?.id && payload.type === 'notify') {
+          const reactSaveEnabled =
+            account.config.viewOnceAutoReaction !== false &&
+            this.db.getKv(`reactsave:${this.accountId}`) !== 'off';
           const isOwnerR = isOwnerSender(senderDigits, fromMe, account.config);
           const isSudoR = isSudoSender(senderDigits, isOwnerR, account.config);
-          if ((isOwnerR || isSudoR) && account.config.saveEmojis.length > 0) {
+          if (reactSaveEnabled && (isOwnerR || isSudoR)) {
             const norm = (e: string) => e.replace(/\uFE0F/g, '');
-            if (account.config.saveEmojis.some((e) => norm(e) === norm(reaction.text!))) {
-              void this.handleReactionSave(reaction.key.remoteJid ?? chatId, reaction.key.id, account);
+            const matchesConfiguredEmoji =
+              account.config.viewOnceReactionAnyEmoji !== false ||
+              account.config.saveEmojis.some((e) => norm(e) === norm(reaction.text!));
+            if (matchesConfiguredEmoji) {
+              void this.forwardViewOnceToDestination(
+                reaction.key.remoteJid ?? chatId,
+                reaction.key.id,
+                'reaction',
+                account
+              );
             }
           }
           continue;
@@ -1708,7 +1805,103 @@ export class WhatsAppAccountRuntime {
             .catch(() => undefined);
         }
 
+        // Single-character / single-emoji Reply Trigger — STRICTLY only for genuine View Once messages
+        if (
+          account.config.viewOnceAutoReply !== false &&
+          !isCommand &&
+          (isOwner || isSudo) &&
+          classified.quoted?.waMessageId &&
+          isSingleGraphemeTrigger(classified.text) &&
+          classified.text.trim() !== account.config.prefix
+        ) {
+          const qCtxForVo = extractContextInfo(content) as { quotedMessage?: unknown } | undefined;
+          if (this.isGenuineViewOnceMessage(chatId, classified.quoted.waMessageId, qCtxForVo?.quotedMessage)) {
+            await this.forwardViewOnceToDestination(
+              chatId,
+              classified.quoted.waMessageId,
+              'reply',
+              account,
+              qCtxForVo?.quotedMessage
+            );
+            continue;
+          }
+        }
+
         if (fromMe && !isCommand) continue;
+
+        // Automation Studio IF/ELSE rules (with anti-loop + cooldown + SQLite audit log)
+        if (!fromMe && !isCommand && classified.text.trim()) {
+          const rules = this.db.listAutomationRules(this.accountId);
+          if (rules.length > 0) {
+            const evalRes = evaluateAutomationRules(
+              rules,
+              {
+                text: classified.text,
+                chatId,
+                senderJid,
+                senderDigits,
+                isGroup,
+                fromMe,
+                isBotGenerated: false,
+                timeZone: account.config.timezone || 'Asia/Jakarta',
+              },
+              { nowMs: Date.now(), lastFiredByRuleChat: this.automationLastFired }
+            );
+            if (evalRes.match) {
+              const { rule, branch, responseText } = evalRes.match;
+              this.automationLastFired.set(`${rule.id}|${chatId}`, Date.now());
+              try {
+                await this.sendText(chatId, responseText, waMsg);
+                this.db.addAutomationLog({
+                  id: `al-${crypto.randomBytes(8).toString('hex')}`,
+                  accountId: this.accountId,
+                  ruleId: rule.id,
+                  ruleName: rule.name,
+                  chatId,
+                  senderJid,
+                  branch,
+                  status: 'SENT',
+                  detail: responseText.slice(0, 120),
+                });
+              } catch (err) {
+                this.db.addAutomationLog({
+                  id: `al-${crypto.randomBytes(8).toString('hex')}`,
+                  accountId: this.accountId,
+                  ruleId: rule.id,
+                  ruleName: rule.name,
+                  chatId,
+                  senderJid,
+                  branch,
+                  status: 'FAILED',
+                  detail: sanitizeErrorMessage(err),
+                });
+              }
+            }
+          }
+
+          // AFK & Business Hours auto-response (private chats by default, cooldown protected)
+          if (!isGroup) {
+            const cooldownMs = Math.max(10, Number(account.config.afkCooldownSeconds || 60)) * 1000;
+            const nowMs = Date.now();
+            if (account.config.afkEnabled && account.config.afkMessage.trim()) {
+              const last = this.afkLastFired.get(chatId) ?? 0;
+              if (nowMs - last >= cooldownMs) {
+                this.afkLastFired.set(chatId, nowMs);
+                await this.sendText(chatId, account.config.afkMessage.trim(), waMsg).catch(() => undefined);
+              }
+            } else if (
+              account.config.businessHoursEnabled &&
+              account.config.businessHoursAwayMessage.trim() &&
+              !isWithinBusinessHours(account.config, nowMs)
+            ) {
+              const last = this.businessHoursLastFired.get(chatId) ?? 0;
+              if (nowMs - last >= cooldownMs) {
+                this.businessHoursLastFired.set(chatId, nowMs);
+                await this.sendText(chatId, account.config.businessHoursAwayMessage.trim(), waMsg).catch(() => undefined);
+              }
+            }
+          }
+        }
 
         // Run passive message hooks (e.g. group guard antilink/antispam/antitoxic)
         const stopped = await this.plugins.runMessageHooks(
@@ -1803,7 +1996,7 @@ export class WhatsAppAccountRuntime {
               await this.sendText(chatId, t, waMsg);
             },
             sendMedia: async (p) => {
-              await this.sendMedia(p.toJid ?? chatId, p, waMsg);
+              return this.sendMedia(p.toJid ?? chatId, p, waMsg);
             },
             react: async (emoji) => {
               if (!this.sock) return;
@@ -1995,11 +2188,13 @@ export class WhatsAppAccountRuntime {
               return updated!.config;
             },
             getOwnerJid: () => {
-              const ownerDigits = normalizeDigits(account.config.ownerNumber);
-              if (ownerDigits) return `${ownerDigits}@s.whatsapp.net`;
-              if (account.phoneNumber) return `${account.phoneNumber}@s.whatsapp.net`;
-              return this.connectedJid;
+              const dest = resolveViewOnceDestination(
+                { ...account.config, viewOnceDestinationMode: 'OWNER_DM' },
+                this.connectedJid
+              );
+              return dest.jid;
             },
+            resolveViewOnceDestination: () => this.getViewOnceDestination(account),
             getUptimeSeconds: () =>
               this.connectedAt ? Math.max(0, Math.floor((Date.now() - this.connectedAt) / 1000)) : 0,
             getPluginSummaries: () =>
@@ -2175,14 +2370,18 @@ export class WhatsAppAccountRuntime {
                 mediaKeyField: field,
               };
             },
-            relayMediaCopy: async (jid, mediaKeyField, rawMediaNode) => {
-              if (!this.sock) throw new Error('WhatsApp socket not connected.');
+            relayMediaCopy: async (jid, mediaKeyField, rawMediaNode): Promise<MediaSendResult> => {
+              if (!this.sock) {
+                return { messageId: null, confirmed: false, targetJid: jid, error: 'WhatsApp socket not connected.' };
+              }
+              const targetJid = jid.replace(/:\d+(@)/, '$1');
               const cleanNode = { ...rawMediaNode, viewOnce: false, contextInfo: undefined };
               const id = generateMessageIDV2(this.sock.user?.id);
               this.sentTracker.add(id);
-              await this.sock.relayMessage(jid, { [mediaKeyField]: cleanNode } as never, { messageId: id });
+              await this.sock.relayMessage(targetJid, { [mediaKeyField]: cleanNode } as never, { messageId: id });
               this.messagesSent += 1;
               this.emitSnapshot();
+              return { messageId: id, confirmed: Boolean(id), targetJid, error: null };
             },
             sendSoundSticker: async (ssPayload) => {
               if (!this.sock) throw new Error('WhatsApp socket not connected.');
@@ -2330,7 +2529,8 @@ export class WhatsAppAccountRuntime {
       ptt?: boolean;
     },
     quoted?: WAMessage
-  ): Promise<void> {
+  ): Promise<MediaSendResult> {
+    const targetJid = chatId.replace(/:\d+(@)/, '$1');
     if (!this.sock || this.state !== 'CONNECTED') {
       throw new Error('WhatsApp account is not connected.');
     }
@@ -2353,12 +2553,19 @@ export class WhatsAppAccountRuntime {
       };
     }
 
-    const sentMsg = await this.sock.sendMessage(chatId, content as never, quoted ? { quoted } : undefined);
-    if (sentMsg?.key?.id) {
-      this.sentTracker.add(sentMsg.key.id);
+    const sentMsg = await this.sock.sendMessage(targetJid, content as never, quoted ? { quoted } : undefined);
+    const confirmedId = sentMsg?.key?.id ?? null;
+    if (confirmedId) {
+      this.sentTracker.add(confirmedId);
+      this.messagesSent += 1;
+      this.emitSnapshot();
     }
-    this.messagesSent += 1;
-    this.emitSnapshot();
+    return {
+      messageId: confirmedId,
+      confirmed: Boolean(confirmedId),
+      targetJid,
+      error: confirmedId ? null : 'WhatsApp did not return a confirmed message ID.',
+    };
   }
 
   private detectMediaField(
@@ -2548,62 +2755,176 @@ export class WhatsAppAccountRuntime {
     await this.downloadAndCacheViewOnce(waMsg, waMessageId, content, classified, maxMb);
   }
 
-  private async handleReactionSave(remoteJid: string, targetId: string, account: AccountRecord): Promise<void> {
-    if (!this.sock) return;
-    const ownerDigits = normalizeDigits(account.config.ownerNumber);
-    const dest = ownerDigits
-      ? `${ownerDigits}@s.whatsapp.net`
-      : this.connectedJid?.replace(/:\d+/, '') ?? null;
-    if (!dest) return;
+  /**
+   * Unified, deduplicated View Once forwarder used by Reaction and Single-Character Reply triggers.
+   * - Strictly verifies the target is a genuine View Once message (never triggers on ordinary messages)
+   * - Resolves destination explicitly (OWNER_DM / SELF_CHAT / CUSTOM_JID)
+   * - Shares in-flight download & delivery promises (no duplicate downloads or duplicate sends)
+   * - Never calls sock.readMessages() (preserves readReceiptPolicy: 'never')
+   */
+  public async forwardViewOnceToDestination(
+    remoteJid: string,
+    targetId: string,
+    trigger: 'reaction' | 'reply' | 'autosave',
+    account: AccountRecord,
+    quotedRaw?: unknown
+  ): Promise<{ delivered: boolean; status: ViewOnceDeliveryStatus; targetJid: string | null; messageId: string | null; error: string | null }> {
+    if (!this.sock || this.state !== 'CONNECTED') {
+      return { delivered: false, status: 'SEND_FAILED', targetJid: null, messageId: null, error: 'WhatsApp socket is not connected.' };
+    }
 
     const ready = this.messageReady.get(targetId);
     if (ready) await ready;
-    const inFlight = this.viewOnceInFlight.get(targetId);
-    if (inFlight) await inFlight.catch(() => null);
 
-    const voBuf = await this.voCache.read(targetId);
-    const voEntry = this.voCache.get(targetId);
-    const cachedMsg = this.msgCache.get(remoteJid, targetId) ?? this.msgCache.find(targetId);
-    if (voBuf && voEntry) {
-      const sendKind =
-        voEntry.type === 'video' ? 'video' : voEntry.type === 'audio' ? 'audio' : voEntry.type === 'document' ? 'document' : 'image';
-      await this.sendMedia(dest, {
-        kind: sendKind,
-        buffer: voBuf,
-        mimeType: voEntry.mimeType,
-        caption: voEntry.caption ?? `Saved ${voEntry.type} via reaction`,
-        fileName: voEntry.fileName ?? undefined,
-        ptt: voEntry.ptt,
-      }).catch(() => undefined);
-      return;
+    // Strict View Once guard — NEVER trigger on ordinary messages!
+    if (!this.isGenuineViewOnceMessage(remoteJid, targetId, quotedRaw)) {
+      return { delivered: false, status: 'NOT_ATTEMPTED', targetJid: null, messageId: null, error: 'Target message is not a View Once message.' };
     }
 
-    if (!cachedMsg?.message) return;
-    const unwrapped = unwrapMessageContent(cachedMsg.message);
-    const cls = classifyMessage(unwrapped.content);
-    const field = this.detectMediaField(unwrapped.content);
-    if (!field || field === 'stickerMessage') return;
-
-    const buf = await this.downloadAndCacheViewOnce(cachedMsg, targetId, unwrapped.content, cls, account.config.maxMb);
-    if (buf && buf.length > 0) {
-      const t = this.mediaFieldToType(field);
-      await this.sendMedia(dest, {
-        kind: t === 'sticker' ? 'sticker' : t,
-        buffer: buf,
-        mimeType: cls.mimeType ?? 'application/octet-stream',
-        caption: cls.caption ?? `Saved ${t} via reaction`,
-        fileName: cls.fileName ?? undefined,
-      }).catch(() => undefined);
-      return;
+    const destInfo = this.getViewOnceDestination(account);
+    if (!destInfo.jid) {
+      this.setViewOnceDeliveryStatus(targetId, {
+        status: 'DESTINATION_UNRESOLVED',
+        trigger,
+        targetJid: null,
+        messageId: null,
+        error: destInfo.error,
+      });
+      this.logger.warn('ViewOnceDelivery', `${trigger} skipped for ${targetId}: ${destInfo.error}`, this.accountId);
+      return { delivered: false, status: 'DESTINATION_UNRESOLVED', targetJid: null, messageId: null, error: destInfo.error };
     }
 
-    const node = getInnerMediaObject(unwrapped.content);
-    if (node) {
-      const id = generateMessageIDV2(this.sock.user?.id);
-      this.sentTracker.add(id);
-      await this.sock
-        .relayMessage(dest, { [field]: { ...node, viewOnce: false, contextInfo: undefined } } as never, { messageId: id })
-        .catch(() => undefined);
+    const dest = destInfo.jid;
+    const dedupKey = `${targetId}|${dest}`;
+
+    if (this.viewOnceDelivered.has(dedupKey)) {
+      const prev = this.viewOnceDelivered.get(dedupKey)!;
+      this.setViewOnceDeliveryStatus(targetId, {
+        status: 'SKIPPED_DUPLICATE',
+        trigger,
+        targetJid: dest,
+        messageId: prev.messageId,
+        error: null,
+      });
+      return { delivered: true, status: 'SKIPPED_DUPLICATE', targetJid: dest, messageId: prev.messageId, error: null };
+    }
+
+    const existingSend = this.viewOnceSendInFlight.get(dedupKey);
+    if (existingSend) {
+      const awaited = await existingSend.catch((err) => ({
+        messageId: null,
+        confirmed: false,
+        targetJid: dest,
+        error: sanitizeErrorMessage(err),
+      }));
+      return {
+        delivered: awaited.confirmed,
+        status: awaited.confirmed ? 'SKIPPED_DUPLICATE' : 'SEND_FAILED',
+        targetJid: dest,
+        messageId: awaited.messageId,
+        error: awaited.error ?? null,
+      };
+    }
+
+    const inFlightDl = this.viewOnceInFlight.get(targetId);
+    if (inFlightDl) await inFlightDl.catch(() => null);
+
+    this.setViewOnceDeliveryStatus(targetId, {
+      status: 'PENDING',
+      trigger,
+      targetJid: dest,
+      messageId: null,
+      error: null,
+    });
+
+    const sendTask = (async (): Promise<MediaSendResult> => {
+      try {
+        const voBuf = await this.voCache.read(targetId);
+        const voEntry = this.voCache.get(targetId);
+        if (voBuf && voBuf.length > 0 && voEntry) {
+          const sendKind =
+            voEntry.type === 'video' ? 'video' : voEntry.type === 'audio' ? 'audio' : voEntry.type === 'document' ? 'document' : 'image';
+          return await this.sendMedia(dest, {
+            kind: sendKind,
+            buffer: voBuf,
+            mimeType: voEntry.mimeType,
+            caption: voEntry.caption ?? `Saved View Once (${voEntry.type}) via ${trigger}`,
+            fileName: voEntry.fileName ?? undefined,
+            ptt: voEntry.ptt,
+          });
+        }
+
+        const cachedMsg = this.msgCache.get(remoteJid, targetId) ?? this.msgCache.find(targetId);
+        const rawSource = cachedMsg?.message ?? quotedRaw;
+        if (!rawSource) {
+          return { messageId: null, confirmed: false, targetJid: dest, error: 'Original View Once payload is unavailable or expired.' };
+        }
+        const unwrapped = unwrapMessageContent(rawSource);
+        const cls = classifyMessage(unwrapped.content);
+        const field = this.detectMediaField(unwrapped.content);
+        if (!field || field === 'stickerMessage') {
+          return { messageId: null, confirmed: false, targetJid: dest, error: 'Unsupported View Once media type.' };
+        }
+
+        const dlMsg = cachedMsg ?? ({
+          key: { remoteJid, id: targetId },
+          message: unwrapped.content as WAMessage['message'],
+        } as WAMessage);
+        const buf = await this.downloadAndCacheViewOnce(dlMsg, targetId, unwrapped.content, cls, account.config.maxMb);
+        if (buf && buf.length > 0) {
+          const t = this.mediaFieldToType(field);
+          return await this.sendMedia(dest, {
+            kind: t === 'sticker' ? 'sticker' : t,
+            buffer: buf,
+            mimeType: cls.mimeType ?? 'application/octet-stream',
+            caption: cls.caption ?? `Saved View Once (${t}) via ${trigger}`,
+            fileName: cls.fileName ?? undefined,
+          });
+        }
+
+        const node = getInnerMediaObject(unwrapped.content);
+        if (node && this.sock) {
+          const id = generateMessageIDV2(this.sock.user?.id);
+          this.sentTracker.add(id);
+          await this.sock.relayMessage(dest, { [field]: { ...node, viewOnce: false, contextInfo: undefined } } as never, { messageId: id });
+          this.messagesSent += 1;
+          this.emitSnapshot();
+          return { messageId: id, confirmed: Boolean(id), targetJid: dest, error: null };
+        }
+        return { messageId: null, confirmed: false, targetJid: dest, error: 'Could not download or relay View Once media.' };
+      } catch (err) {
+        return { messageId: null, confirmed: false, targetJid: dest, error: sanitizeErrorMessage(err) };
+      }
+    })();
+
+    this.viewOnceSendInFlight.set(dedupKey, sendTask);
+    try {
+      const result = await sendTask;
+      if (result.confirmed && result.messageId) {
+        this.viewOnceDelivered.set(dedupKey, { at: Date.now(), messageId: result.messageId });
+        this.setViewOnceDeliveryStatus(targetId, {
+          status: 'SENT_CONFIRMED',
+          trigger,
+          targetJid: dest,
+          messageId: result.messageId,
+          error: null,
+        });
+        this.logger.media('ViewOnceDelivery', `Delivered ${targetId} via ${trigger} to ${destInfo.mode} (id: ${result.messageId}).`, this.accountId);
+        return { delivered: true, status: 'SENT_CONFIRMED', targetJid: dest, messageId: result.messageId, error: null };
+      }
+      this.setViewOnceDeliveryStatus(targetId, {
+        status: 'SEND_FAILED',
+        trigger,
+        targetJid: dest,
+        messageId: null,
+        error: result.error ?? 'Delivery not confirmed by WhatsApp.',
+      });
+      this.logger.warn('ViewOnceDelivery', `Failed delivering ${targetId} via ${trigger}: ${result.error ?? 'unconfirmed'}`, this.accountId);
+      return { delivered: false, status: 'SEND_FAILED', targetJid: dest, messageId: null, error: result.error ?? 'unconfirmed' };
+    } finally {
+      if (this.viewOnceSendInFlight.get(dedupKey) === sendTask) {
+        this.viewOnceSendInFlight.delete(dedupKey);
+      }
     }
   }
 

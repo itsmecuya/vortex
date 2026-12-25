@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" fill="none" role="img" aria-label="WA AGENT">
+  <defs>
+    <linearGradient id="waBg" x1="12" y1="8" x2="96" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6B5CE7" />
+      <stop offset="55%" stop-color="#4F46E5" />
+      <stop offset="100%" stop-color="#3730A3" />
+    </linearGradient>
+    <linearGradient id="waGlass" x1="20" y1="16" x2="88" y2="88" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04" />
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="96" height="96" rx="28" fill="url(#waBg)" />
+  <rect x="7" y="7" width="94" height="94" rx="27" stroke="url(#waGlass)" stroke-width="2" />
+  <!-- Subtle geometric speech-bubble motif -->
+  <path
+    d="M32 28h44c6.627 0 12 5.373 12 12v22c0 6.627-5.373 12-12 12H52l-13.2 9.4c-1.85 1.32-4.4 0-4.4-2.28V74H32c-6.627 0-12-5.373-12-12V40c0-6.627 5.373-12 12-12Z"
+    fill="#FFFFFF"
+    fill-opacity="0.14"
+    stroke="#FFFFFF"
+    stroke-opacity="0.45"
+    stroke-width="2.2"
+  />
+  <!-- Geometric W + A monogram -->
+  <path
+    d="M28 40l6.6 22 7.2-15.2 7.2 15.2L55.6 40"
+    stroke="#FFFFFF"
+    stroke-width="5.2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M61 62l9.2-22 9.2 22M64.6 54.4h11.2"
+    stroke="#E0E7FF"
+    stroke-width="5.2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

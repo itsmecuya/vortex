@@ -1,4 +1,4 @@
-package com.vortex.core.service
+package wa.agent.cuya.service
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -10,13 +10,13 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
-import com.vortex.core.MainActivity
-import com.vortex.core.R
-import com.vortex.core.runtime.JavetNodeRuntime
+import wa.agent.cuya.MainActivity
+import wa.agent.cuya.R
+import wa.agent.cuya.runtime.JavetNodeRuntime
 
 /**
  * Android 15/16 compliant dataSync Foreground Service hosting the shared
- * Vortex Node.js runtime via Javet.
+ * WA AGENT Node.js runtime via Javet.
  */
 class BotForegroundService : Service() {
     private var runtime: JavetNodeRuntime? = null
@@ -95,7 +95,7 @@ class BotForegroundService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Vortex Core Active")
+            .setContentTitle("WA AGENT Active")
             .setContentText("Local WhatsApp bot runtime is running on-device.")
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setOngoing(true)
@@ -107,6 +107,6 @@ class BotForegroundService : Service() {
     companion object {
         const val CHANNEL_ID = "vortex_runtime_channel"
         const val NOTIFICATION_ID = 4822
-        const val ACTION_STOP = "com.vortex.core.ACTION_STOP"
+        const val ACTION_STOP = "wa.agent.cuya.ACTION_STOP"
     }
 }
