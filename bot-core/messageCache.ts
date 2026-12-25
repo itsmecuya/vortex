@@ -30,8 +30,8 @@ export function isViewOnceEnvelope(rawMsg: unknown): boolean {
     return true;
   }
   for (const field of ['imageMessage', 'videoMessage', 'audioMessage', 'stickerMessage', 'documentMessage']) {
-    const node = inner[field] as { viewOnce?: boolean } | undefined;
-    if (node?.viewOnce) return true;
+    const node = inner[field] as { viewOnce?: unknown } | undefined;
+    if (node?.viewOnce === true) return true;
   }
   return false;
 }
@@ -245,6 +245,22 @@ export class AccountMessageCache {
       }
     } catch {
       // First run or unreadable cache file — start fresh
+    }
+  }
+
+  clear(): void {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    this.dirty = false;
+    this.general.clear();
+    this.keep.clear();
+    try {
+      fs.rmSync(this.filePath, { force: true });
+      fs.rmSync(`${this.filePath}.tmp`, { force: true });
+    } catch {
+      // Ignore cleanup errors during logout/reset
     }
   }
 }

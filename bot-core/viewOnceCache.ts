@@ -167,7 +167,22 @@ export class ViewOnceCache {
     }
   }
 
+  has(id: string | null | undefined): boolean {
+    return Boolean(this.get(id));
+  }
+
   size(): number {
     return this.entries.size;
+  }
+
+  clear(): void {
+    this.entries.clear();
+    try {
+      for (const f of fs.readdirSync(this.dir)) {
+        fs.rmSync(resolveSafeSubpath(this.dir, f), { force: true });
+      }
+    } catch {
+      // Ignore cleanup errors during logout/reset
+    }
   }
 }

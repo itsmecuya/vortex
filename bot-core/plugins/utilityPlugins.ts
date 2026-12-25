@@ -133,8 +133,13 @@ export function createUtilityPlugins(db: VortexDatabase): VortexPlugin[] {
                 return;
               }
 
-              // Fallback: server-side relay copy without viewOnce flag (no download needed)
-              if (resolved.rawMediaNode && resolved.mediaKeyField && ctx.relayMediaCopy) {
+              // Fallback: server-side relay copy without viewOnce flag (only when payload metadata is actually valid/available)
+              if (
+                resolved.status !== 'PAYLOAD_UNAVAILABLE' &&
+                resolved.rawMediaNode &&
+                resolved.mediaKeyField &&
+                ctx.relayMediaCopy
+              ) {
                 try {
                   await ctx.relayMediaCopy(target, resolved.mediaKeyField, resolved.rawMediaNode);
                   if (toOwner && target !== ctx.chatId) {
@@ -150,9 +155,11 @@ export function createUtilityPlugins(db: VortexDatabase): VortexPlugin[] {
                 }
               }
 
-              await ctx.reply(
-                `Could not save that ${resolved.type}: no cached bytes or downloadable media key available (the bot must be online and linked when the view-once arrives).`
-              );
+              const statusLabel = resolved.status ? ` [${resolved.status}]` : '';
+              const detail = resolved.statusError
+                ? resolved.statusError
+                : 'no cached bytes or downloadable media key available (the bot must be online and linked when the view-once arrives).';
+              await ctx.reply(`Could not save that ${resolved.type}${statusLabel}: ${detail}`);
               return;
             }
           }

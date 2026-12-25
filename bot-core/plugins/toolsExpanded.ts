@@ -307,9 +307,19 @@ export function createToolsExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
                 await ctx.reply('Saved media copy to owner DM.');
                 return;
               }
-              if (resolved.rawMediaNode && resolved.mediaKeyField && ctx.relayMediaCopy) {
+              if (
+                resolved.status !== 'PAYLOAD_UNAVAILABLE' &&
+                resolved.rawMediaNode &&
+                resolved.mediaKeyField &&
+                ctx.relayMediaCopy
+              ) {
                 await ctx.relayMediaCopy(target, resolved.mediaKeyField, resolved.rawMediaNode);
                 await ctx.reply('Saved media copy to owner DM.');
+                return;
+              }
+              if (resolved.status === 'PAYLOAD_EXPIRED' || resolved.status === 'DOWNLOAD_FAILED' || resolved.status === 'PAYLOAD_UNAVAILABLE') {
+                const detail = resolved.statusError ?? 'Media bytes could not be recovered.';
+                await ctx.reply(`Cannot save that ${resolved.type} [${resolved.status}]: ${detail} No media was saved.`);
                 return;
               }
             }

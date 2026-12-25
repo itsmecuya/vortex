@@ -6,3 +6,26 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Runtime database, keys, WhatsApp sessions, and caches (never commit)
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+.master.key
+*.key
+*.pem
+auth/
+creds.json
+msgcache.json
+msgcache.json.tmp
+vo/
+cookies*.txt
+*.zip
+*.tar.gz
+tmp/
+temp/
+

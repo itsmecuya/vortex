@@ -22,6 +22,16 @@ export type DisconnectCategory =
   | 'transient'
   | 'unknown';
 
+export type ViewOnceStatus =
+  | 'MESSAGE_CACHED'
+  | 'VIEW_ONCE_DETECTED'
+  | 'PAYLOAD_AVAILABLE'
+  | 'DOWNLOAD_IN_PROGRESS'
+  | 'DOWNLOAD_SUCCESS'
+  | 'DOWNLOAD_FAILED'
+  | 'PAYLOAD_EXPIRED'
+  | 'PAYLOAD_UNAVAILABLE';
+
 export type SessionHealth =
   | 'healthy'
   | 'unlinked'
@@ -355,6 +365,8 @@ export interface PluginCommandContext {
     fileName: string | null;
     ptt: boolean;
     source: 'vocache' | 'msgcache' | 'quoted';
+    status?: ViewOnceStatus;
+    statusError?: string | null;
     rawMediaNode?: Record<string, unknown>;
     mediaKeyField?: string;
   } | null>;

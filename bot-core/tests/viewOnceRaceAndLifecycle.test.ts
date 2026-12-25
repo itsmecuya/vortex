@@ -1,0 +1,532 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
+import { VortexDatabase } from '../database.ts';
+import { RedactedLogger } from '../logger.ts';
+import { MediaEngine } from '../mediaEngine.ts';
+import { PluginEngine } from '../pluginEngine.ts';
+import { buildAllVortexPlugins } from '../plugins/index.ts';
+import { WhatsAppAccountRuntime, unwrapMessageContent } from '../whatsappRuntime.ts';
+import { isViewOnceEnvelope } from '../messageCache.ts';
+
+function createTempEnv(label: string) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `vortex-vo-race-${label}-`));
+  const db = new VortexDatabase(dir);
+  const logger = new RedactedLogger(200);
+  const media = new MediaEngine();
+  const plugins = new PluginEngine(logger);
+  for (const p of buildAllVortexPlugins({ db, media })) {
+    plugins.register(p);
+  }
+  return {
+    dir,
+    db,
+    logger,
+    media,
+    plugins,
+    cleanup: () => {
+      db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function makeFakeSocket() {
+  const sent: Array<{ jid: string; content: Record<string, unknown> }> = [];
+  const relayed: Array<{ jid: string; msg: Record<string, unknown> }> = [];
+  const readCalls: unknown[] = [];
+  let endCount = 0;
+  let logoutCount = 0;
+  const sock = {
+    user: { id: '628111000111:1@s.whatsapp.net' },
+    sendMessage: async (jid: string, content: Record<string, unknown>) => {
+      sent.push({ jid, content });
+      return { key: { id: `sent-${sent.length}`, remoteJid: jid, fromMe: true } };
+    },
+    relayMessage: async (jid: string, msg: Record<string, unknown>) => {
+      relayed.push({ jid, msg });
+      return 'relayed-1';
+    },
+    readMessages: async (keys: unknown[]) => {
+      readCalls.push(keys);
+    },
+    updateMediaMessage: async (m: WAMessage) => m,
+    end: () => {
+      endCount += 1;
+    },
+    logout: async () => {
+      logoutCount += 1;
+    },
+    ev: {
+      removeAllListeners: () => undefined,
+    },
+  } as unknown as WASocket;
+  return {
+    sock,
+    sent,
+    relayed,
+    readCalls,
+    getEndCount: () => endCount,
+    getLogoutCount: () => logoutCount,
+  };
+}
+
+const VALID_KEY_32 = Buffer.alloc(32, 7);
+
+function makeViewOnceImageMsg(id: string, chatId: string, opts?: { withPayload?: boolean; caption?: string }): WAMessage {
+  const withPayload = opts?.withPayload !== false;
+  return {
+    key: { remoteJid: chatId, id, fromMe: false },
+    pushName: 'Alice',
+    messageTimestamp: Math.floor(Date.now() / 1000),
+    message: {
+      viewOnceMessageV2: {
+        message: {
+          imageMessage: {
+            mimetype: 'image/jpeg',
+            caption: opts?.caption ?? 'Secret pic',
+            ...(withPayload
+              ? {
+                  url: 'https://mmg.whatsapp.net/o1/v/t62.7118-24/sample',
+                  directPath: '/o1/v/t62.7118-24/sample',
+                  mediaKey: VALID_KEY_32,
+                }
+              : {}),
+          },
+        },
+      },
+    },
+  } as unknown as WAMessage;
+}
+
+function makeVvCommandMsg(cmdId: string, chatId: string, targetId: string, cmdText = '.vv'): WAMessage {
+  return {
+    key: { remoteJid: chatId, id: cmdId, fromMe: true },
+    pushName: 'Owner',
+    messageTimestamp: Math.floor(Date.now() / 1000),
+    message: {
+      extendedTextMessage: {
+        text: cmdText,
+        contextInfo: {
+          stanzaId: targetId,
+          participant: chatId,
+          quotedMessage: {
+            viewOnceMessageV2: {
+              message: {
+                imageMessage: {
+                  mimetype: 'image/jpeg',
+                  // Intentionally stripped (no url, directPath, mediaKey) like a real quoted view-once reply
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  } as unknown as WAMessage;
+}
+
+test('V01: race condition — .vv fired while view-once pre-download is still in flight awaits single download', async () => {
+  const env = createTempEnv('v01');
+  try {
+    env.db.createAccount({ id: 'acc-1', label: 'A1' });
+    env.db.updateAccount('acc-1', { config: { autoSaveViewOnce: false, ownerNumber: '628111000111' } });
+    const fake = makeFakeSocket();
+    let downloadCalls = 0;
+    const expectedBytes = Buffer.from('FAKE_JPEG_BYTES_RACE_SAFE_TEST');
+
+    let releaseDownload!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseDownload = resolve;
+    });
+
+    const rt = new WhatsAppAccountRuntime({
+      accountId: 'acc-1',
+      db: env.db,
+      logger: env.logger,
+      plugins: env.plugins,
+      media: env.media,
+      mediaDownloader: async () => {
+        downloadCalls += 1;
+        await gate;
+        return expectedBytes;
+      },
+    });
+    rt.attachSocketForTesting(fake.sock, '628111000111:1@s.whatsapp.net');
+
+    const chatId = '628999000111@s.whatsapp.net';
+    const voId = 'VO-RACE-1';
+
+    await rt.handleMessagesUpsert({ type: 'notify', messages: [makeViewOnceImageMsg(voId, chatId)] });
+    assert.equal(rt.getViewOnceStatus(voId)?.status, 'DOWNLOAD_IN_PROGRESS');
+
+    // Immediately trigger .vv AND .retrieve while pre-download is still blocked
+    const vvPromise = rt.handleMessagesUpsert({ type: 'notify', messages: [makeVvCommandMsg('CMD-1', chatId, voId, '.vv')] });
+    const retPromise = rt.handleMessagesUpsert({ type: 'notify', messages: [makeVvCommandMsg('CMD-2', chatId, voId, '.retrieve')] });
+
+    // Release the single in-flight download
+    releaseDownload();
+    await Promise.all([vvPromise, retPromise]);
+
+    assert.equal(downloadCalls, 1, 'Expected exactly 1 download call despite concurrent pre-download, .vv, and .retrieve');
+    assert.equal(rt.getViewOnceStatus(voId)?.status, 'DOWNLOAD_SUCCESS');
+    assert.equal(rt.voCache.has(voId), true);
+    const mediaSends = fake.sent.filter((s) => Buffer.isBuffer(s.content.image));
+    assert.equal(mediaSends.length, 2, 'Both .vv and .retrieve should receive recovered bytes');
+    assert.deepEqual(mediaSends[0].content.image, expectedBytes);
+    assert.deepEqual(mediaSends[1].content.image, expectedBytes);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('V02: concurrent .vv, .save, and emoji reaction share 1 single download and persist to voCache', async () => {
+  const env = createTempEnv('v02');
+  try {
+    env.db.createAccount({ id: 'acc-1', label: 'A1' });
+    env.db.updateAccount('acc-1', { config: { autoSaveViewOnce: false, ownerNumber: '628111000111', saveEmojis: ['❤️'] } });
+    const fake = makeFakeSocket();
+    let downloadCalls = 0;
+    const expectedBytes = Buffer.from('FAKE_BYTES_SHARED_CACHE');
+
+    const rt = new WhatsAppAccountRuntime({
+      accountId: 'acc-1',
+      db: env.db,
+      logger: env.logger,
+      plugins: env.plugins,
+      media: env.media,
+      mediaDownloader: async () => {
+        downloadCalls += 1;
+        await new Promise((r) => setTimeout(r, 30));
+        return expectedBytes;
+      },
+    });
+    rt.attachSocketForTesting(fake.sock, '628111000111:1@s.whatsapp.net');
+
+    const chatId = '628999000222@s.whatsapp.net';
+    const voId = 'VO-SHARED-1';
+    const reactionMsg = {
+      key: { remoteJid: chatId, id: 'REACT-1', fromMe: true },
+      message: {
+        reactionMessage: {
+          text: '❤️',
+          key: { remoteJid: chatId, id: voId },
+        },
+      },
+    } as unknown as WAMessage;
+
+    await rt.handleMessagesUpsert({ type: 'notify', messages: [makeViewOnceImageMsg(voId, chatId)] });
+    await Promise.all([
+      rt.handleMessagesUpsert({ type: 'notify', messages: [makeVvCommandMsg('CMD-A', chatId, voId, '.vv')] }),
+      rt.handleMessagesUpsert({ type: 'notify', messages: [makeVvCommandMsg('CMD-B', chatId, voId, '.save')] }),
+      rt.handleMessagesUpsert({ type: 'notify', messages: [reactionMsg] }),
+    ]);
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.equal(downloadCalls, 1);
+    assert.equal(rt.getViewOnceStatus(voId)?.status, 'DOWNLOAD_SUCCESS');
+    assert.equal(rt.voCache.has(voId), true);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('V03: missing media payload marks PAYLOAD_UNAVAILABLE and never treats metadata as DOWNLOAD_SUCCESS', async () => {
+  const env = createTempEnv('v03');
+  try {
+    env.db.createAccount({ id: 'acc-1', label: 'A1' });
+    env.db.updateAccount('acc-1', { config: { autoSaveViewOnce: false, ownerNumber: '628111000111' } });
+    const fake = makeFakeSocket();
+    let downloadCalls = 0;
+
+    const rt = new WhatsAppAccountRuntime({
+      accountId: 'acc-1',
+      db: env.db,
+      logger: env.logger,
+      plugins: env.plugins,
+      media: env.media,
+      mediaDownloader: async () => {
+        downloadCalls += 1;
+        return Buffer.from('should-not-run');
+      },
+    });
+    rt.attachSocketForTesting(fake.sock, '628111000111:1@s.whatsapp.net');
+
+    const chatId = '628999000333@s.whatsapp.net';
+    const voId = 'VO-MISSING-PAYLOAD';
+
+    await rt.handleMessagesUpsert({ type: 'notify', messages: [makeViewOnceImageMsg(voId, chatId, { withPayload: false })] });
+    assert.equal(rt.getViewOnceStatus(voId)?.status, 'PAYLOAD_UNAVAILABLE');
+    assert.equal(rt.voCache.has(voId), false);
+    assert.equal(downloadCalls, 0);
+
+    await rt.handleMessagesUpsert({ type: 'notify', messages: [makeVvCommandMsg('CMD-M', chatId, voId, '.vv')] });
+    assert.equal(rt.getViewOnceStatus(voId)?.status, 'PAYLOAD_UNAVAILABLE');
+    const textReplies = fake.sent.filter((s) => typeof s.content.text === 'string').map((s) => String(s.content.text));
+    assert.ok(textReplies.some((t) => t.includes('PAYLOAD_UNAVAILABLE')));
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('V04: expired CDN error sets PAYLOAD_EXPIRED; generic error sets DOWNLOAD_FAILED', async () => {
+  const env = createTempEnv('v04');
+  try {
+    env.db.createAccount({ id: 'acc-1', label: 'A1' });
+    env.db.updateAccount('acc-1', { config: { autoSaveViewOnce: false, ownerNumber: '628111000111' } });
+    const fake = makeFakeSocket();
+    let mode: 'expired' | 'network' = 'expired';
+
+    const rt = new WhatsAppAccountRuntime({
+      accountId: 'acc-1',
+      db: env.db,
+      logger: env.logger,
+      plugins: env.plugins,
+      media: env.media,
+      mediaDownloader: async () => {
+        if (mode === 'expired') throw new Error('Request failed with status code 410 Gone (expired)');
+        throw new Error('ECONNRESET socket hang up');
+      },
+    });
+    rt.attachSocketForTesting(fake.sock, '628111000111:1@s.whatsapp.net');
+
+    const chatId = '628999000444@s.whatsapp.net';
+
+    mode = 'expired';
+    await rt.handleMessagesUpsert({ type: 'notify', messages: [makeViewOnceImageMsg('VO-EXP', chatId)] });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(rt.getViewOnceStatus('VO-EXP')?.status, 'PAYLOAD_EXPIRED');
+    assert.equal(rt.voCache.has('VO-EXP'), false);
+
+    mode = 'network';
+    await rt.handleMessagesUpsert({ type: 'notify', messages: [makeViewOnceImageMsg('VO-ERR', chatId)] });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(rt.getViewOnceStatus('VO-ERR')?.status, 'DOWNLOAD_FAILED');
+    assert.equal(rt.voCache.has('VO-ERR'), false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('V05: restart persistence — new runtime instance recovers bytes from disk voCache without downloading again', async () => {
+  const env = createTempEnv('v05');
+  try {
+    env.db.createAccount({ id: 'acc-1', label: 'A1' });
+    env.db.updateAccount('acc-1', { config: { autoSaveViewOnce: true, ownerNumber: '628111000111' } });
+    const fake1 = makeFakeSocket();
+    let downloads1 = 0;
+    const expectedBytes = Buffer.from('PERSISTED_ACROSS_RESTART_BYTES');
+
+    const rt1 = new WhatsAppAccountRuntime({
+      accountId: 'acc-1',
+      db: env.db,
+      logger: env.logger,
+      plugins: env.plugins,
+      media: env.media,
+      mediaDownloader: async () => {
+        downloads1 += 1;
+        return expectedBytes;
+      },
+    });
+    rt1.attachSocketForTesting(fake1.sock, '628111000111:1@s.whatsapp.net');
+    const chatId = '628999000555@s.whatsapp.net';
+    await rt1.handleMessagesUpsert({ type: 'notify', messages: [makeViewOnceImageMsg('VO-PERSIST', chatId)] });
+    assert.equal(downloads1, 1);
+    await rt1.stop();
+
+    // Create a brand new runtime instance simulating app restart
+    const fake2 = makeFakeSocket();
+    let downloads2 = 0;
+    const rt2 = new WhatsAppAccountRuntime({
+      accountId: 'acc-1',
+      db: env.db,
+      logger: env.logger,
+      plugins: env.plugins,
+      media: env.media,
+      mediaDownloader: async () => {
+        downloads2 += 1;
+        throw new Error('Should not hit network on disk cache hit');
+      },
+    });
+    rt2.attachSocketForTesting(fake2.sock, '628111000111:1@s.whatsapp.net');
+    await rt2.handleMessagesUpsert({ type: 'notify', messages: [makeVvCommandMsg('CMD-AFTER-RESTART', chatId, 'VO-PERSIST', '.vv')] });
+
+    assert.equal(downloads2, 0);
+    assert.equal(rt2.getViewOnceStatus('VO-PERSIST')?.status, 'DOWNLOAD_SUCCESS');
+    const mediaSends = fake2.sent.filter((s) => Buffer.isBuffer(s.content.image));
+    assert.equal(mediaSends.length, 1);
+    assert.deepEqual(mediaSends[0].content.image, expectedBytes);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('V06: unknown message structures are never classified as View Once', () => {
+  const unknownPayload = {
+    futureUnknownMessage: { foo: 'bar', viewOnce: true },
+  };
+  assert.equal(isViewOnceEnvelope(unknownPayload), false);
+  assert.equal(unwrapMessageContent(unknownPayload).isViewOnce, false);
+
+  const nonBoolViewOnce = {
+    imageMessage: { mimetype: 'image/jpeg', viewOnce: 'yes' },
+  };
+  assert.equal(isViewOnceEnvelope(nonBoolViewOnce), false);
+  assert.equal(unwrapMessageContent(nonBoolViewOnce).isViewOnce, false);
+
+  const validDirectBool = {
+    imageMessage: { mimetype: 'image/jpeg', viewOnce: true },
+  };
+  assert.equal(isViewOnceEnvelope(validDirectBool), true);
+  assert.equal(unwrapMessageContent(validDirectBool).isViewOnce, true);
+});
+
+test('V07: multi-account isolation & logout clears only logged-out account cache', async () => {
+  const env = createTempEnv('v07');
+  try {
+    env.db.createAccount({ id: 'acc-a', label: 'A' });
+    env.db.createAccount({ id: 'acc-b', label: 'B' });
+    env.db.updateAccount('acc-a', { config: { autoSaveViewOnce: true } });
+    env.db.updateAccount('acc-b', { config: { autoSaveViewOnce: true } });
+    const fakeA = makeFakeSocket();
+    const fakeB = makeFakeSocket();
+
+    const rtA = new WhatsAppAccountRuntime({
+      accountId: 'acc-a',
+      db: env.db,
+      logger: env.logger,
+      plugins: env.plugins,
+      media: env.media,
+      mediaDownloader: async () => Buffer.from('BYTES_A'),
+    });
+    const rtB = new WhatsAppAccountRuntime({
+      accountId: 'acc-b',
+      db: env.db,
+      logger: env.logger,
+      plugins: env.plugins,
+      media: env.media,
+      mediaDownloader: async () => {
+        throw new Error('Account B failure must not corrupt Account A');
+      },
+    });
+    rtA.attachSocketForTesting(fakeA.sock, '628111000111:1@s.whatsapp.net');
+    rtB.attachSocketForTesting(fakeB.sock, '628222000222:1@s.whatsapp.net');
+
+    await rtA.handleMessagesUpsert({ type: 'notify', messages: [makeViewOnceImageMsg('VO-ISO-1', '1@s.whatsapp.net')] });
+    await rtB.handleMessagesUpsert({ type: 'notify', messages: [makeViewOnceImageMsg('VO-ISO-2', '2@s.whatsapp.net')] });
+
+    assert.equal(rtA.voCache.has('VO-ISO-1'), true);
+    assert.equal(rtB.voCache.has('VO-ISO-2'), false);
+    assert.equal(rtB.getViewOnceStatus('VO-ISO-2')?.status, 'DOWNLOAD_FAILED');
+
+    // Logout Account B — Account A cache must stay intact
+    await rtB.logoutAndClearAuth();
+    assert.equal(rtB.voCache.size(), 0);
+    assert.equal(rtB.msgCache.size(), 0);
+    assert.equal(rtB.getViewOnceStatus('VO-ISO-2'), null);
+    assert.equal(rtA.voCache.has('VO-ISO-1'), true);
+    assert.equal(rtA.getViewOnceStatus('VO-ISO-1')?.status, 'DOWNLOAD_SUCCESS');
+
+    // Logout Account A — clears Account A cleanly
+    await rtA.logoutAndClearAuth();
+    assert.equal(rtA.voCache.size(), 0);
+    assert.equal(rtA.msgCache.size(), 0);
+    assert.equal(rtA.getViewOnceStatus('VO-ISO-1'), null);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('V08: socket lifecycle — stale socket late close ignored, stop cancels reconnect timer, permanent logged_out halts retry', async () => {
+  const env = createTempEnv('v08');
+  try {
+    env.db.createAccount({ id: 'acc-lc', label: 'LC' });
+    const oldSock = makeFakeSocket();
+    const newSock = makeFakeSocket();
+
+    const rt = new WhatsAppAccountRuntime({
+      accountId: 'acc-lc',
+      db: env.db,
+      logger: env.logger,
+      plugins: env.plugins,
+      media: env.media,
+    });
+
+    rt.attachSocketForTesting(newSock.sock, '628111000111:1@s.whatsapp.net');
+    // Calling private handleConnectionUpdate with stale oldSock must NOT touch newSock state
+    await (rt as unknown as {
+      handleConnectionUpdate: (u: unknown, s: WASocket | null) => Promise<void>;
+    }).handleConnectionUpdate(
+      { connection: 'close', lastDisconnect: { error: { output: { statusCode: 401 }, message: 'Logged out' } } },
+      oldSock.sock
+    );
+    assert.equal(rt.getSnapshot().state, 'CONNECTED', 'Stale old socket close must not mutate active socket state');
+
+    // Transient disconnect moves to RECONNECTING with active nextReconnectAt timer
+    await rt.handleConnectionUpdateForTesting({
+      connection: 'close',
+      lastDisconnect: { error: { output: { statusCode: 428 }, message: 'Connection closed' } },
+    });
+    assert.equal(rt.getSnapshot().state, 'RECONNECTING');
+    assert.ok(rt.getSnapshot().nextReconnectAt !== null);
+
+    // Calling stop() during RECONNECTING must cancel timer and stay STOPPED
+    await rt.stop();
+    assert.equal(rt.getSnapshot().state, 'STOPPED');
+    assert.equal(rt.getSnapshot().nextReconnectAt, null);
+
+    // Logged out (401) must stop permanently with no reconnect timer scheduled
+    rt.attachSocketForTesting(newSock.sock, '628111000111:1@s.whatsapp.net');
+    await rt.handleConnectionUpdateForTesting({
+      connection: 'close',
+      lastDisconnect: { error: { output: { statusCode: 401 }, message: 'Logged out' } },
+    });
+    assert.equal(rt.getSnapshot().state, 'LOGGED_OUT');
+    assert.equal(rt.getSnapshot().nextReconnectAt, null);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('V09: readReceiptPolicy defaults to never and Studio Inbox viewing never sends WhatsApp read receipts', async () => {
+  const env = createTempEnv('v09');
+  try {
+    const acc = env.db.createAccount({ id: 'acc-rr', label: 'RR' });
+    assert.equal(acc.config.readReceiptPolicy, 'never');
+    const fake = makeFakeSocket();
+    const rt = new WhatsAppAccountRuntime({
+      accountId: 'acc-rr',
+      db: env.db,
+      logger: env.logger,
+      plugins: env.plugins,
+      media: env.media,
+    });
+    rt.attachSocketForTesting(fake.sock, '628111000111:1@s.whatsapp.net');
+
+    const chatId = '628999000999@s.whatsapp.net';
+    await rt.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        {
+          key: { remoteJid: chatId, id: 'MSG-RR-1', fromMe: false },
+          pushName: 'Bob',
+          messageTimestamp: Math.floor(Date.now() / 1000),
+          message: { conversation: 'Hello without blue ticks' },
+        } as unknown as WAMessage,
+      ],
+    });
+
+    // Opening in Studio Inbox only marks viewedInInboxAt, never receiptSentAt
+    env.db.markChatViewedLocally('acc-rr', chatId);
+    const msgs = env.db.listMessages('acc-rr', chatId, { limit: 10 }).items;
+    assert.equal(msgs.length, 1);
+    assert.ok(msgs[0].viewedInInboxAt !== null);
+    assert.equal(msgs[0].receiptSentAt, null);
+    assert.equal(fake.readCalls.length, 0);
+  } finally {
+    env.cleanup();
+  }
+});

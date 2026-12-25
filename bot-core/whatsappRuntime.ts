@@ -27,6 +27,7 @@ import type {
   ReconnectHistoryEvent,
   SessionHealth,
   StoredMessage,
+  ViewOnceStatus,
 } from './types.ts';
 import { VortexDatabase } from './database.ts';
 import { RedactedLogger, sanitizeErrorMessage } from './logger.ts';
@@ -381,6 +382,17 @@ export function unwrapMessageContent(rawMsg: unknown): {
     break;
   }
 
+  // Match strict boolean viewOnce === true on known media types only (never classify unknown structures as View Once).
+  if (!isViewOnce) {
+    for (const field of ['imageMessage', 'videoMessage', 'audioMessage', 'stickerMessage', 'documentMessage']) {
+      const node = msg[field] as { viewOnce?: unknown } | undefined;
+      if (node && typeof node === 'object' && node.viewOnce === true) {
+        isViewOnce = true;
+        break;
+      }
+    }
+  }
+
   return { content: msg, isViewOnce };
 }
 
@@ -515,6 +527,12 @@ export class WhatsAppAccountRuntime {
   public readonly msgCache: AccountMessageCache;
   public readonly voCache: ViewOnceCache;
   public readonly sentTracker = new SentMessageTracker(1000);
+  private readonly viewOnceStates = new Map<
+    string,
+    { status: ViewOnceStatus; updatedAt: number; error: string | null; source: string | null }
+  >();
+  private readonly viewOnceInFlight = new Map<string, Promise<Buffer | null>>();
+  private readonly messageReady = new Map<string, Promise<void>>();
   private readonly mediaDownloader?: (waMsg: WAMessage) => Promise<Buffer>;
 
   private readonly silentLogger = pino({ level: 'silent' });
@@ -546,6 +564,7 @@ export class WhatsAppAccountRuntime {
    */
   attachSocketForTesting(sock: WASocket | null, connectedJid: string | null = null): void {
     this.sock = sock;
+    this.stopping = !sock;
     this.connectedJid = connectedJid;
     this.state = sock ? 'CONNECTED' : 'STOPPED';
     this.connectedAt = sock ? Date.now() : null;
@@ -553,6 +572,71 @@ export class WhatsAppAccountRuntime {
 
   getCachedStatuses(): Array<{ jid: string; name: string; count: number; latestAt: number }> {
     return Array.from(this.cachedStatuses.values()).sort((a, b) => b.latestAt - a.latestAt);
+  }
+
+  private setViewOnceStatus(
+    id: string | null | undefined,
+    status: ViewOnceStatus,
+    meta?: { error?: string | null; source?: string | null }
+  ): void {
+    if (!id) return;
+    const prev = this.viewOnceStates.get(id);
+    this.viewOnceStates.delete(id);
+    this.viewOnceStates.set(id, {
+      status,
+      updatedAt: Date.now(),
+      error: meta?.error !== undefined ? meta.error : prev?.error ?? null,
+      source: meta?.source !== undefined ? meta.source : prev?.source ?? null,
+    });
+    while (this.viewOnceStates.size > 500) {
+      const oldest = this.viewOnceStates.keys().next().value;
+      if (!oldest) break;
+      this.viewOnceStates.delete(oldest);
+    }
+  }
+
+  getViewOnceStatus(
+    id: string | null | undefined
+  ): { status: ViewOnceStatus; updatedAt: number; error: string | null; source: string | null } | null {
+    if (!id) return null;
+    if (this.voCache.has(id)) {
+      const cur = this.viewOnceStates.get(id);
+      if (!cur || cur.status !== 'DOWNLOAD_SUCCESS') {
+        this.setViewOnceStatus(id, 'DOWNLOAD_SUCCESS', { error: null, source: 'vocache' });
+      }
+    }
+    return this.viewOnceStates.get(id) ?? null;
+  }
+
+  listViewOnceStates(): Array<{
+    id: string;
+    status: ViewOnceStatus;
+    updatedAt: number;
+    error: string | null;
+    source: string | null;
+  }> {
+    return Array.from(this.viewOnceStates.entries()).map(([id, s]) => ({ id, ...s }));
+  }
+
+  private classifyDownloadError(err: unknown): {
+    status: 'PAYLOAD_EXPIRED' | 'PAYLOAD_UNAVAILABLE' | 'DOWNLOAD_FAILED';
+    reason: string;
+  } {
+    const reason = sanitizeErrorMessage(err);
+    const lower = reason.toLowerCase();
+    if (err instanceof MediaPayloadError) {
+      return { status: 'PAYLOAD_UNAVAILABLE', reason };
+    }
+    if (
+      /\b(404|410)\b/.test(lower) ||
+      lower.includes('gone') ||
+      lower.includes('expired') ||
+      lower.includes('no longer available') ||
+      lower.includes('not found on cdn')
+    ) {
+      return { status: 'PAYLOAD_EXPIRED', reason };
+    }
+    return { status: 'DOWNLOAD_FAILED', reason };
   }
 
   private getAuthDir(): string {
@@ -895,6 +979,7 @@ export class WhatsAppAccountRuntime {
           const delay = computeReconnectDelayMs(this.reconnectAttempts);
           this.reconnectAttempts += 1;
           this.totalReconnects += 1;
+          this.clearReconnectTimer();
           this.nextReconnectAt = Date.now() + delay;
           this.pushReconnectEvent({
             at: Date.now(),
@@ -905,7 +990,6 @@ export class WhatsAppAccountRuntime {
             delayMs: delay,
           });
           this.setState('RECONNECTING', `Init failed: ${msg}. Retrying in ${Math.round(delay / 1000)}s...`);
-          this.clearReconnectTimer();
           this.reconnectTimer = setTimeout(() => {
             void this.start();
           }, delay);
@@ -934,6 +1018,8 @@ export class WhatsAppAccountRuntime {
     this.pairingCode = null;
     this.connectedAt = null;
     this.cleanupSocket(sock);
+    this.viewOnceInFlight.clear();
+    this.messageReady.clear();
     this.msgCache.flush();
     this.setState('STOPPED', null);
     this.logger.wa('WhatsAppRuntime', 'Account runtime stopped.', this.accountId);
@@ -1047,6 +1133,14 @@ export class WhatsAppAccountRuntime {
     this.crashLoopLocked = false;
     this.crashCooldownUntil = null;
     this.reconnectAttempts = 0;
+    this.voCache.clear();
+    this.msgCache.clear();
+    this.sentTracker.clear();
+    this.viewOnceStates.clear();
+    this.viewOnceInFlight.clear();
+    this.messageReady.clear();
+    this.cachedStatuses.clear();
+    this.groupMetaCache.clear();
     this.db.updateAccount(this.accountId, { phoneNumber: null });
     this.setState('LOGGED_OUT', null);
     this.logger.wa('WhatsAppRuntime', 'Logged out and cleared local session credentials.', this.accountId);
@@ -1089,8 +1183,10 @@ export class WhatsAppAccountRuntime {
 
     if (update.qr) {
       try {
+        const qrDataUrl = await QRCode.toDataURL(update.qr, { width: 320, margin: 1 });
+        if (sourceSock && this.sock !== sourceSock) return;
         this.qrRaw = update.qr;
-        this.qrDataUrl = await QRCode.toDataURL(update.qr, { width: 320, margin: 1 });
+        this.qrDataUrl = qrDataUrl;
         this.setState('AWAITING_QR', null);
         this.logger.wa('WhatsAppRuntime', 'New QR code generated for pairing.', this.accountId);
       } catch (err) {
@@ -1221,6 +1317,7 @@ export class WhatsAppAccountRuntime {
 
       if (category === 'restart_required') {
         const delay = 1_000;
+        this.clearReconnectTimer();
         this.nextReconnectAt = now + delay;
         this.totalReconnects += 1;
         this.pushReconnectEvent({
@@ -1233,7 +1330,6 @@ export class WhatsAppAccountRuntime {
         });
         this.setState('RECONNECTING', label);
         this.logger.wa('WhatsAppRuntime', 'Restart requested by WhatsApp; reconnecting cleanly in 1s.', this.accountId);
-        this.clearReconnectTimer();
         this.reconnectTimer = setTimeout(() => {
           void this.start();
         }, delay);
@@ -1248,6 +1344,7 @@ export class WhatsAppAccountRuntime {
       const delay = computeReconnectDelayMs(this.reconnectAttempts);
       this.reconnectAttempts += 1;
       this.totalReconnects += 1;
+      this.clearReconnectTimer();
       this.nextReconnectAt = now + delay;
       this.pushReconnectEvent({
         at: now,
@@ -1267,7 +1364,6 @@ export class WhatsAppAccountRuntime {
         this.accountId
       );
 
-      this.clearReconnectTimer();
       this.reconnectTimer = setTimeout(() => {
         void this.start();
       }, delay);
@@ -1348,6 +1444,9 @@ export class WhatsAppAccountRuntime {
         const waMessageId = key?.id;
         // Cache every message (incoming, outgoing, status, view-once) for retries & recovery
         this.msgCache.set(waMsg);
+        if (waMessageId) {
+          this.setViewOnceStatus(waMessageId, 'MESSAGE_CACHED');
+        }
 
         if (!chatId || !waMessageId || chatId === 'status@broadcast') {
           if (chatId === 'status@broadcast' && key) {
@@ -1424,120 +1523,138 @@ export class WhatsAppAccountRuntime {
         const classified = classifyMessage(content);
         if (classified.kind === 'SYSTEM' && !classified.text) continue;
 
-        const msgId = `msg-${crypto.randomBytes(10).toString('hex')}`;
-        let savedMedia: { id: string; kind: MessageKind; mimeType: string; fileName: string; sizeBytes: number; localPath: string | null; available: boolean; createdAt: number } | null = null;
-
-        const shouldSaveToInbox = Boolean(classified.mimeType && (!isViewOnce || account.config.autoSaveViewOnce));
-        let preDownloadedViewOnce = false;
-
-        if (shouldSaveToInbox && classified.mimeType) {
-          const mediaId = `med-${crypto.randomBytes(8).toString('hex')}`;
-          const saved = await this.saveIncomingMedia(
-            waMsg,
-            mediaId,
-            classified.kind,
-            classified.mimeType,
-            classified.fileName,
-            account.config.maxMb
-          );
-          if (saved) {
-            savedMedia = {
-              id: mediaId,
-              kind: classified.kind,
-              mimeType: classified.mimeType,
-              fileName: saved.fileName,
-              sizeBytes: saved.sizeBytes,
-              localPath: saved.localPath,
-              available: true,
-              createdAt: receivedAt,
-            };
-            // Reuse the already-downloaded buffer for ViewOnceCache to avoid duplicate CDN downloads & race conditions
-            if (isViewOnce && !fromMe && classified.kind !== 'STICKER') {
-              const voType: 'image' | 'video' | 'audio' | 'document' =
-                classified.kind === 'VIDEO' || classified.kind === 'GIF'
-                  ? 'video'
-                  : classified.kind === 'AUDIO' || classified.kind === 'VOICE_NOTE'
-                    ? 'audio'
-                    : classified.kind === 'DOCUMENT'
-                      ? 'document'
-                      : 'image';
-              const mediaKeyField: 'imageMessage' | 'videoMessage' | 'audioMessage' | 'documentMessage' =
-                voType === 'video'
-                  ? 'videoMessage'
-                  : voType === 'audio'
-                    ? 'audioMessage'
-                    : voType === 'document'
-                      ? 'documentMessage'
-                      : 'imageMessage';
-              const node = content[mediaKeyField] as { ptt?: boolean } | undefined;
-              await this.voCache
-                .save({
-                  id: waMessageId,
-                  type: voType,
-                  kind: classified.kind,
-                  mediaKeyField,
-                  mimeType: classified.mimeType,
-                  caption: classified.caption,
-                  fileName: classified.fileName,
-                  ptt: Boolean(node?.ptt),
-                  buffer: saved.buffer,
-                })
-                .catch(() => undefined);
-              preDownloadedViewOnce = true;
-            }
+        if (isViewOnce) {
+          this.setViewOnceStatus(waMessageId, 'VIEW_ONCE_DETECTED');
+          try {
+            validateMediaPayload(content);
+            this.setViewOnceStatus(waMessageId, 'PAYLOAD_AVAILABLE', { error: null });
+          } catch (err) {
+            this.setViewOnceStatus(waMessageId, 'PAYLOAD_UNAVAILABLE', { error: sanitizeErrorMessage(err) });
           }
         }
 
-        // Pre-download incoming view-once media even when autoSaveViewOnce is off (so `.vv` can recover before phone opens it)
-        if (
-          !preDownloadedViewOnce &&
-          isViewOnce &&
-          !fromMe &&
-          payload.type === 'notify' &&
-          classified.mimeType &&
-          classified.kind !== 'STICKER'
-        ) {
-          void this.preDownloadViewOnce(waMsg, waMessageId, content, classified).catch((err) => {
-            this.logger.warn(
-              'ViewOnceCache',
-              `Pre-download failed for ${waMessageId}: ${sanitizeErrorMessage(err)}`,
-              this.accountId
-            );
-          });
-        }
-
-        const timestampMs =
-          typeof waMsg.messageTimestamp === 'number'
-            ? waMsg.messageTimestamp * 1000
-            : Number(waMsg.messageTimestamp ?? 0) * 1000 || receivedAt;
-
-        const chatType: ConversationSummary['chatType'] = isGroup
-          ? 'GROUP'
-          : chatId.endsWith('@broadcast')
-            ? 'BROADCAST'
-            : 'PRIVATE';
-
-        const upsertRes = this.db.upsertMessage({
-          id: msgId,
-          accountId: this.accountId,
-          chatId,
-          chatType,
-          displayName: isGroup ? chatId.split('@')[0] : fromMe ? chatId.split('@')[0] : senderName,
-          waMessageId,
-          senderJid,
-          senderName,
-          participantJid,
-          fromMe,
-          isGroup,
-          kind: classified.kind,
-          text: classified.text,
-          caption: classified.caption,
-          quoted: classified.quoted,
-          isViewOnce,
-          timestampMs,
-          receivedAt,
-          media: savedMedia,
+        // Track per-message readiness latch so concurrent commands/reactions wait for initial cache + DB upsert + download registration.
+        let resolveReady = (): void => undefined;
+        const readyPromise = new Promise<void>((resolve) => {
+          resolveReady = resolve;
         });
+        this.messageReady.set(waMessageId, readyPromise);
+
+        let savedMedia: { id: string; kind: MessageKind; mimeType: string; fileName: string; sizeBytes: number; localPath: string | null; available: boolean; createdAt: number } | null = null;
+        let upsertRes: ReturnType<VortexDatabase['upsertMessage']>;
+
+        try {
+          const msgId = `msg-${crypto.randomBytes(10).toString('hex')}`;
+          const shouldSaveToInbox = Boolean(classified.mimeType && (!isViewOnce || account.config.autoSaveViewOnce));
+          let preDownloadedViewOnce = false;
+
+          if (isViewOnce && !fromMe && classified.mimeType && classified.kind !== 'STICKER' && shouldSaveToInbox) {
+            // Single coordinated download shared with any concurrent .vv/.retrieve/.save/reaction-save
+            const voBuf = await this.downloadAndCacheViewOnce(waMsg, waMessageId, content, classified, account.config.maxMb);
+            if (voBuf && voBuf.length > 0) {
+              preDownloadedViewOnce = true;
+              const mediaId = `med-${crypto.randomBytes(8).toString('hex')}`;
+              const ext = extFromMime(classified.mimeType);
+              const safeName = sanitizeFileName(classified.fileName ?? `${mediaId}.${ext}`, `${mediaId}.${ext}`);
+              const diskName = `${mediaId}.${ext}`;
+              try {
+                const absPath = resolveSafeSubpath(this.getMediaDir(), diskName);
+                fs.writeFileSync(absPath, voBuf);
+                savedMedia = {
+                  id: mediaId,
+                  kind: classified.kind,
+                  mimeType: classified.mimeType,
+                  fileName: safeName,
+                  sizeBytes: voBuf.length,
+                  localPath: diskName,
+                  available: true,
+                  createdAt: receivedAt,
+                };
+              } catch (err) {
+                this.logger.warn('WhatsAppRuntime', `Failed writing inbox media copy: ${sanitizeErrorMessage(err)}`, this.accountId);
+              }
+            }
+          } else if (shouldSaveToInbox && classified.mimeType) {
+            const mediaId = `med-${crypto.randomBytes(8).toString('hex')}`;
+            const saved = await this.saveIncomingMedia(
+              waMsg,
+              mediaId,
+              classified.kind,
+              classified.mimeType,
+              classified.fileName,
+              account.config.maxMb
+            );
+            if (saved) {
+              savedMedia = {
+                id: mediaId,
+                kind: classified.kind,
+                mimeType: classified.mimeType,
+                fileName: saved.fileName,
+                sizeBytes: saved.sizeBytes,
+                localPath: saved.localPath,
+                available: true,
+                createdAt: receivedAt,
+              };
+            }
+          }
+
+          // Pre-download incoming view-once media even when autoSaveViewOnce is off (registered in viewOnceInFlight BEFORE releasing readiness latch)
+          if (
+            !preDownloadedViewOnce &&
+            isViewOnce &&
+            !fromMe &&
+            payload.type === 'notify' &&
+            classified.mimeType &&
+            classified.kind !== 'STICKER'
+          ) {
+            const inFlight = this.preDownloadViewOnce(waMsg, waMessageId, content, classified, account.config.maxMb);
+            void inFlight.catch((err) => {
+              this.logger.warn(
+                'ViewOnceCache',
+                `Pre-download failed for ${waMessageId}: ${sanitizeErrorMessage(err)}`,
+                this.accountId
+              );
+            });
+          }
+
+          const timestampMs =
+            typeof waMsg.messageTimestamp === 'number'
+              ? waMsg.messageTimestamp * 1000
+              : Number(waMsg.messageTimestamp ?? 0) * 1000 || receivedAt;
+
+          const chatType: ConversationSummary['chatType'] = isGroup
+            ? 'GROUP'
+            : chatId.endsWith('@broadcast')
+              ? 'BROADCAST'
+              : 'PRIVATE';
+
+          upsertRes = this.db.upsertMessage({
+            id: msgId,
+            accountId: this.accountId,
+            chatId,
+            chatType,
+            displayName: isGroup ? chatId.split('@')[0] : fromMe ? chatId.split('@')[0] : senderName,
+            waMessageId,
+            senderJid,
+            senderName,
+            participantJid,
+            fromMe,
+            isGroup,
+            kind: classified.kind,
+            text: classified.text,
+            caption: classified.caption,
+            quoted: classified.quoted,
+            isViewOnce,
+            timestampMs,
+            receivedAt,
+            media: savedMedia,
+          });
+        } finally {
+          resolveReady();
+          if (this.messageReady.get(waMessageId) === readyPromise) {
+            this.messageReady.delete(waMessageId);
+          }
+        }
 
         if (!upsertRes.inserted) continue; // Deduplicated
 
@@ -1890,12 +2007,26 @@ export class WhatsAppAccountRuntime {
                 })),
             resolveViewOnceMedia: async (stanzaId) => {
               const targetId = stanzaId ?? classified.quoted?.waMessageId;
+
+              // Await initial message cache/DB readiness & any in-flight download BEFORE inspecting cache (prevents race condition & duplicate downloads).
+              if (targetId && targetId !== waMessageId) {
+                const ready = this.messageReady.get(targetId);
+                if (ready) {
+                  await ready;
+                }
+                const inFlight = this.viewOnceInFlight.get(targetId);
+                if (inFlight) {
+                  await inFlight.catch(() => null);
+                }
+              }
+
               // 1. Persistent ViewOnceCache (disk bytes, works even after phone opens & CDN expires)
               if (targetId) {
                 const cachedVo = this.voCache.get(targetId);
                 if (cachedVo) {
                   const buf = await this.voCache.read(targetId);
                   if (buf && buf.length > 0) {
+                    this.setViewOnceStatus(targetId, 'DOWNLOAD_SUCCESS', { error: null, source: 'vocache' });
                     const cachedMsg = this.msgCache.get(chatId, targetId) ?? this.msgCache.find(targetId);
                     const cachedNode = cachedMsg?.message
                       ? (getInnerMediaObject(unwrapMessageContent(cachedMsg.message).content) ?? undefined)
@@ -1910,6 +2041,8 @@ export class WhatsAppAccountRuntime {
                       fileName: cachedVo.fileName ?? null,
                       ptt: Boolean(cachedVo.ptt),
                       source: 'vocache',
+                      status: 'DOWNLOAD_SUCCESS',
+                      statusError: null,
                       rawMediaNode: cachedNode,
                       mediaKeyField: cachedVo.mediaKeyField,
                     };
@@ -1927,36 +2060,17 @@ export class WhatsAppAccountRuntime {
                 const origObj = getInnerMediaObject(origUnwrapped.content);
                 const field = this.detectMediaField(origUnwrapped.content);
                 if (origObj && field && isMediaMessageKind(origCls.kind)) {
-                  let origValid = false;
+                  let origErr: string | null = null;
                   try {
                     validateMediaPayload(origUnwrapped.content);
-                    origValid = true;
-                  } catch {
-                    origValid = false;
+                  } catch (err) {
+                    origErr = sanitizeErrorMessage(err);
                   }
-                  if (origValid) {
-                    let buf: Buffer | null = null;
-                    if (this.sock || this.mediaDownloader) {
-                      try {
-                        const wrappedMsg = {
-                          ...originalMsg,
-                          message: origUnwrapped.content as WAMessage['message'],
-                        } as WAMessage;
-                        buf = this.mediaDownloader
-                          ? await this.mediaDownloader(wrappedMsg)
-                          : ((await downloadMediaMessage(
-                              wrappedMsg,
-                              'buffer',
-                              {},
-                              { logger: this.silentLogger as never, reuploadRequest: this.sock!.updateMediaMessage }
-                            )) as Buffer);
-                      } catch {
-                        buf = null;
-                      }
-                    }
+                  if (origErr) {
+                    this.setViewOnceStatus(targetId!, 'PAYLOAD_UNAVAILABLE', { error: origErr, source: 'msgcache' });
                     return {
                       id: targetId!,
-                      buffer: buf,
+                      buffer: null,
                       type: this.mediaFieldToType(field),
                       kind: origCls.kind,
                       mimeType: origCls.mimeType ?? 'application/octet-stream',
@@ -1964,10 +2078,40 @@ export class WhatsAppAccountRuntime {
                       fileName: origCls.fileName,
                       ptt: Boolean(origObj.ptt),
                       source: 'msgcache',
+                      status: 'PAYLOAD_UNAVAILABLE',
+                      statusError: origErr,
                       rawMediaNode: origObj,
                       mediaKeyField: field,
                     };
                   }
+                  this.setViewOnceStatus(targetId!, 'PAYLOAD_AVAILABLE', { error: null, source: 'msgcache' });
+                  const buf = await this.downloadAndCacheViewOnce(
+                    originalMsg,
+                    targetId!,
+                    origUnwrapped.content,
+                    origCls,
+                    account.config.maxMb
+                  );
+                  const state = this.viewOnceStates.get(targetId!);
+                  const status: ViewOnceStatus =
+                    buf && buf.length > 0
+                      ? 'DOWNLOAD_SUCCESS'
+                      : state?.status ?? (this.sock || this.mediaDownloader ? 'DOWNLOAD_FAILED' : 'PAYLOAD_UNAVAILABLE');
+                  return {
+                    id: targetId!,
+                    buffer: buf && buf.length > 0 ? buf : null,
+                    type: this.mediaFieldToType(field),
+                    kind: origCls.kind,
+                    mimeType: origCls.mimeType ?? 'application/octet-stream',
+                    caption: origCls.caption,
+                    fileName: origCls.fileName,
+                    ptt: Boolean(origObj.ptt),
+                    source: buf && buf.length > 0 ? 'msgcache' : 'msgcache',
+                    status,
+                    statusError: buf && buf.length > 0 ? null : state?.error ?? null,
+                    rawMediaNode: origObj,
+                    mediaKeyField: field,
+                  };
                 }
               }
 
@@ -1981,33 +2125,37 @@ export class WhatsAppAccountRuntime {
               const qObj = getInnerMediaObject(qUnwrapped.content);
               const field = this.detectMediaField(qUnwrapped.content);
               if (!qObj || !field || !isMediaMessageKind(qCls.kind)) return null;
+              const resolvedId = qCtx.stanzaId ?? waMessageId;
               try {
                 validateMediaPayload(qUnwrapped.content);
-              } catch {
+              } catch (err) {
+                if (resolvedId) {
+                  this.setViewOnceStatus(resolvedId, 'PAYLOAD_UNAVAILABLE', {
+                    error: sanitizeErrorMessage(err),
+                    source: 'quoted',
+                  });
+                }
                 return null;
               }
-              let buf: Buffer | null = null;
-              if (this.sock || this.mediaDownloader) {
-                try {
-                  const fakeMsg = {
-                    key: { remoteJid: chatId, id: qCtx.stanzaId ?? waMessageId, participant: qCtx.participant },
-                    message: qUnwrapped.content as WAMessage['message'],
-                  } as WAMessage;
-                  buf = this.mediaDownloader
-                    ? await this.mediaDownloader(fakeMsg)
-                    : ((await downloadMediaMessage(
-                        fakeMsg,
-                        'buffer',
-                        {},
-                        { logger: this.silentLogger as never, reuploadRequest: this.sock!.updateMediaMessage }
-                      )) as Buffer);
-                } catch {
-                  buf = null;
-                }
-              }
+              const fakeMsg = {
+                key: { remoteJid: chatId, id: resolvedId, participant: qCtx.participant },
+                message: qUnwrapped.content as WAMessage['message'],
+              } as WAMessage;
+              const buf = await this.downloadAndCacheViewOnce(
+                fakeMsg,
+                resolvedId,
+                qUnwrapped.content,
+                qCls,
+                account.config.maxMb
+              );
+              const state = this.viewOnceStates.get(resolvedId);
+              const status: ViewOnceStatus =
+                buf && buf.length > 0
+                  ? 'DOWNLOAD_SUCCESS'
+                  : state?.status ?? (this.sock || this.mediaDownloader ? 'DOWNLOAD_FAILED' : 'PAYLOAD_UNAVAILABLE');
               return {
-                id: qCtx.stanzaId ?? waMessageId,
-                buffer: buf,
+                id: resolvedId,
+                buffer: buf && buf.length > 0 ? buf : null,
                 type: this.mediaFieldToType(field),
                 kind: qCls.kind,
                 mimeType: qCls.mimeType ?? 'application/octet-stream',
@@ -2015,6 +2163,8 @@ export class WhatsAppAccountRuntime {
                 fileName: qCls.fileName,
                 ptt: Boolean(qObj.ptt),
                 source: 'quoted',
+                status,
+                statusError: buf && buf.length > 0 ? null : state?.error ?? null,
                 rawMediaNode: qObj,
                 mediaKeyField: field,
               };
@@ -2224,47 +2374,165 @@ export class WhatsAppAccountRuntime {
     return 'sticker';
   }
 
+  /**
+   * Race-free, deduplicated View-Once media downloader & persistent cache writer.
+   * Ensures concurrent pre-download, .vv/.retrieve/.save, and emoji-save reactions
+   * share a single in-flight download promise per message ID per account.
+   */
+  private async downloadAndCacheViewOnce(
+    waMsg: WAMessage,
+    waMessageId: string,
+    content: Record<string, unknown>,
+    classified: ReturnType<typeof classifyMessage>,
+    maxMb?: number
+  ): Promise<Buffer | null> {
+    // 1. Await existing in-flight download/read for this message ID (prevents duplicate CDN downloads & microtask races)
+    const active = this.viewOnceInFlight.get(waMessageId);
+    if (active) {
+      return active;
+    }
+
+    // 2. Fast synchronous hit check on persistent ViewOnceCache index
+    const hasCachedEntry = this.voCache.has(waMessageId);
+
+    const field = this.detectMediaField(content);
+    const mediaObj = getInnerMediaObject(content);
+    if (!hasCachedEntry) {
+      if (!field || !mediaObj) {
+        this.setViewOnceStatus(waMessageId, 'PAYLOAD_UNAVAILABLE', {
+          error: 'Message does not contain a supported media object.',
+        });
+        return null;
+      }
+
+      try {
+        validateMediaPayload(content);
+      } catch (err) {
+        this.setViewOnceStatus(waMessageId, 'PAYLOAD_UNAVAILABLE', { error: sanitizeErrorMessage(err) });
+        return null;
+      }
+
+      this.setViewOnceStatus(waMessageId, 'PAYLOAD_AVAILABLE', { error: null });
+
+      if (!this.sock && !this.mediaDownloader) {
+        this.setViewOnceStatus(waMessageId, 'PAYLOAD_UNAVAILABLE', {
+          error: 'WhatsApp socket is not connected; cannot download media.',
+        });
+        return null;
+      }
+
+      this.setViewOnceStatus(waMessageId, 'DOWNLOAD_IN_PROGRESS', { error: null });
+    }
+
+    // Synchronously register the task promise BEFORE any await so concurrent commands never race past it.
+    let task!: Promise<Buffer | null>;
+    task = (async (): Promise<Buffer | null> => {
+      try {
+        if (hasCachedEntry) {
+          const existing = await this.voCache.read(waMessageId);
+          if (existing && existing.length > 0) {
+            this.setViewOnceStatus(waMessageId, 'DOWNLOAD_SUCCESS', { error: null, source: 'vocache' });
+            return existing;
+          }
+          // Entry disappeared from disk — validate before falling through to network download
+          if (!field || !mediaObj) {
+            this.setViewOnceStatus(waMessageId, 'PAYLOAD_UNAVAILABLE', {
+              error: 'Cached entry missing and message has no supported media object.',
+            });
+            return null;
+          }
+          try {
+            validateMediaPayload(content);
+          } catch (err) {
+            this.setViewOnceStatus(waMessageId, 'PAYLOAD_UNAVAILABLE', { error: sanitizeErrorMessage(err) });
+            return null;
+          }
+          if (!this.sock && !this.mediaDownloader) {
+            this.setViewOnceStatus(waMessageId, 'PAYLOAD_UNAVAILABLE', {
+              error: 'WhatsApp socket is not connected; cannot download media.',
+            });
+            return null;
+          }
+          this.setViewOnceStatus(waMessageId, 'DOWNLOAD_IN_PROGRESS', { error: null });
+        }
+
+        const wrappedMsg = {
+          ...waMsg,
+          message: content as WAMessage['message'],
+        } as WAMessage;
+
+        const buf = this.mediaDownloader
+          ? await this.mediaDownloader(wrappedMsg)
+          : ((await downloadMediaMessage(
+              wrappedMsg,
+              'buffer',
+              {},
+              { logger: this.silentLogger as never, reuploadRequest: this.sock!.updateMediaMessage }
+            )) as Buffer);
+
+        if (!buf || buf.length === 0) {
+          this.setViewOnceStatus(waMessageId, 'DOWNLOAD_FAILED', {
+            error: 'Downloader returned an empty media buffer.',
+          });
+          return null;
+        }
+        if (maxMb && buf.length > maxMb * 1024 * 1024) {
+          this.setViewOnceStatus(waMessageId, 'DOWNLOAD_FAILED', {
+            error: `Media size (${Math.round(buf.length / 1024)} KB) exceeds maxMb=${maxMb}.`,
+          });
+          return null;
+        }
+
+        if (field && field !== 'stickerMessage' && mediaObj) {
+          const saved = await this.voCache.save({
+            id: waMessageId,
+            type: this.mediaFieldToType(field) as 'image' | 'video' | 'audio' | 'document',
+            kind: classified.kind,
+            mediaKeyField: field,
+            mimeType: classified.mimeType ?? 'application/octet-stream',
+            caption: classified.caption,
+            fileName: classified.fileName,
+            ptt: Boolean(mediaObj.ptt),
+            buffer: buf,
+          });
+          if (saved) {
+            this.logger.media('ViewOnceCache', `Cached view-once ${classified.kind} (${waMessageId}).`, this.accountId);
+          }
+        }
+
+        this.setViewOnceStatus(waMessageId, 'DOWNLOAD_SUCCESS', { error: null, source: 'vocache' });
+        return buf;
+      } catch (err) {
+        const classifiedErr = this.classifyDownloadError(err);
+        this.setViewOnceStatus(waMessageId, classifiedErr.status, { error: classifiedErr.reason });
+        this.logger.warn(
+          'ViewOnceCache',
+          `Download failed for ${waMessageId} [${classifiedErr.status}]: ${classifiedErr.reason}`,
+          this.accountId
+        );
+        return null;
+      } finally {
+        if (this.viewOnceInFlight.get(waMessageId) === task) {
+          this.viewOnceInFlight.delete(waMessageId);
+        }
+      }
+    })();
+
+    this.viewOnceInFlight.set(waMessageId, task);
+    return task;
+  }
+
   private async preDownloadViewOnce(
     waMsg: WAMessage,
     waMessageId: string,
     content: Record<string, unknown>,
-    classified: ReturnType<typeof classifyMessage>
+    classified: ReturnType<typeof classifyMessage>,
+    maxMb?: number
   ): Promise<void> {
     if (!this.sock && !this.mediaDownloader) return;
     const field = this.detectMediaField(content);
     if (!field || field === 'stickerMessage') return;
-    const mediaObj = getInnerMediaObject(content);
-    if (!mediaObj) return;
-
-    const wrappedMsg = {
-      ...waMsg,
-      message: content as WAMessage['message'],
-    } as WAMessage;
-
-    const buf = this.mediaDownloader
-      ? await this.mediaDownloader(wrappedMsg)
-      : ((await downloadMediaMessage(
-          wrappedMsg,
-          'buffer',
-          {},
-          { logger: this.silentLogger as never, reuploadRequest: this.sock!.updateMediaMessage }
-        )) as Buffer);
-
-    if (!buf || buf.length === 0) return;
-    const saved = await this.voCache.save({
-      id: waMessageId,
-      type: this.mediaFieldToType(field) as 'image' | 'video' | 'audio' | 'document',
-      kind: classified.kind,
-      mediaKeyField: field,
-      mimeType: classified.mimeType ?? 'application/octet-stream',
-      caption: classified.caption,
-      fileName: classified.fileName,
-      ptt: Boolean(mediaObj.ptt),
-      buffer: buf,
-    });
-    if (saved) {
-      this.logger.media('ViewOnceCache', `Pre-cached view-once ${classified.kind} (${waMessageId}).`, this.accountId);
-    }
+    await this.downloadAndCacheViewOnce(waMsg, waMessageId, content, classified, maxMb);
   }
 
   private async handleReactionSave(remoteJid: string, targetId: string, account: AccountRecord): Promise<void> {
@@ -2274,6 +2542,11 @@ export class WhatsAppAccountRuntime {
       ? `${ownerDigits}@s.whatsapp.net`
       : this.connectedJid?.replace(/:\d+/, '') ?? null;
     if (!dest) return;
+
+    const ready = this.messageReady.get(targetId);
+    if (ready) await ready;
+    const inFlight = this.viewOnceInFlight.get(targetId);
+    if (inFlight) await inFlight.catch(() => null);
 
     const voBuf = await this.voCache.read(targetId);
     const voEntry = this.voCache.get(targetId);
@@ -2298,16 +2571,8 @@ export class WhatsAppAccountRuntime {
     const field = this.detectMediaField(unwrapped.content);
     if (!field || field === 'stickerMessage') return;
 
-    try {
-      const buf = this.mediaDownloader
-        ? await this.mediaDownloader({ ...cachedMsg, message: unwrapped.content as WAMessage['message'] })
-        : ((await downloadMediaMessage(
-            { ...cachedMsg, message: unwrapped.content as WAMessage['message'] },
-            'buffer',
-            {},
-            { logger: this.silentLogger as never, reuploadRequest: this.sock.updateMediaMessage }
-          )) as Buffer);
-      if (!buf?.length) return;
+    const buf = await this.downloadAndCacheViewOnce(cachedMsg, targetId, unwrapped.content, cls, account.config.maxMb);
+    if (buf && buf.length > 0) {
       const t = this.mediaFieldToType(field);
       await this.sendMedia(dest, {
         kind: t === 'sticker' ? 'sticker' : t,
@@ -2315,16 +2580,17 @@ export class WhatsAppAccountRuntime {
         mimeType: cls.mimeType ?? 'application/octet-stream',
         caption: cls.caption ?? `Saved ${t} via reaction`,
         fileName: cls.fileName ?? undefined,
-      });
-    } catch {
-      const node = getInnerMediaObject(unwrapped.content);
-      if (node) {
-        const id = generateMessageIDV2(this.sock.user?.id);
-        this.sentTracker.add(id);
-        await this.sock
-          .relayMessage(dest, { [field]: { ...node, viewOnce: false, contextInfo: undefined } } as never, { messageId: id })
-          .catch(() => undefined);
-      }
+      }).catch(() => undefined);
+      return;
+    }
+
+    const node = getInnerMediaObject(unwrapped.content);
+    if (node) {
+      const id = generateMessageIDV2(this.sock.user?.id);
+      this.sentTracker.add(id);
+      await this.sock
+        .relayMessage(dest, { [field]: { ...node, viewOnce: false, contextInfo: undefined } } as never, { messageId: id })
+        .catch(() => undefined);
     }
   }
 

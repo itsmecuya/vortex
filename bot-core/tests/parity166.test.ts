@@ -1237,13 +1237,18 @@ describe('Vortex 166-Feature Evidence-Based Parity Suite', () => {
       record('passive:antiedit', 'PASS', 'T08:antiedit', 'Captured editedFromText diff in SQLite and notified owner');
 
       // 3. View-once auto-save (ON saves file; OFF skips saving)
+      const voTestPayload = {
+        url: 'https://mmg.whatsapp.net/o1/v/t62.7118-24/parity-vo',
+        directPath: '/o1/v/t62.7118-24/parity-vo',
+        mediaKey: Buffer.alloc(32, 3),
+      };
       await runtime.handleMessagesUpsert({
         type: 'notify',
         messages: [{
           key: { remoteJid: '628111111111@s.whatsapp.net', id: 'WAM-VO-1', fromMe: false },
           pushName: 'Bob',
           messageTimestamp: Math.floor(Date.now() / 1000),
-          message: { viewOnceMessageV2: { message: { imageMessage: { mimetype: 'image/png', caption: 'VO photo' } } } },
+          message: { viewOnceMessageV2: { message: { imageMessage: { mimetype: 'image/png', caption: 'VO photo', ...voTestPayload } } } },
         } as WAMessage],
       });
       const voSaved = db.listMessages(acc.id, '628111111111@s.whatsapp.net').items.find((m) => m.waMessageId === 'WAM-VO-1')!;
@@ -1257,7 +1262,7 @@ describe('Vortex 166-Feature Evidence-Based Parity Suite', () => {
           key: { remoteJid: '628111111111@s.whatsapp.net', id: 'WAM-VO-2', fromMe: false },
           pushName: 'Bob',
           messageTimestamp: Math.floor(Date.now() / 1000),
-          message: { viewOnceMessageV2: { message: { imageMessage: { mimetype: 'image/png', caption: 'VO skipped' } } } },
+          message: { viewOnceMessageV2: { message: { imageMessage: { mimetype: 'image/png', caption: 'VO skipped', ...voTestPayload } } } },
         } as WAMessage],
       });
       const voSkipped = db.listMessages(acc.id, '628111111111@s.whatsapp.net').items.find((m) => m.waMessageId === 'WAM-VO-2')!;
