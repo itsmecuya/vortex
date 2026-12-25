@@ -1,0 +1,1081 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  DEFAULT_ACCOUNT_CONFIG,
+  type AccountConfig,
+  type AccountRecord,
+  type ConversationSummary,
+  type GroupPolicyRecord,
+  type MessageKind,
+  type QuotedRef,
+  type ReminderRecord,
+  type StickerBindingRecord,
+  type StoredMedia,
+  type StoredMessage,
+} from './types.ts';
+import { SecretVault, resolveSafeSubpath } from './security.ts';
+
+export class VortexDatabase {
+  private readonly db: DatabaseSync;
+  public readonly vault: SecretVault;
+  public readonly dataDir: string;
+
+  constructor(dataDir: string) {
+    this.dataDir = path.resolve(dataDir);
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    this.vault = new SecretVault(this.dataDir);
+    const dbPath = resolveSafeSubpath(this.dataDir, 'vortex.sqlite');
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
+    this.migrate();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        applied_at INTEGER NOT NULL
+      );
+    `);
+
+    const applied = new Set<number>(
+      (this.db.prepare('SELECT version FROM schema_migrations').all() as Array<{ version: number }>).map(
+        (r) => r.version
+      )
+    );
+
+    const migrations: Array<{ version: number; sql: string }> = [
+      {
+        version: 1,
+        sql: `
+          CREATE TABLE IF NOT EXISTS accounts (
+            id TEXT PRIMARY KEY,
+            label TEXT NOT NULL,
+            phone_number TEXT,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            config_json TEXT NOT NULL,
+            plugin_states_json TEXT NOT NULL DEFAULT '{}',
+            encrypted_gemini_key TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+
+          CREATE TABLE IF NOT EXISTS conversations (
+            account_id TEXT NOT NULL,
+            chat_id TEXT NOT NULL,
+            chat_type TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            last_message_text TEXT NOT NULL DEFAULT '',
+            last_message_kind TEXT NOT NULL DEFAULT 'TEXT',
+            last_message_from_me INTEGER NOT NULL DEFAULT 0,
+            last_message_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (account_id, chat_id),
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE TABLE IF NOT EXISTS messages (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            chat_id TEXT NOT NULL,
+            wa_message_id TEXT NOT NULL,
+            sender_jid TEXT NOT NULL,
+            sender_name TEXT NOT NULL,
+            participant_jid TEXT,
+            from_me INTEGER NOT NULL DEFAULT 0,
+            is_group INTEGER NOT NULL DEFAULT 0,
+            kind TEXT NOT NULL,
+            text TEXT NOT NULL DEFAULT '',
+            caption TEXT,
+            quoted_json TEXT,
+            is_view_once INTEGER NOT NULL DEFAULT 0,
+            is_deleted INTEGER NOT NULL DEFAULT 0,
+            edited_from_text TEXT,
+            timestamp_ms INTEGER NOT NULL,
+            received_at INTEGER NOT NULL,
+            persisted_at INTEGER NOT NULL,
+            viewed_in_inbox_at INTEGER,
+            receipt_sent_at INTEGER,
+            UNIQUE (account_id, chat_id, wa_message_id),
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_messages_chat_time
+            ON messages(account_id, chat_id, timestamp_ms DESC);
+
+          CREATE TABLE IF NOT EXISTS media_items (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            mime_type TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL DEFAULT 0,
+            local_path TEXT,
+            available INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE,
+            FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_media_message ON media_items(message_id);
+
+          CREATE TABLE IF NOT EXISTS sticker_bindings (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            sticker_sha256 TEXT NOT NULL,
+            label TEXT NOT NULL,
+            command TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            UNIQUE (account_id, sticker_sha256),
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE TABLE IF NOT EXISTS reminders (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            chat_id TEXT NOT NULL,
+            sender_jid TEXT NOT NULL,
+            message TEXT NOT NULL,
+            due_at INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            sent INTEGER NOT NULL DEFAULT 0,
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(sent, due_at);
+
+          CREATE TABLE IF NOT EXISTS group_policies (
+            account_id TEXT NOT NULL,
+            group_jid TEXT NOT NULL,
+            antilink INTEGER NOT NULL DEFAULT 0,
+            antispam INTEGER NOT NULL DEFAULT 0,
+            antitoxic INTEGER NOT NULL DEFAULT 0,
+            antifake_prefixes_json TEXT NOT NULL DEFAULT '[]',
+            pdm INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (account_id, group_jid),
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE TABLE IF NOT EXISTS group_warns (
+            account_id TEXT NOT NULL,
+            group_jid TEXT NOT NULL,
+            user_jid TEXT NOT NULL,
+            count INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (account_id, group_jid, user_jid),
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE TABLE IF NOT EXISTS economy_wallets (
+            account_id TEXT NOT NULL,
+            user_jid TEXT NOT NULL,
+            name TEXT NOT NULL DEFAULT 'User',
+            wallet INTEGER NOT NULL DEFAULT 500,
+            bank INTEGER NOT NULL DEFAULT 0,
+            streak INTEGER NOT NULL DEFAULT 0,
+            last_daily_at INTEGER NOT NULL DEFAULT 0,
+            last_work_at INTEGER NOT NULL DEFAULT 0,
+            inventory_json TEXT NOT NULL DEFAULT '[]',
+            PRIMARY KEY (account_id, user_jid),
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE TABLE IF NOT EXISTS kv_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+        `,
+      },
+    ];
+
+    const recordStmt = this.db.prepare(
+      'INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)'
+    );
+    for (const m of migrations) {
+      if (applied.has(m.version)) continue;
+      this.db.exec('BEGIN');
+      try {
+        this.db.exec(m.sql);
+        recordStmt.run(m.version, Date.now());
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  // --- Accounts ---
+
+  private mapAccountRow(row: Record<string, unknown>): AccountRecord {
+    const parsedConfig = JSON.parse(String(row.config_json || '{}')) as Partial<AccountConfig>;
+    const pluginStates = JSON.parse(String(row.plugin_states_json || '{}')) as Record<string, boolean>;
+    const id = String(row.id);
+    const authDir = resolveSafeSubpath(this.dataDir, 'accounts', id, 'auth');
+    const hasAuthState = fs.existsSync(path.join(authDir, 'creds.json'));
+    return {
+      id,
+      label: String(row.label),
+      phoneNumber: row.phone_number ? String(row.phone_number) : null,
+      enabled: Number(row.enabled) === 1,
+      hasAuthState,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+      config: { ...DEFAULT_ACCOUNT_CONFIG, ...parsedConfig },
+      pluginStates,
+      hasCustomGeminiKey: Boolean(row.encrypted_gemini_key),
+    };
+  }
+
+  listAccounts(): AccountRecord[] {
+    const rows = this.db.prepare('SELECT * FROM accounts ORDER BY created_at ASC').all() as Array<
+      Record<string, unknown>
+    >;
+    return rows.map((r) => this.mapAccountRow(r));
+  }
+
+  getAccount(accountId: string): AccountRecord | null {
+    const row = this.db.prepare('SELECT * FROM accounts WHERE id = ?').get(accountId) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapAccountRow(row) : null;
+  }
+
+  createAccount(input: {
+    id: string;
+    label: string;
+    config?: Partial<AccountConfig>;
+    pluginStates?: Record<string, boolean>;
+  }): AccountRecord {
+    const now = Date.now();
+    const config: AccountConfig = { ...DEFAULT_ACCOUNT_CONFIG, ...(input.config ?? {}) };
+    const pluginStates = input.pluginStates ?? {};
+    this.db
+      .prepare(
+        `INSERT INTO accounts (id, label, phone_number, enabled, config_json, plugin_states_json, created_at, updated_at)
+         VALUES (?, ?, NULL, 1, ?, ?, ?, ?)`
+      )
+      .run(input.id, input.label, JSON.stringify(config), JSON.stringify(pluginStates), now, now);
+    return this.getAccount(input.id)!;
+  }
+
+  updateAccount(
+    accountId: string,
+    patch: {
+      label?: string;
+      phoneNumber?: string | null;
+      enabled?: boolean;
+      config?: Partial<AccountConfig>;
+      pluginStates?: Record<string, boolean>;
+    }
+  ): AccountRecord | null {
+    const existing = this.getAccount(accountId);
+    if (!existing) return null;
+    const nextLabel = patch.label ?? existing.label;
+    const nextPhone = patch.phoneNumber !== undefined ? patch.phoneNumber : existing.phoneNumber;
+    const nextEnabled = patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled ? 1 : 0;
+    const nextConfig: AccountConfig = { ...existing.config, ...(patch.config ?? {}) };
+    const nextPlugins = patch.pluginStates ? { ...existing.pluginStates, ...patch.pluginStates } : existing.pluginStates;
+    this.db
+      .prepare(
+        `UPDATE accounts
+         SET label = ?, phone_number = ?, enabled = ?, config_json = ?, plugin_states_json = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        nextLabel,
+        nextPhone,
+        nextEnabled,
+        JSON.stringify(nextConfig),
+        JSON.stringify(nextPlugins),
+        Date.now(),
+        accountId
+      );
+    return this.getAccount(accountId);
+  }
+
+  setAccountGeminiKey(accountId: string, apiKey: string | null): void {
+    const encrypted = apiKey && apiKey.trim() ? this.vault.encrypt(apiKey.trim()) : null;
+    this.db
+      .prepare('UPDATE accounts SET encrypted_gemini_key = ?, updated_at = ? WHERE id = ?')
+      .run(encrypted, Date.now(), accountId);
+  }
+
+  getAccountGeminiKey(accountId: string): string | null {
+    const row = this.db
+      .prepare('SELECT encrypted_gemini_key FROM accounts WHERE id = ?')
+      .get(accountId) as { encrypted_gemini_key: string | null } | undefined;
+    if (!row?.encrypted_gemini_key) return null;
+    return this.vault.decrypt(row.encrypted_gemini_key);
+  }
+
+  deleteAccount(accountId: string): boolean {
+    const info = this.db.prepare('DELETE FROM accounts WHERE id = ?').run(accountId);
+    return Number(info.changes) > 0;
+  }
+
+  // --- Messages & Conversations (deduplicated, paginated) ---
+
+  upsertMessage(input: {
+    id: string;
+    accountId: string;
+    chatId: string;
+    chatType: ConversationSummary['chatType'];
+    displayName: string;
+    waMessageId: string;
+    senderJid: string;
+    senderName: string;
+    participantJid?: string | null;
+    fromMe: boolean;
+    isGroup: boolean;
+    kind: MessageKind;
+    text: string;
+    caption?: string | null;
+    quoted?: QuotedRef | null;
+    isViewOnce?: boolean;
+    timestampMs: number;
+    receivedAt?: number;
+    media?: Omit<StoredMedia, 'messageId' | 'accountId'> | null;
+  }): { inserted: boolean; message: StoredMessage } {
+    const now = Date.now();
+    const receivedAt = input.receivedAt ?? now;
+
+    const existing = this.db
+      .prepare('SELECT id FROM messages WHERE account_id = ? AND chat_id = ? AND wa_message_id = ?')
+      .get(input.accountId, input.chatId, input.waMessageId) as { id: string } | undefined;
+
+    let inserted = false;
+    let messageId = input.id;
+
+    if (existing) {
+      messageId = existing.id;
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO messages (
+            id, account_id, chat_id, wa_message_id, sender_jid, sender_name, participant_jid,
+            from_me, is_group, kind, text, caption, quoted_json, is_view_once, is_deleted,
+            timestamp_ms, received_at, persisted_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
+        )
+        .run(
+          messageId,
+          input.accountId,
+          input.chatId,
+          input.waMessageId,
+          input.senderJid,
+          input.senderName,
+          input.participantJid ?? null,
+          input.fromMe ? 1 : 0,
+          input.isGroup ? 1 : 0,
+          input.kind,
+          input.text,
+          input.caption ?? null,
+          input.quoted ? JSON.stringify(input.quoted) : null,
+          input.isViewOnce ? 1 : 0,
+          input.timestampMs,
+          receivedAt,
+          now
+        );
+      inserted = true;
+
+      if (input.media) {
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO media_items (
+              id, account_id, message_id, kind, mime_type, file_name, size_bytes, local_path, available, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            input.media.id,
+            input.accountId,
+            messageId,
+            input.media.kind,
+            input.media.mimeType,
+            input.media.fileName,
+            input.media.sizeBytes,
+            input.media.localPath,
+            input.media.available ? 1 : 0,
+            input.media.createdAt
+          );
+      }
+    }
+
+    const preview = input.text || input.caption || `[${input.kind}]`;
+    this.db
+      .prepare(
+        `INSERT INTO conversations (
+          account_id, chat_id, chat_type, display_name, last_message_text,
+          last_message_kind, last_message_from_me, last_message_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(account_id, chat_id) DO UPDATE SET
+          display_name = CASE WHEN excluded.display_name != '' AND excluded.display_name != excluded.chat_id THEN excluded.display_name ELSE conversations.display_name END,
+          last_message_text = CASE WHEN excluded.last_message_at >= conversations.last_message_at THEN excluded.last_message_text ELSE conversations.last_message_text END,
+          last_message_kind = CASE WHEN excluded.last_message_at >= conversations.last_message_at THEN excluded.last_message_kind ELSE conversations.last_message_kind END,
+          last_message_from_me = CASE WHEN excluded.last_message_at >= conversations.last_message_at THEN excluded.last_message_from_me ELSE conversations.last_message_from_me END,
+          last_message_at = MAX(conversations.last_message_at, excluded.last_message_at),
+          updated_at = excluded.updated_at`
+      )
+      .run(
+        input.accountId,
+        input.chatId,
+        input.chatType,
+        input.displayName || input.chatId,
+        preview.slice(0, 200),
+        input.kind,
+        input.fromMe ? 1 : 0,
+        input.timestampMs,
+        now
+      );
+
+    return { inserted, message: this.getMessageById(messageId)! };
+  }
+
+  private mapMessageRow(row: Record<string, unknown>, media?: StoredMedia | null): StoredMessage {
+    return {
+      id: String(row.id),
+      accountId: String(row.account_id),
+      chatId: String(row.chat_id),
+      waMessageId: String(row.wa_message_id),
+      senderJid: String(row.sender_jid),
+      senderName: String(row.sender_name),
+      participantJid: row.participant_jid ? String(row.participant_jid) : null,
+      fromMe: Number(row.from_me) === 1,
+      isGroup: Number(row.is_group) === 1,
+      kind: String(row.kind) as MessageKind,
+      text: String(row.text),
+      caption: row.caption ? String(row.caption) : null,
+      quoted: row.quoted_json ? (JSON.parse(String(row.quoted_json)) as QuotedRef) : null,
+      media: media ?? null,
+      isViewOnce: Number(row.is_view_once) === 1,
+      isDeleted: Number(row.is_deleted) === 1,
+      editedFromText: row.edited_from_text ? String(row.edited_from_text) : null,
+      timestampMs: Number(row.timestamp_ms),
+      receivedAt: Number(row.received_at),
+      persistedAt: Number(row.persisted_at),
+      viewedInInboxAt: row.viewed_in_inbox_at ? Number(row.viewed_in_inbox_at) : null,
+      receiptSentAt: row.receipt_sent_at ? Number(row.receipt_sent_at) : null,
+    };
+  }
+
+  private getMediaForMessageIds(messageIds: string[]): Map<string, StoredMedia> {
+    const map = new Map<string, StoredMedia>();
+    if (messageIds.length === 0) return map;
+    const placeholders = messageIds.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(`SELECT * FROM media_items WHERE message_id IN (${placeholders})`)
+      .all(...messageIds) as Array<Record<string, unknown>>;
+    for (const r of rows) {
+      map.set(String(r.message_id), {
+        id: String(r.id),
+        accountId: String(r.account_id),
+        messageId: String(r.message_id),
+        kind: String(r.kind) as MessageKind,
+        mimeType: String(r.mime_type),
+        fileName: String(r.file_name),
+        sizeBytes: Number(r.size_bytes),
+        localPath: r.local_path ? String(r.local_path) : null,
+        available: Number(r.available) === 1,
+        createdAt: Number(r.created_at),
+      });
+    }
+    return map;
+  }
+
+  getMessageById(id: string): StoredMessage | null {
+    const row = this.db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    const mediaMap = this.getMediaForMessageIds([id]);
+    return this.mapMessageRow(row, mediaMap.get(id) ?? null);
+  }
+
+  getMessageByWaId(accountId: string, chatId: string, waMessageId: string): StoredMessage | null {
+    const row = this.db
+      .prepare('SELECT * FROM messages WHERE account_id = ? AND chat_id = ? AND wa_message_id = ?')
+      .get(accountId, chatId, waMessageId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const id = String(row.id);
+    const mediaMap = this.getMediaForMessageIds([id]);
+    return this.mapMessageRow(row, mediaMap.get(id) ?? null);
+  }
+
+  markMessageDeleted(accountId: string, chatId: string, waMessageId: string): StoredMessage | null {
+    const existing = this.getMessageByWaId(accountId, chatId, waMessageId);
+    if (!existing) return null;
+    this.db.prepare('UPDATE messages SET is_deleted = 1 WHERE id = ?').run(existing.id);
+    return this.getMessageById(existing.id);
+  }
+
+  recordMessageEdit(accountId: string, chatId: string, waMessageId: string, newText: string): {
+    before: string;
+    after: string;
+    message: StoredMessage;
+  } | null {
+    const existing = this.getMessageByWaId(accountId, chatId, waMessageId);
+    if (!existing) return null;
+    const before = existing.text;
+    if (before === newText) return null;
+    this.db
+      .prepare('UPDATE messages SET edited_from_text = COALESCE(edited_from_text, ?), text = ? WHERE id = ?')
+      .run(before, newText, existing.id);
+    return { before, after: newText, message: this.getMessageById(existing.id)! };
+  }
+
+  listConversations(
+    accountId: string,
+    opts?: { search?: string; filter?: 'ALL' | 'PRIVATE' | 'GROUP' | 'UNREAD'; limit?: number; offset?: number }
+  ): { total: number; items: ConversationSummary[] } {
+    const limit = Math.max(1, Math.min(200, opts?.limit ?? 50));
+    const offset = Math.max(0, opts?.offset ?? 0);
+    const q = opts?.search?.trim() ? `%${opts.search.trim().toLowerCase()}%` : null;
+
+    const where: string[] = ['c.account_id = ?'];
+    const params: Array<string | number> = [accountId];
+    if (q) {
+      where.push('(LOWER(c.display_name) LIKE ? OR LOWER(c.chat_id) LIKE ? OR LOWER(c.last_message_text) LIKE ?)');
+      params.push(q, q, q);
+    }
+    if (opts?.filter === 'PRIVATE') {
+      where.push("c.chat_type IN ('PRIVATE', 'UNSAVED')");
+    } else if (opts?.filter === 'GROUP') {
+      where.push("c.chat_type = 'GROUP'");
+    }
+
+    const having =
+      opts?.filter === 'UNREAD' ? 'HAVING unread_in_inbox_count > 0' : '';
+
+    const sql = `
+      SELECT
+        c.account_id,
+        c.chat_id,
+        c.chat_type,
+        c.display_name,
+        c.last_message_text,
+        c.last_message_kind,
+        c.last_message_from_me,
+        c.last_message_at,
+        COUNT(m.id) AS message_count,
+        SUM(CASE WHEN m.from_me = 0 AND m.viewed_in_inbox_at IS NULL THEN 1 ELSE 0 END) AS unread_in_inbox_count,
+        SUM(CASE WHEN m.from_me = 0 AND m.receipt_sent_at IS NULL THEN 1 ELSE 0 END) AS pending_receipt_count
+      FROM conversations c
+      LEFT JOIN messages m ON m.account_id = c.account_id AND m.chat_id = c.chat_id
+      WHERE ${where.join(' AND ')}
+      GROUP BY c.account_id, c.chat_id
+      ${having}
+      ORDER BY c.last_message_at DESC
+      LIMIT ? OFFSET ?
+    `;
+
+    const rows = this.db.prepare(sql).all(...params, limit, offset) as Array<Record<string, unknown>>;
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM conversations c WHERE ${where.join(' AND ')}`)
+      .get(...params) as { cnt: number };
+
+    return {
+      total: Number(countRow.cnt),
+      items: rows.map((r) => ({
+        accountId: String(r.account_id),
+        chatId: String(r.chat_id),
+        chatType: String(r.chat_type) as ConversationSummary['chatType'],
+        displayName: String(r.display_name),
+        lastMessageText: String(r.last_message_text),
+        lastMessageKind: String(r.last_message_kind) as MessageKind,
+        lastMessageFromMe: Number(r.last_message_from_me) === 1,
+        lastMessageAt: Number(r.last_message_at),
+        messageCount: Number(r.message_count),
+        unreadInInboxCount: Number(r.unread_in_inbox_count ?? 0),
+        pendingReceiptCount: Number(r.pending_receipt_count ?? 0),
+      })),
+    };
+  }
+
+  listMessages(
+    accountId: string,
+    chatId: string,
+    opts?: { limit?: number; offset?: number }
+  ): { total: number; items: StoredMessage[] } {
+    const limit = Math.max(1, Math.min(200, opts?.limit ?? 60));
+    const offset = Math.max(0, opts?.offset ?? 0);
+
+    const countRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM messages WHERE account_id = ? AND chat_id = ?')
+      .get(accountId, chatId) as { cnt: number };
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages
+         WHERE account_id = ? AND chat_id = ?
+         ORDER BY timestamp_ms DESC
+         LIMIT ? OFFSET ?`
+      )
+      .all(accountId, chatId, limit, offset) as Array<Record<string, unknown>>;
+
+    const mediaMap = this.getMediaForMessageIds(rows.map((r) => String(r.id)));
+    return {
+      total: Number(countRow.cnt),
+      items: rows.reverse().map((r) => this.mapMessageRow(r, mediaMap.get(String(r.id)) ?? null)),
+    };
+  }
+
+  // Strictly LOCAL Studio Inbox view state — NEVER sends a WhatsApp read receipt!
+  markChatViewedLocally(accountId: string, chatId: string): number {
+    const now = Date.now();
+    const info = this.db
+      .prepare(
+        `UPDATE messages
+         SET viewed_in_inbox_at = ?
+         WHERE account_id = ? AND chat_id = ? AND from_me = 0 AND viewed_in_inbox_at IS NULL`
+      )
+      .run(now, accountId, chatId);
+    return Number(info.changes);
+  }
+
+  // Lists message keys that have NOT yet had a WhatsApp read receipt sent
+  getMessagesPendingReadReceipt(
+    accountId: string,
+    chatId: string,
+    messageIds?: string[]
+  ): Array<{ id: string; waMessageId: string; chatId: string; participantJid: string | null }> {
+    if (messageIds && messageIds.length > 0) {
+      const placeholders = messageIds.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT id, wa_message_id, chat_id, participant_jid
+           FROM messages
+           WHERE account_id = ? AND chat_id = ? AND from_me = 0 AND receipt_sent_at IS NULL
+             AND wa_message_id IN (${placeholders})`
+        )
+        .all(accountId, chatId, ...messageIds) as Array<Record<string, unknown>>;
+      return rows.map((r) => ({
+        id: String(r.id),
+        waMessageId: String(r.wa_message_id),
+        chatId: String(r.chat_id),
+        participantJid: r.participant_jid ? String(r.participant_jid) : null,
+      }));
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT id, wa_message_id, chat_id, participant_jid
+         FROM messages
+         WHERE account_id = ? AND chat_id = ? AND from_me = 0 AND receipt_sent_at IS NULL
+         ORDER BY timestamp_ms ASC
+         LIMIT 50`
+      )
+      .all(accountId, chatId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      waMessageId: String(r.wa_message_id),
+      chatId: String(r.chat_id),
+      participantJid: r.participant_jid ? String(r.participant_jid) : null,
+    }));
+  }
+
+  markReceiptsSent(accountId: string, chatId: string, waMessageIds: string[]): number {
+    if (waMessageIds.length === 0) return 0;
+    const now = Date.now();
+    const placeholders = waMessageIds.map(() => '?').join(',');
+    const info = this.db
+      .prepare(
+        `UPDATE messages
+         SET receipt_sent_at = COALESCE(receipt_sent_at, ?)
+         WHERE account_id = ? AND chat_id = ? AND wa_message_id IN (${placeholders})`
+      )
+      .run(now, accountId, chatId, ...waMessageIds);
+    return Number(info.changes);
+  }
+
+  deleteConversation(accountId: string, chatId: string): boolean {
+    const mediaRows = this.db
+      .prepare(
+        `SELECT mi.local_path FROM media_items mi
+         JOIN messages m ON m.id = mi.message_id
+         WHERE m.account_id = ? AND m.chat_id = ? AND mi.local_path IS NOT NULL`
+      )
+      .all(accountId, chatId) as Array<{ local_path: string }>;
+
+    const mediaBase = resolveSafeSubpath(this.dataDir, 'accounts', accountId, 'media');
+    for (const row of mediaRows) {
+      try {
+        const candidate = path.isAbsolute(row.local_path)
+          ? resolveSafeSubpath(mediaBase, path.basename(row.local_path))
+          : resolveSafeSubpath(mediaBase, row.local_path);
+        if (fs.existsSync(candidate)) fs.unlinkSync(candidate);
+      } catch {
+        // Ignore cleanup or traversal errors
+      }
+    }
+
+    this.db.prepare('DELETE FROM messages WHERE account_id = ? AND chat_id = ?').run(accountId, chatId);
+    const info = this.db
+      .prepare('DELETE FROM conversations WHERE account_id = ? AND chat_id = ?')
+      .run(accountId, chatId);
+    return Number(info.changes) > 0;
+  }
+
+  getMediaById(accountId: string, mediaId: string): StoredMedia | null {
+    const row = this.db
+      .prepare('SELECT * FROM media_items WHERE account_id = ? AND id = ?')
+      .get(accountId, mediaId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      accountId: String(row.account_id),
+      messageId: String(row.message_id),
+      kind: String(row.kind) as MessageKind,
+      mimeType: String(row.mime_type),
+      fileName: String(row.file_name),
+      sizeBytes: Number(row.size_bytes),
+      localPath: row.local_path ? String(row.local_path) : null,
+      available: Number(row.available) === 1,
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  getMediaStorageUsage(accountId: string): { count: number; totalBytes: number } {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total FROM media_items WHERE account_id = ? AND available = 1')
+      .get(accountId) as { cnt: number; total: number };
+    return { count: Number(row.cnt), totalBytes: Number(row.total) };
+  }
+
+  // --- Sticker Command Bindings ---
+
+  listStickerBindings(accountId: string): StickerBindingRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM sticker_bindings WHERE account_id = ? ORDER BY created_at DESC')
+      .all(accountId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      accountId: String(r.account_id),
+      stickerSha256: String(r.sticker_sha256),
+      label: String(r.label),
+      command: String(r.command),
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  upsertStickerBinding(input: {
+    id: string;
+    accountId: string;
+    stickerSha256: string;
+    label: string;
+    command: string;
+  }): StickerBindingRecord {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO sticker_bindings (id, account_id, sticker_sha256, label, command, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(account_id, sticker_sha256) DO UPDATE SET
+           label = excluded.label,
+           command = excluded.command`
+      )
+      .run(input.id, input.accountId, input.stickerSha256, input.label, input.command, now);
+    return this.listStickerBindings(input.accountId).find((b) => b.stickerSha256 === input.stickerSha256)!;
+  }
+
+  deleteStickerBinding(accountId: string, id: string): boolean {
+    const info = this.db
+      .prepare('DELETE FROM sticker_bindings WHERE account_id = ? AND id = ?')
+      .run(accountId, id);
+    return Number(info.changes) > 0;
+  }
+
+  // --- Reminders ---
+
+  addReminder(input: Omit<ReminderRecord, 'sent'>): ReminderRecord {
+    this.db
+      .prepare(
+        `INSERT INTO reminders (id, account_id, chat_id, sender_jid, message, due_at, created_at, sent)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0)`
+      )
+      .run(
+        input.id,
+        input.accountId,
+        input.chatId,
+        input.senderJid,
+        input.message,
+        input.dueAt,
+        input.createdAt
+      );
+    return { ...input, sent: false };
+  }
+
+  listPendingReminders(accountId: string, chatId?: string): ReminderRecord[] {
+    const rows = (chatId
+      ? this.db
+          .prepare('SELECT * FROM reminders WHERE account_id = ? AND chat_id = ? AND sent = 0 ORDER BY due_at ASC')
+          .all(accountId, chatId)
+      : this.db
+          .prepare('SELECT * FROM reminders WHERE account_id = ? AND sent = 0 ORDER BY due_at ASC')
+          .all(accountId)) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      accountId: String(r.account_id),
+      chatId: String(r.chat_id),
+      senderJid: String(r.sender_jid),
+      message: String(r.message),
+      dueAt: Number(r.due_at),
+      createdAt: Number(r.created_at),
+      sent: Number(r.sent) === 1,
+    }));
+  }
+
+  getDueReminders(now = Date.now()): ReminderRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM reminders WHERE sent = 0 AND due_at <= ? ORDER BY due_at ASC LIMIT 25')
+      .all(now) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      accountId: String(r.account_id),
+      chatId: String(r.chat_id),
+      senderJid: String(r.sender_jid),
+      message: String(r.message),
+      dueAt: Number(r.due_at),
+      createdAt: Number(r.created_at),
+      sent: false,
+    }));
+  }
+
+  markReminderSent(id: string): void {
+    this.db.prepare('UPDATE reminders SET sent = 1 WHERE id = ?').run(id);
+  }
+
+  deleteReminder(accountId: string, id: string): boolean {
+    const info = this.db.prepare('DELETE FROM reminders WHERE account_id = ? AND id = ?').run(accountId, id);
+    return Number(info.changes) > 0;
+  }
+
+  // --- Group Policies & Warns ---
+
+  getGroupPolicy(accountId: string, groupJid: string): GroupPolicyRecord {
+    const row = this.db
+      .prepare('SELECT * FROM group_policies WHERE account_id = ? AND group_jid = ?')
+      .get(accountId, groupJid) as Record<string, unknown> | undefined;
+    if (!row) {
+      return {
+        accountId,
+        groupJid,
+        antilink: false,
+        antispam: false,
+        antitoxic: false,
+        antifakePrefixes: [],
+        pdm: false,
+        updatedAt: 0,
+      };
+    }
+    return {
+      accountId,
+      groupJid,
+      antilink: Number(row.antilink) === 1,
+      antispam: Number(row.antispam) === 1,
+      antitoxic: Number(row.antitoxic) === 1,
+      antifakePrefixes: JSON.parse(String(row.antifake_prefixes_json || '[]')) as string[],
+      pdm: Number(row.pdm) === 1,
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  updateGroupPolicy(
+    accountId: string,
+    groupJid: string,
+    patch: Partial<Omit<GroupPolicyRecord, 'accountId' | 'groupJid' | 'updatedAt'>>
+  ): GroupPolicyRecord {
+    const cur = this.getGroupPolicy(accountId, groupJid);
+    const next = { ...cur, ...patch, updatedAt: Date.now() };
+    this.db
+      .prepare(
+        `INSERT INTO group_policies (account_id, group_jid, antilink, antispam, antitoxic, antifake_prefixes_json, pdm, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(account_id, group_jid) DO UPDATE SET
+           antilink = excluded.antilink,
+           antispam = excluded.antispam,
+           antitoxic = excluded.antitoxic,
+           antifake_prefixes_json = excluded.antifake_prefixes_json,
+           pdm = excluded.pdm,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        accountId,
+        groupJid,
+        next.antilink ? 1 : 0,
+        next.antispam ? 1 : 0,
+        next.antitoxic ? 1 : 0,
+        JSON.stringify(next.antifakePrefixes),
+        next.pdm ? 1 : 0,
+        next.updatedAt
+      );
+    return next;
+  }
+
+  incrementWarn(accountId: string, groupJid: string, userJid: string): number {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO group_warns (account_id, group_jid, user_jid, count, updated_at)
+         VALUES (?, ?, ?, 1, ?)
+         ON CONFLICT(account_id, group_jid, user_jid) DO UPDATE SET
+           count = group_warns.count + 1,
+           updated_at = excluded.updated_at`
+      )
+      .run(accountId, groupJid, userJid, now);
+    return this.getWarnCount(accountId, groupJid, userJid);
+  }
+
+  getWarnCount(accountId: string, groupJid: string, userJid: string): number {
+    const row = this.db
+      .prepare('SELECT count FROM group_warns WHERE account_id = ? AND group_jid = ? AND user_jid = ?')
+      .get(accountId, groupJid, userJid) as { count: number } | undefined;
+    return row ? Number(row.count) : 0;
+  }
+
+  resetWarn(accountId: string, groupJid: string, userJid: string): void {
+    this.db
+      .prepare('DELETE FROM group_warns WHERE account_id = ? AND group_jid = ? AND user_jid = ?')
+      .run(accountId, groupJid, userJid);
+  }
+
+  // --- Economy ---
+
+  getWallet(accountId: string, userJid: string, name = 'User'): {
+    accountId: string;
+    userJid: string;
+    name: string;
+    wallet: number;
+    bank: number;
+    streak: number;
+    lastDailyAt: number;
+    lastWorkAt: number;
+    inventory: string[];
+  } {
+    const row = this.db
+      .prepare('SELECT * FROM economy_wallets WHERE account_id = ? AND user_jid = ?')
+      .get(accountId, userJid) as Record<string, unknown> | undefined;
+    if (!row) {
+      this.db
+        .prepare(
+          'INSERT INTO economy_wallets (account_id, user_jid, name, wallet, bank, streak, last_daily_at, last_work_at, inventory_json) VALUES (?, ?, ?, 500, 0, 0, 0, 0, ?)'
+        )
+        .run(accountId, userJid, name, '[]');
+      return {
+        accountId,
+        userJid,
+        name,
+        wallet: 500,
+        bank: 0,
+        streak: 0,
+        lastDailyAt: 0,
+        lastWorkAt: 0,
+        inventory: [],
+      };
+    }
+    return {
+      accountId,
+      userJid,
+      name: String(row.name),
+      wallet: Number(row.wallet),
+      bank: Number(row.bank),
+      streak: Number(row.streak),
+      lastDailyAt: Number(row.last_daily_at),
+      lastWorkAt: Number(row.last_work_at),
+      inventory: JSON.parse(String(row.inventory_json || '[]')) as string[],
+    };
+  }
+
+  updateWallet(
+    accountId: string,
+    userJid: string,
+    patch: Partial<{
+      name: string;
+      wallet: number;
+      bank: number;
+      streak: number;
+      lastDailyAt: number;
+      lastWorkAt: number;
+      inventory: string[];
+    }>
+  ): void {
+    const cur = this.getWallet(accountId, userJid, patch.name ?? 'User');
+    this.db
+      .prepare(
+        `UPDATE economy_wallets
+         SET name = ?, wallet = ?, bank = ?, streak = ?, last_daily_at = ?, last_work_at = ?, inventory_json = ?
+         WHERE account_id = ? AND user_jid = ?`
+      )
+      .run(
+        patch.name ?? cur.name,
+        Math.max(0, Math.floor(patch.wallet ?? cur.wallet)),
+        Math.max(0, Math.floor(patch.bank ?? cur.bank)),
+        Math.max(0, Math.floor(patch.streak ?? cur.streak)),
+        patch.lastDailyAt ?? cur.lastDailyAt,
+        patch.lastWorkAt ?? cur.lastWorkAt,
+        JSON.stringify(patch.inventory ?? cur.inventory),
+        accountId,
+        userJid
+      );
+  }
+
+  getLeaderboard(accountId: string, limit = 10): Array<{ name: string; userJid: string; total: number }> {
+    const rows = this.db
+      .prepare(
+        'SELECT name, user_jid, (wallet + bank) AS total FROM economy_wallets WHERE account_id = ? ORDER BY total DESC LIMIT ?'
+      )
+      .all(accountId, Math.max(1, Math.min(25, limit))) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      name: String(r.name),
+      userJid: String(r.user_jid),
+      total: Number(r.total),
+    }));
+  }
+
+  // --- KV settings ---
+
+  getKv(key: string): string | null {
+    const row = this.db.prepare('SELECT value FROM kv_settings WHERE key = ?').get(key) as
+      | { value: string }
+      | undefined;
+    return row ? row.value : null;
+  }
+
+  setKv(key: string, value: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO kv_settings (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      )
+      .run(key, value, Date.now());
+  }
+
+  getDatabaseStats(): {
+    accounts: number;
+    conversations: number;
+    messages: number;
+    mediaItems: number;
+    sizeBytes: number;
+  } {
+    const accounts = Number((this.db.prepare('SELECT COUNT(*) AS c FROM accounts').get() as { c: number }).c);
+    const conversations = Number(
+      (this.db.prepare('SELECT COUNT(*) AS c FROM conversations').get() as { c: number }).c
+    );
+    const messages = Number((this.db.prepare('SELECT COUNT(*) AS c FROM messages').get() as { c: number }).c);
+    const mediaItems = Number(
+      (this.db.prepare('SELECT COUNT(*) AS c FROM media_items').get() as { c: number }).c
+    );
+    const dbPath = resolveSafeSubpath(this.dataDir, 'vortex.sqlite');
+    const sizeBytes = fs.existsSync(dbPath) ? fs.statSync(dbPath).size : 0;
+    return { accounts, conversations, messages, mediaItems, sizeBytes };
+  }
+}

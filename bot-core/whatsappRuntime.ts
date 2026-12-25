@@ -1,0 +1,1136 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import pino from 'pino';
+import QRCode from 'qrcode';
+import makeWASocket, {
+  DisconnectReason,
+  downloadMediaMessage,
+  fetchLatestBaileysVersion,
+  useMultiFileAuthState,
+  type WAMessage,
+  type WASocket,
+} from '@whiskeysockets/baileys';
+import type {
+  AccountConfig,
+  AccountRecord,
+  AccountRuntimeSnapshot,
+  ConnectionState,
+  ConversationSummary,
+  MessageKind,
+  QuotedRef,
+  StoredMessage,
+} from './types.ts';
+import { VortexDatabase } from './database.ts';
+import { RedactedLogger, sanitizeErrorMessage } from './logger.ts';
+import { MediaEngine } from './mediaEngine.ts';
+import { PluginEngine } from './pluginEngine.ts';
+import { isOwnerSender, isSudoSender, normalizeDigits, parseCommandText } from './commandParser.ts';
+import {
+  buildReadReceiptKeys,
+  canManualMarkRead,
+  shouldAutoSendReceipt,
+} from './readReceipts.ts';
+import { resolveSafeSubpath, sanitizeFileName } from './security.ts';
+
+const MAX_RECONNECT_ATTEMPTS = 8;
+const BASE_RECONNECT_DELAY_MS = 2_500;
+const MAX_RECONNECT_DELAY_MS = 60_000;
+const CRASH_WINDOW_MS = 45_000;
+const CRASH_THRESHOLD = 5;
+
+function extFromMime(mimeType: string, fallback = 'bin'): string {
+  const lower = mimeType.toLowerCase();
+  if (lower.includes('jpeg') || lower.includes('jpg')) return 'jpg';
+  if (lower.includes('png')) return 'png';
+  if (lower.includes('webp')) return 'webp';
+  if (lower.includes('gif')) return 'gif';
+  if (lower.includes('mp4')) return 'mp4';
+  if (lower.includes('ogg') || lower.includes('opus')) return 'ogg';
+  if (lower.includes('mpeg') || lower.includes('mp3')) return 'mp3';
+  if (lower.includes('pdf')) return 'pdf';
+  return fallback;
+}
+
+function unwrapMessageContent(rawMsg: unknown): {
+  content: Record<string, unknown>;
+  isViewOnce: boolean;
+} {
+  let msg = (rawMsg ?? {}) as Record<string, unknown>;
+  let isViewOnce = false;
+
+  for (let i = 0; i < 4; i++) {
+    if (msg.ephemeralMessage && typeof msg.ephemeralMessage === 'object') {
+      msg = ((msg.ephemeralMessage as { message?: Record<string, unknown> }).message ?? {}) as Record<
+        string,
+        unknown
+      >;
+      continue;
+    }
+    if (msg.viewOnceMessage && typeof msg.viewOnceMessage === 'object') {
+      isViewOnce = true;
+      msg = ((msg.viewOnceMessage as { message?: Record<string, unknown> }).message ?? {}) as Record<
+        string,
+        unknown
+      >;
+      continue;
+    }
+    if (msg.viewOnceMessageV2 && typeof msg.viewOnceMessageV2 === 'object') {
+      isViewOnce = true;
+      msg = ((msg.viewOnceMessageV2 as { message?: Record<string, unknown> }).message ?? {}) as Record<
+        string,
+        unknown
+      >;
+      continue;
+    }
+    if (msg.viewOnceMessageV2Extension && typeof msg.viewOnceMessageV2Extension === 'object') {
+      isViewOnce = true;
+      msg = ((msg.viewOnceMessageV2Extension as { message?: Record<string, unknown> }).message ?? {}) as Record<
+        string,
+        unknown
+      >;
+      continue;
+    }
+    if (msg.documentWithCaptionMessage && typeof msg.documentWithCaptionMessage === 'object') {
+      msg = ((msg.documentWithCaptionMessage as { message?: Record<string, unknown> }).message ?? {}) as Record<
+        string,
+        unknown
+      >;
+      continue;
+    }
+    break;
+  }
+
+  return { content: msg, isViewOnce };
+}
+
+function classifyMessage(content: Record<string, unknown>): {
+  kind: MessageKind;
+  text: string;
+  caption: string | null;
+  mimeType: string | null;
+  fileName: string | null;
+  quoted: QuotedRef | null;
+} {
+  let kind: MessageKind = 'SYSTEM';
+  let text = '';
+  let caption: string | null = null;
+  let mimeType: string | null = null;
+  let fileName: string | null = null;
+  let contextInfo: Record<string, unknown> | undefined;
+
+  if (typeof content.conversation === 'string') {
+    kind = 'TEXT';
+    text = content.conversation;
+  } else if (content.extendedTextMessage && typeof content.extendedTextMessage === 'object') {
+    const ext = content.extendedTextMessage as Record<string, unknown>;
+    kind = 'TEXT';
+    text = String(ext.text ?? '');
+    contextInfo = ext.contextInfo as Record<string, unknown> | undefined;
+  } else if (content.imageMessage && typeof content.imageMessage === 'object') {
+    const img = content.imageMessage as Record<string, unknown>;
+    kind = 'IMAGE';
+    caption = typeof img.caption === 'string' ? img.caption : null;
+    text = caption ?? '';
+    mimeType = String(img.mimetype ?? 'image/jpeg');
+    contextInfo = img.contextInfo as Record<string, unknown> | undefined;
+  } else if (content.videoMessage && typeof content.videoMessage === 'object') {
+    const vid = content.videoMessage as Record<string, unknown>;
+    kind = vid.gifPlayback ? 'GIF' : 'VIDEO';
+    caption = typeof vid.caption === 'string' ? vid.caption : null;
+    text = caption ?? '';
+    mimeType = String(vid.mimetype ?? 'video/mp4');
+    contextInfo = vid.contextInfo as Record<string, unknown> | undefined;
+  } else if (content.audioMessage && typeof content.audioMessage === 'object') {
+    const aud = content.audioMessage as Record<string, unknown>;
+    kind = aud.ptt ? 'VOICE_NOTE' : 'AUDIO';
+    mimeType = String(aud.mimetype ?? 'audio/ogg; codecs=opus');
+    contextInfo = aud.contextInfo as Record<string, unknown> | undefined;
+  } else if (content.stickerMessage && typeof content.stickerMessage === 'object') {
+    const stk = content.stickerMessage as Record<string, unknown>;
+    kind = 'STICKER';
+    mimeType = String(stk.mimetype ?? 'image/webp');
+    contextInfo = stk.contextInfo as Record<string, unknown> | undefined;
+  } else if (content.documentMessage && typeof content.documentMessage === 'object') {
+    const doc = content.documentMessage as Record<string, unknown>;
+    kind = 'DOCUMENT';
+    caption = typeof doc.caption === 'string' ? doc.caption : null;
+    fileName = typeof doc.fileName === 'string' ? doc.fileName : null;
+    text = caption ?? fileName ?? '';
+    mimeType = String(doc.mimetype ?? 'application/octet-stream');
+    contextInfo = doc.contextInfo as Record<string, unknown> | undefined;
+  } else if (content.locationMessage && typeof content.locationMessage === 'object') {
+    kind = 'LOCATION';
+    text = '[Location]';
+  } else if (content.contactMessage && typeof content.contactMessage === 'object') {
+    const contact = content.contactMessage as Record<string, unknown>;
+    kind = 'CONTACT';
+    text = String(contact.displayName ?? '[Contact]');
+  }
+
+  let quoted: QuotedRef | null = null;
+  if (contextInfo?.quotedMessage && typeof contextInfo.quotedMessage === 'object') {
+    const unwrappedQuoted = unwrapMessageContent(contextInfo.quotedMessage);
+    const qClass = classifyMessage(unwrappedQuoted.content);
+    quoted = {
+      waMessageId: String(contextInfo.stanzaId ?? ''),
+      senderJid: String(contextInfo.participant ?? ''),
+      senderName: String(contextInfo.participant ?? '').split('@')[0],
+      text: qClass.text || qClass.caption || `[${qClass.kind}]`,
+      kind: qClass.kind,
+    };
+  }
+
+  return { kind, text, caption, mimeType, fileName, quoted };
+}
+
+export interface WhatsAppRuntimeEvents {
+  onSnapshot?: (snapshot: AccountRuntimeSnapshot) => void;
+  onMessage?: (message: StoredMessage) => void;
+}
+
+export class WhatsAppAccountRuntime {
+  public readonly accountId: string;
+  private readonly db: VortexDatabase;
+  private readonly logger: RedactedLogger;
+  private readonly plugins: PluginEngine;
+  private readonly media: MediaEngine;
+  private readonly events: WhatsAppRuntimeEvents;
+
+  private sock: WASocket | null = null;
+  private state: ConnectionState = 'STOPPED';
+  private connectedJid: string | null = null;
+  private qrDataUrl: string | null = null;
+  private qrRaw: string | null = null;
+  private pairingCode: string | null = null;
+  private lastError: string | null = null;
+  private reconnectAttempts = 0;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private crashTimestamps: number[] = [];
+  private crashLoopLocked = false;
+  private stopping = false;
+  private startedAt: number | null = null;
+  private connectedAt: number | null = null;
+
+  private messagesReceived = 0;
+  private messagesSent = 0;
+  private commandsExecuted = 0;
+  private receiptsSent = 0;
+
+  private readonly silentLogger = pino({ level: 'silent' });
+
+  constructor(deps: {
+    accountId: string;
+    db: VortexDatabase;
+    logger: RedactedLogger;
+    plugins: PluginEngine;
+    media: MediaEngine;
+    events?: WhatsAppRuntimeEvents;
+  }) {
+    this.accountId = deps.accountId;
+    this.db = deps.db;
+    this.logger = deps.logger;
+    this.plugins = deps.plugins;
+    this.media = deps.media;
+    this.events = deps.events ?? {};
+  }
+
+  private getAuthDir(): string {
+    const dir = resolveSafeSubpath(this.db.dataDir, 'accounts', this.accountId, 'auth');
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  private getMediaDir(): string {
+    const dir = resolveSafeSubpath(this.db.dataDir, 'accounts', this.accountId, 'media');
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  private getAccount(): AccountRecord | null {
+    return this.db.getAccount(this.accountId);
+  }
+
+  private emitSnapshot(): void {
+    this.events.onSnapshot?.(this.getSnapshot());
+  }
+
+  private setState(next: ConnectionState, err?: string | null): void {
+    this.state = next;
+    if (err !== undefined) {
+      this.lastError = err ? sanitizeErrorMessage(err) : null;
+    }
+    this.emitSnapshot();
+  }
+
+  getSnapshot(): AccountRuntimeSnapshot {
+    const account = this.getAccount();
+    const uptimeSeconds = this.connectedAt ? Math.max(0, Math.floor((Date.now() - this.connectedAt) / 1000)) : 0;
+    return {
+      accountId: this.accountId,
+      label: account?.label ?? this.accountId,
+      phoneNumber: account?.phoneNumber ?? null,
+      state: this.state,
+      connectedJid: this.connectedJid,
+      qrDataUrl: this.qrDataUrl,
+      qrRaw: this.qrRaw,
+      pairingCode: this.pairingCode,
+      lastError: this.lastError,
+      reconnectAttempts: this.reconnectAttempts,
+      crashLoopLocked: this.crashLoopLocked,
+      startedAt: this.startedAt,
+      connectedAt: this.connectedAt,
+      uptimeSeconds,
+      messagesReceived: this.messagesReceived,
+      messagesSent: this.messagesSent,
+      commandsExecuted: this.commandsExecuted,
+      receiptsSent: this.receiptsSent,
+      readReceiptPolicy: account?.config.readReceiptPolicy ?? 'never',
+      hasAuthState: account?.hasAuthState ?? false,
+      hasCustomGeminiKey: account?.hasCustomGeminiKey ?? false,
+    };
+  }
+
+  private checkCrashLoop(): boolean {
+    const now = Date.now();
+    this.crashTimestamps = this.crashTimestamps.filter((t) => now - t < CRASH_WINDOW_MS);
+    this.crashTimestamps.push(now);
+    if (this.crashTimestamps.length >= CRASH_THRESHOLD) {
+      this.crashLoopLocked = true;
+      this.setState('CRASH_LOCKED', 'Crash-loop guard tripped after repeated rapid disconnects.');
+      this.logger.warn(
+        'WhatsAppRuntime',
+        'Crash-loop guard activated. Manual restart required.',
+        this.accountId
+      );
+      return true;
+    }
+    return false;
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  async start(opts?: { resetCrashLock?: boolean }): Promise<void> {
+    if (opts?.resetCrashLock) {
+      this.crashLoopLocked = false;
+      this.crashTimestamps = [];
+      this.reconnectAttempts = 0;
+    }
+    if (this.crashLoopLocked) {
+      this.logger.warn('WhatsAppRuntime', 'Account is crash-locked; pass reset to restart.', this.accountId);
+      return;
+    }
+    if (this.sock) {
+      return;
+    }
+
+    this.stopping = false;
+    this.clearReconnectTimer();
+    this.startedAt = this.startedAt ?? Date.now();
+    this.setState('INITIALIZING', null);
+
+    try {
+      const authDir = this.getAuthDir();
+      const { state, saveCreds } = await useMultiFileAuthState(authDir);
+      let version: [number, number, number] | undefined;
+      try {
+        const fetched = await fetchLatestBaileysVersion();
+        version = fetched.version;
+      } catch {
+        this.logger.warn(
+          'WhatsAppRuntime',
+          'Could not fetch latest WhatsApp Web version; using bundled Baileys default.',
+          this.accountId
+        );
+      }
+
+      const sock = makeWASocket({
+        version,
+        auth: state,
+        logger: this.silentLogger as never,
+        printQRInTerminal: false,
+        browser: ['Vortex Core', 'Desktop', '2.0.0'],
+        syncFullHistory: false,
+        markOnlineOnConnect: false,
+      });
+
+      this.sock = sock;
+
+      sock.ev.on('creds.update', async () => {
+        try {
+          await saveCreds();
+          this.emitSnapshot();
+        } catch (err) {
+          this.logger.error('WhatsAppRuntime', `Failed saving credentials: ${sanitizeErrorMessage(err)}`, this.accountId);
+        }
+      });
+
+      sock.ev.on('connection.update', (update) => {
+        void this.handleConnectionUpdate(update);
+      });
+
+      sock.ev.on('messages.upsert', (payload) => {
+        void this.handleMessagesUpsert(payload);
+      });
+
+      sock.ev.on('messages.update', (updates) => {
+        void this.handleMessagesUpdate(updates);
+      });
+
+      sock.ev.on('call', (calls) => {
+        void this.handleIncomingCalls(calls);
+      });
+
+      this.logger.wa('WhatsAppRuntime', 'Baileys socket initialized.', this.accountId);
+    } catch (err) {
+      const msg = sanitizeErrorMessage(err);
+      this.logger.error('WhatsAppRuntime', `Failed to start Baileys socket: ${msg}`, this.accountId);
+      this.sock = null;
+      if (!this.checkCrashLoop()) {
+        this.setState('DISCONNECTED', msg);
+      }
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.stopping = true;
+    this.clearReconnectTimer();
+    const sock = this.sock;
+    this.sock = null;
+    this.qrDataUrl = null;
+    this.qrRaw = null;
+    this.pairingCode = null;
+    this.connectedAt = null;
+    if (sock) {
+      try {
+        sock.end(undefined);
+      } catch {
+        // ignore socket close errors
+      }
+    }
+    this.setState('STOPPED', null);
+    this.logger.wa('WhatsAppRuntime', 'Account runtime stopped.', this.accountId);
+  }
+
+  async restart(): Promise<void> {
+    await this.stop();
+    await this.start({ resetCrashLock: true });
+  }
+
+  async logoutAndClearAuth(): Promise<void> {
+    this.stopping = true;
+    this.clearReconnectTimer();
+    const sock = this.sock;
+    this.sock = null;
+    if (sock) {
+      try {
+        await sock.logout();
+      } catch {
+        try {
+          sock.end(undefined);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const authDir = this.getAuthDir();
+    try {
+      fs.rmSync(authDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+    this.connectedJid = null;
+    this.connectedAt = null;
+    this.qrDataUrl = null;
+    this.qrRaw = null;
+    this.pairingCode = null;
+    this.db.updateAccount(this.accountId, { phoneNumber: null });
+    this.setState('LOGGED_OUT', null);
+    this.logger.wa('WhatsAppRuntime', 'Logged out and cleared local session credentials.', this.accountId);
+  }
+
+  async requestPairingCode(phoneRaw: string): Promise<string> {
+    const digits = normalizeDigits(phoneRaw);
+    if (digits.length < 7 || digits.length > 15) {
+      throw new Error('Enter a valid international phone number (digits only, 7-15 digits).');
+    }
+    if (!this.sock) {
+      await this.start({ resetCrashLock: true });
+      // Wait briefly for socket initialization
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+    }
+    if (!this.sock) {
+      throw new Error('WhatsApp socket failed to initialize. Check network connectivity and retry.');
+    }
+    if (this.state === 'CONNECTED') {
+      throw new Error('Account is already connected to WhatsApp.');
+    }
+    const code = await this.sock.requestPairingCode(digits);
+    const formatted = code.match(/.{1,4}/g)?.join('-') ?? code;
+    this.pairingCode = formatted;
+    this.setState('AWAITING_PAIRING_CODE', null);
+    this.logger.wa('WhatsAppRuntime', 'Pairing code issued (value redacted).', this.accountId);
+    return formatted;
+  }
+
+  private async handleConnectionUpdate(update: {
+    connection?: string;
+    lastDisconnect?: { error?: { output?: { statusCode?: number }; message?: string } };
+    qr?: string;
+  }): Promise<void> {
+    if (update.qr) {
+      try {
+        this.qrRaw = update.qr;
+        this.qrDataUrl = await QRCode.toDataURL(update.qr, { width: 320, margin: 1 });
+        this.setState('AWAITING_QR', null);
+        this.logger.wa('WhatsAppRuntime', 'New QR code generated for pairing.', this.accountId);
+      } catch (err) {
+        this.logger.error('WhatsAppRuntime', `QR render failed: ${sanitizeErrorMessage(err)}`, this.accountId);
+      }
+    }
+
+    if (update.connection === 'connecting') {
+      this.setState('CONNECTING', null);
+      return;
+    }
+
+    if (update.connection === 'open') {
+      this.reconnectAttempts = 0;
+      this.crashTimestamps = [];
+      this.crashLoopLocked = false;
+      this.qrDataUrl = null;
+      this.qrRaw = null;
+      this.pairingCode = null;
+      this.connectedAt = Date.now();
+      const jid = this.sock?.user?.id ?? null;
+      this.connectedJid = jid;
+      const phone = jid ? normalizeDigits(jid.split(':')[0].split('@')[0]) : null;
+      if (phone) {
+        this.db.updateAccount(this.accountId, { phoneNumber: phone });
+      }
+      this.setState('CONNECTED', null);
+      this.logger.wa('WhatsAppRuntime', 'WhatsApp Web session connected.', this.accountId);
+
+      // Apply optional read-receipt privacy sync if explicitly configured
+      const account = this.getAccount();
+      if (account && account.config.readReceiptsPrivacySync !== 'default') {
+        await this.syncReadReceiptsPrivacy(account.config.readReceiptsPrivacySync).catch(() => undefined);
+      }
+      return;
+    }
+
+    if (update.connection === 'close') {
+      this.sock = null;
+      this.connectedAt = null;
+      this.qrDataUrl = null;
+      this.qrRaw = null;
+      const statusCode = update.lastDisconnect?.error?.output?.statusCode;
+      const reasonMsg = update.lastDisconnect?.error?.message ?? 'Connection closed';
+
+      if (this.stopping) {
+        this.setState('STOPPED', null);
+        return;
+      }
+
+      if (statusCode === DisconnectReason.loggedOut) {
+        this.connectedJid = null;
+        this.setState('LOGGED_OUT', 'Session logged out from WhatsApp. Pair again to reconnect.');
+        this.logger.wa('WhatsAppRuntime', 'WhatsApp session logged out remotely.', this.accountId);
+        return;
+      }
+
+      if (this.checkCrashLoop()) return;
+
+      if (this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+        this.setState('DISCONNECTED', `Reconnect limit reached: ${sanitizeErrorMessage(reasonMsg)}`);
+        return;
+      }
+
+      const delay = Math.min(
+        MAX_RECONNECT_DELAY_MS,
+        BASE_RECONNECT_DELAY_MS * Math.pow(2, this.reconnectAttempts)
+      );
+      this.reconnectAttempts += 1;
+      this.setState('RECONNECTING', `Disconnected (${statusCode ?? 'unknown'}). Reconnecting in ${Math.round(delay / 1000)}s...`);
+      this.logger.wa(
+        'WhatsAppRuntime',
+        `Connection closed (${statusCode ?? 'unknown'}). Reconnect attempt ${this.reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS} in ${delay}ms.`,
+        this.accountId
+      );
+
+      this.clearReconnectTimer();
+      this.reconnectTimer = setTimeout(() => {
+        void this.start();
+      }, delay);
+    }
+  }
+
+  private async saveIncomingMedia(
+    waMsg: WAMessage,
+    mediaId: string,
+    kind: MessageKind,
+    mimeType: string,
+    preferredName: string | null,
+    maxMb: number
+  ): Promise<{ localPath: string; fileName: string; sizeBytes: number } | null> {
+    if (!this.sock) return null;
+    if (!['IMAGE', 'VIDEO', 'GIF', 'AUDIO', 'VOICE_NOTE', 'STICKER', 'DOCUMENT'].includes(kind)) {
+      return null;
+    }
+
+    try {
+      const buffer = (await downloadMediaMessage(
+        waMsg,
+        'buffer',
+        {},
+        {
+          logger: this.silentLogger as never,
+          reuploadRequest: this.sock.updateMediaMessage,
+        }
+      )) as Buffer;
+
+      if (!buffer || buffer.length === 0) return null;
+      if (buffer.length > maxMb * 1024 * 1024) {
+        this.logger.media(
+          'WhatsAppRuntime',
+          `Skipped saving ${kind} (${Math.round(buffer.length / 1024)} KB) exceeding maxMb=${maxMb}.`,
+          this.accountId
+        );
+        return null;
+      }
+
+      const ext = extFromMime(mimeType);
+      const safeName = sanitizeFileName(preferredName ?? `${mediaId}.${ext}`, `${mediaId}.${ext}`);
+      const diskName = `${mediaId}.${ext}`;
+      const absPath = resolveSafeSubpath(this.getMediaDir(), diskName);
+      fs.writeFileSync(absPath, buffer);
+      return { localPath: diskName, fileName: safeName, sizeBytes: buffer.length };
+    } catch (err) {
+      this.logger.warn(
+        'WhatsAppRuntime',
+        `Could not download incoming ${kind}: ${sanitizeErrorMessage(err)}`,
+        this.accountId
+      );
+      return null;
+    }
+  }
+
+  private async handleMessagesUpsert(payload: { messages?: WAMessage[]; type?: string }): Promise<void> {
+    const account = this.getAccount();
+    if (!account || !payload.messages?.length) return;
+
+    for (const waMsg of payload.messages) {
+      try {
+        const key = waMsg.key;
+        const chatId = key?.remoteJid;
+        const waMessageId = key?.id;
+        if (!chatId || !waMessageId || chatId === 'status@broadcast') {
+          if (chatId === 'status@broadcast' && account.config.autoReadStatus && this.sock && key) {
+            await this.sock.readMessages([key]).catch(() => undefined);
+          }
+          continue;
+        }
+
+        const receivedAt = Date.now();
+        const isGroup = chatId.endsWith('@g.us');
+        const fromMe = Boolean(key.fromMe);
+        const participantJid = isGroup ? key.participant ?? null : null;
+        const senderJid = fromMe
+          ? this.connectedJid ?? `${account.phoneNumber ?? 'me'}@s.whatsapp.net`
+          : participantJid ?? chatId;
+        const senderDigits = normalizeDigits(senderJid.split(':')[0].split('@')[0]);
+        const senderName = waMsg.pushName?.trim() || senderDigits || chatId.split('@')[0];
+
+        const { content, isViewOnce } = unwrapMessageContent(waMsg.message);
+        const classified = classifyMessage(content);
+        if (classified.kind === 'SYSTEM' && !classified.text) continue;
+
+        const msgId = `msg-${crypto.randomBytes(10).toString('hex')}`;
+        let savedMedia: { id: string; kind: MessageKind; mimeType: string; fileName: string; sizeBytes: number; localPath: string | null; available: boolean; createdAt: number } | null = null;
+
+        if (classified.mimeType && (!isViewOnce || account.config.autoSaveViewOnce)) {
+          const mediaId = `med-${crypto.randomBytes(8).toString('hex')}`;
+          const saved = await this.saveIncomingMedia(
+            waMsg,
+            mediaId,
+            classified.kind,
+            classified.mimeType,
+            classified.fileName,
+            account.config.maxMb
+          );
+          if (saved) {
+            savedMedia = {
+              id: mediaId,
+              kind: classified.kind,
+              mimeType: classified.mimeType,
+              fileName: saved.fileName,
+              sizeBytes: saved.sizeBytes,
+              localPath: saved.localPath,
+              available: true,
+              createdAt: receivedAt,
+            };
+          }
+        }
+
+        const timestampMs =
+          typeof waMsg.messageTimestamp === 'number'
+            ? waMsg.messageTimestamp * 1000
+            : Number(waMsg.messageTimestamp ?? 0) * 1000 || receivedAt;
+
+        const chatType: ConversationSummary['chatType'] = isGroup
+          ? 'GROUP'
+          : chatId.endsWith('@broadcast')
+            ? 'BROADCAST'
+            : 'PRIVATE';
+
+        const upsertRes = this.db.upsertMessage({
+          id: msgId,
+          accountId: this.accountId,
+          chatId,
+          chatType,
+          displayName: isGroup ? chatId.split('@')[0] : fromMe ? chatId.split('@')[0] : senderName,
+          waMessageId,
+          senderJid,
+          senderName,
+          participantJid,
+          fromMe,
+          isGroup,
+          kind: classified.kind,
+          text: classified.text,
+          caption: classified.caption,
+          quoted: classified.quoted,
+          isViewOnce,
+          timestampMs,
+          receivedAt,
+          media: savedMedia,
+        });
+
+        if (!upsertRes.inserted) continue; // Deduplicated
+
+        if (!fromMe) {
+          this.messagesReceived += 1;
+        }
+        this.events.onMessage?.(upsertRes.message);
+
+        // Only process live notify events for hooks/commands/auto-receipts
+        if (payload.type !== 'notify') continue;
+
+        const isOwner = isOwnerSender(senderDigits, fromMe, account.config);
+        const isSudo = isSudoSender(senderDigits, isOwner, account.config);
+
+        // Resolve sticker SHA-256 command binding if applicable
+        let commandText = classified.text;
+        if (classified.kind === 'STICKER' && savedMedia?.localPath) {
+          try {
+            const absStk = resolveSafeSubpath(this.getMediaDir(), savedMedia.localPath);
+            const buf = fs.readFileSync(absStk);
+            const sha = crypto.createHash('sha256').update(buf).digest('hex');
+            const bind = this.db
+              .listStickerBindings(this.accountId)
+              .find((b) => b.stickerSha256 === sha);
+            if (bind) {
+              commandText = bind.command;
+            }
+          } catch {
+            // ignore sticker lookup errors
+          }
+        }
+
+        const parsed = parseCommandText(commandText, account.config.prefix);
+        const isCommand = Boolean(parsed && this.plugins.hasCommand(parsed.command));
+
+        // Automatic read receipts governed strictly by account policy (default: 'never')
+        if (!fromMe && shouldAutoSendReceipt(account.config.readReceiptPolicy, isCommand, fromMe) && this.sock) {
+          const keys = buildReadReceiptKeys([{ chatId, waMessageId, participantJid }]);
+          await this.sock
+            .readMessages(keys)
+            .then(() => {
+              this.db.markReceiptsSent(this.accountId, chatId, [waMessageId]);
+              this.receiptsSent += 1;
+            })
+            .catch(() => undefined);
+        }
+
+        if (fromMe && !isCommand) continue;
+
+        // Run passive message hooks (e.g. group guard antilink/antispam/antitoxic)
+        const stopped = await this.plugins.runMessageHooks(
+          {
+            accountId: this.accountId,
+            config: account.config,
+            chatId,
+            senderJid,
+            senderDigits,
+            senderName,
+            isGroup,
+            isOwner,
+            isSudo,
+            isFromMe: fromMe,
+            messageId: waMessageId,
+            text: classified.text,
+            kind: classified.kind,
+            reply: async (t) => {
+              await this.sendText(chatId, t, waMsg);
+            },
+            deleteMessage: async () => {
+              if (this.sock) {
+                await this.sock.sendMessage(chatId, { delete: key });
+              }
+            },
+          },
+          account.pluginStates
+        );
+        if (stopped) continue;
+
+        if (!parsed) continue;
+
+        let isGroupAdmin = false;
+        let isBotGroupAdmin = false;
+        if (isGroup && this.sock) {
+          try {
+            const meta = await this.sock.groupMetadata(chatId);
+            const senderNorm = normalizeDigits(senderJid.split(':')[0].split('@')[0]);
+            const botNorm = normalizeDigits((this.connectedJid ?? '').split(':')[0].split('@')[0]);
+            for (const p of meta.participants) {
+              const pNorm = normalizeDigits(p.id.split(':')[0].split('@')[0]);
+              if (p.admin === 'admin' || p.admin === 'superadmin') {
+                if (senderNorm && pNorm === senderNorm) isGroupAdmin = true;
+                if (botNorm && pNorm === botNorm) isBotGroupAdmin = true;
+              }
+            }
+          } catch {
+            // ignore metadata errors
+          }
+        }
+
+        const geminiKey =
+          this.db.getAccountGeminiKey(this.accountId) || process.env.GEMINI_API_KEY?.trim() || null;
+
+        const dispatchRes = await this.plugins.dispatch(
+          parsed.command,
+          {
+            accountId: this.accountId,
+            config: account.config,
+            command: parsed.command,
+            prefix: parsed.prefix,
+            args: parsed.args,
+            rawArgs: parsed.rawArgs,
+            text: commandText,
+            chatId,
+            senderJid,
+            senderDigits,
+            senderName,
+            isGroup,
+            isOwner,
+            isSudo,
+            isFromMe: fromMe,
+            isGroupAdmin,
+            isBotGroupAdmin,
+            messageId: waMessageId,
+            quoted: classified.quoted
+              ? {
+                  waMessageId: classified.quoted.waMessageId,
+                  senderJid: classified.quoted.senderJid,
+                  text: classified.quoted.text,
+                  kind: classified.quoted.kind,
+                  rawMessage: (content.extendedTextMessage as { contextInfo?: { quotedMessage?: unknown } } | undefined)
+                    ?.contextInfo?.quotedMessage,
+                }
+              : null,
+            rawMessage: waMsg,
+            capabilities: {
+              ...this.media.getCapabilities(),
+              geminiAvailable: Boolean(geminiKey),
+            },
+            geminiApiKey: geminiKey,
+            reply: async (t) => {
+              await this.sendText(chatId, t, waMsg);
+            },
+            sendMedia: async (p) => {
+              await this.sendMedia(p.toJid ?? chatId, p, waMsg);
+            },
+            react: async (emoji) => {
+              if (!this.sock) return;
+              await this.sock.sendMessage(chatId, { react: { text: emoji, key } });
+            },
+            downloadMedia: async (target) => {
+              if (!this.sock) return null;
+              if (target === 'current') {
+                const buf = (await downloadMediaMessage(
+                  waMsg,
+                  'buffer',
+                  {},
+                  { logger: this.silentLogger as never, reuploadRequest: this.sock.updateMediaMessage }
+                )) as Buffer;
+                return { buffer: buf, mimeType: classified.mimeType ?? 'application/octet-stream', kind: classified.kind };
+              }
+              const qMsg = (content.extendedTextMessage as { contextInfo?: { quotedMessage?: unknown; stanzaId?: string; participant?: string } } | undefined)
+                ?.contextInfo;
+              if (!qMsg?.quotedMessage) return null;
+              const qUnwrapped = unwrapMessageContent(qMsg.quotedMessage);
+              const qClass = classifyMessage(qUnwrapped.content);
+              const fakeMsg = {
+                key: { remoteJid: chatId, id: qMsg.stanzaId ?? waMessageId, participant: qMsg.participant },
+                message: qMsg.quotedMessage,
+              } as WAMessage;
+              const buf = (await downloadMediaMessage(
+                fakeMsg,
+                'buffer',
+                {},
+                { logger: this.silentLogger as never, reuploadRequest: this.sock.updateMediaMessage }
+              )) as Buffer;
+              return { buffer: buf, mimeType: qClass.mimeType ?? 'application/octet-stream', kind: qClass.kind };
+            },
+            groupOps: {
+              getMetadata: async (jid) => {
+                if (!this.sock) return null;
+                const m = await this.sock.groupMetadata(jid);
+                return {
+                  subject: m.subject,
+                  participants: m.participants.map((p) => ({
+                    id: p.id,
+                    admin: (p.admin as 'admin' | 'superadmin' | null) ?? null,
+                  })),
+                };
+              },
+              updateParticipants: async (jid, participants, action) => {
+                if (!this.sock) throw new Error('Not connected.');
+                await this.sock.groupParticipantsUpdate(jid, participants, action);
+              },
+              updateSetting: async (jid, setting) => {
+                if (!this.sock) throw new Error('Not connected.');
+                await this.sock.groupSettingUpdate(jid, setting);
+              },
+              getInviteCode: async (jid) => {
+                if (!this.sock) return null;
+                return (await this.sock.groupInviteCode(jid)) ?? null;
+              },
+              deleteMessage: async (jid, delKey) => {
+                if (!this.sock) return;
+                await this.sock.sendMessage(jid, { delete: delKey });
+              },
+            },
+            updateConfig: (patch: Partial<AccountConfig>) => {
+              const updated = this.db.updateAccount(this.accountId, { config: patch });
+              this.emitSnapshot();
+              return updated!.config;
+            },
+            getOwnerJid: () => {
+              const ownerDigits = normalizeDigits(account.config.ownerNumber);
+              if (ownerDigits) return `${ownerDigits}@s.whatsapp.net`;
+              if (account.phoneNumber) return `${account.phoneNumber}@s.whatsapp.net`;
+              return this.connectedJid;
+            },
+            getUptimeSeconds: () =>
+              this.connectedAt ? Math.max(0, Math.floor((Date.now() - this.connectedAt) / 1000)) : 0,
+            getPluginSummaries: () =>
+              this.plugins
+                .getPluginSummaries(account.pluginStates, this.media.getCapabilities())
+                .map((p) => ({
+                  id: p.id,
+                  name: p.name,
+                  enabled: p.enabled,
+                  commands: p.commands.map((c) => c.name),
+                })),
+          },
+          account.pluginStates
+        );
+
+        if (dispatchRes.handled) {
+          this.commandsExecuted += 1;
+          this.emitSnapshot();
+        }
+      } catch (err) {
+        this.logger.error(
+          'WhatsAppRuntime',
+          `Message handling error: ${sanitizeErrorMessage(err)}`,
+          this.accountId
+        );
+      }
+    }
+  }
+
+  private async handleMessagesUpdate(
+    updates: Array<{ key?: { remoteJid?: string | null; id?: string | null }; update?: { message?: unknown; messageStubType?: number | null } }>
+  ): Promise<void> {
+    const account = this.getAccount();
+    if (!account) return;
+
+    for (const item of updates) {
+      const chatId = item.key?.remoteJid;
+      const waMessageId = item.key?.id;
+      if (!chatId || !waMessageId) continue;
+
+      // Protocol revoke / delete detection
+      if (item.update?.messageStubType === 1 || item.update?.messageStubType === 68) {
+        const deleted = this.db.markMessageDeleted(this.accountId, chatId, waMessageId);
+        if (deleted && account.config.antiDeleteMode !== 'off' && this.sock) {
+          const target =
+            account.config.antiDeleteMode === 'chat'
+              ? chatId
+              : account.config.ownerNumber
+                ? `${normalizeDigits(account.config.ownerNumber)}@s.whatsapp.net`
+                : this.connectedJid;
+          if (target && !deleted.fromMe) {
+            await this.sendText(
+              target,
+              `Anti-Delete (${deleted.senderName}): ${deleted.text || `[${deleted.kind}]`}`
+            ).catch(() => undefined);
+          }
+        }
+      }
+
+      // Edit detection
+      const editedPayload = item.update?.message as { editedMessage?: { message?: unknown } } | undefined;
+      if (editedPayload?.editedMessage?.message && account.config.antiEditEnabled) {
+        const { content } = unwrapMessageContent(editedPayload.editedMessage.message);
+        const cls = classifyMessage(content);
+        if (cls.text) {
+          const diff = this.db.recordMessageEdit(this.accountId, chatId, waMessageId, cls.text);
+          if (diff && this.sock && account.config.ownerNumber && !diff.message.fromMe) {
+            const ownerJid = `${normalizeDigits(account.config.ownerNumber)}@s.whatsapp.net`;
+            await this.sendText(
+              ownerJid,
+              `Anti-Edit (${diff.message.senderName})\nBefore: ${diff.before}\nAfter: ${diff.after}`
+            ).catch(() => undefined);
+          }
+        }
+      }
+    }
+  }
+
+  private async handleIncomingCalls(calls: Array<{ id: string; from: string; status: string }>): Promise<void> {
+    const account = this.getAccount();
+    if (!account?.config.antiCallEnabled || !this.sock) return;
+
+    for (const call of calls) {
+      if (call.status === 'offer') {
+        try {
+          await this.sock.rejectCall(call.id, call.from);
+          this.logger.security('WhatsAppRuntime', `Rejected incoming call from ${call.from}.`, this.accountId);
+        } catch (err) {
+          this.logger.warn('WhatsAppRuntime', `Failed rejecting call: ${sanitizeErrorMessage(err)}`, this.accountId);
+        }
+      }
+    }
+  }
+
+  async sendText(chatId: string, text: string, quoted?: WAMessage): Promise<StoredMessage> {
+    if (!this.sock || this.state !== 'CONNECTED') {
+      throw new Error('WhatsApp account is not connected.');
+    }
+    const sent = await this.sock.sendMessage(chatId, { text }, quoted ? { quoted } : undefined);
+    const now = Date.now();
+    this.messagesSent += 1;
+    const isGroup = chatId.endsWith('@g.us');
+    const waMessageId = sent?.key?.id ?? `local-${crypto.randomBytes(8).toString('hex')}`;
+    const upsert = this.db.upsertMessage({
+      id: `msg-${crypto.randomBytes(10).toString('hex')}`,
+      accountId: this.accountId,
+      chatId,
+      chatType: isGroup ? 'GROUP' : 'PRIVATE',
+      displayName: chatId.split('@')[0],
+      waMessageId,
+      senderJid: this.connectedJid ?? 'me@s.whatsapp.net',
+      senderName: 'Me',
+      fromMe: true,
+      isGroup,
+      kind: 'TEXT',
+      text,
+      timestampMs: now,
+      receivedAt: now,
+    });
+    this.events.onMessage?.(upsert.message);
+    this.emitSnapshot();
+    return upsert.message;
+  }
+
+  async sendMedia(
+    chatId: string,
+    payload: {
+      kind: 'image' | 'video' | 'audio' | 'sticker' | 'document';
+      buffer: Buffer;
+      mimeType: string;
+      caption?: string;
+      fileName?: string;
+      ptt?: boolean;
+    },
+    quoted?: WAMessage
+  ): Promise<void> {
+    if (!this.sock || this.state !== 'CONNECTED') {
+      throw new Error('WhatsApp account is not connected.');
+    }
+
+    let content: Record<string, unknown>;
+    if (payload.kind === 'image') {
+      content = { image: payload.buffer, caption: payload.caption, mimetype: payload.mimeType };
+    } else if (payload.kind === 'video') {
+      content = { video: payload.buffer, caption: payload.caption, mimetype: payload.mimeType };
+    } else if (payload.kind === 'audio') {
+      content = { audio: payload.buffer, mimetype: payload.mimeType, ptt: Boolean(payload.ptt) };
+    } else if (payload.kind === 'sticker') {
+      content = { sticker: payload.buffer, mimetype: payload.mimeType };
+    } else {
+      content = {
+        document: payload.buffer,
+        mimetype: payload.mimeType,
+        fileName: payload.fileName ?? 'document.bin',
+        caption: payload.caption,
+      };
+    }
+
+    await this.sock.sendMessage(chatId, content as never, quoted ? { quoted } : undefined);
+    this.messagesSent += 1;
+    this.emitSnapshot();
+  }
+
+  // Explicit manual read receipt endpoint — strictly enforces account policy!
+  async markChatReadOnWhatsApp(
+    chatId: string,
+    messageIds?: string[]
+  ): Promise<{ sentCount: number; keysCount: number }> {
+    const account = this.getAccount();
+    if (!account) {
+      throw new Error('Account not found.');
+    }
+    const check = canManualMarkRead(account.config.readReceiptPolicy);
+    if (!check.allowed) {
+      throw new Error(check.reason ?? 'Read receipts are disabled by policy.');
+    }
+    if (!this.sock || this.state !== 'CONNECTED') {
+      throw new Error('WhatsApp account is not connected.');
+    }
+
+    const pending = this.db.getMessagesPendingReadReceipt(this.accountId, chatId, messageIds);
+    if (pending.length === 0) {
+      return { sentCount: 0, keysCount: 0 };
+    }
+
+    const keys = buildReadReceiptKeys(pending);
+    await this.sock.readMessages(keys);
+    const updated = this.db.markReceiptsSent(
+      this.accountId,
+      chatId,
+      pending.map((p) => p.waMessageId)
+    );
+    this.receiptsSent += updated;
+    this.emitSnapshot();
+    this.logger.wa(
+      'WhatsAppRuntime',
+      `Manually sent ${keys.length} read receipt(s) for ${chatId}.`,
+      this.accountId
+    );
+    return { sentCount: updated, keysCount: keys.length };
+  }
+
+  async syncReadReceiptsPrivacy(mode: 'all' | 'none'): Promise<void> {
+    if (!this.sock || this.state !== 'CONNECTED') return;
+    await this.sock.updateReadReceiptsPrivacy(mode);
+    this.logger.security('WhatsAppRuntime', `Synced WhatsApp read receipts privacy to "${mode}".`, this.accountId);
+  }
+}

@@ -1,0 +1,355 @@
+export type ReadReceiptPolicy = 'never' | 'manual' | 'auto_commands' | 'auto_all';
+
+export type ConnectionState =
+  | 'STOPPED'
+  | 'INITIALIZING'
+  | 'AWAITING_QR'
+  | 'AWAITING_PAIRING_CODE'
+  | 'CONNECTING'
+  | 'CONNECTED'
+  | 'RECONNECTING'
+  | 'DISCONNECTED'
+  | 'LOGGED_OUT'
+  | 'CRASH_LOCKED';
+
+export type MessageKind =
+  | 'TEXT'
+  | 'IMAGE'
+  | 'VIDEO'
+  | 'GIF'
+  | 'AUDIO'
+  | 'VOICE_NOTE'
+  | 'STICKER'
+  | 'DOCUMENT'
+  | 'LOCATION'
+  | 'CONTACT'
+  | 'SYSTEM';
+
+export type LogLevel = 'DEBUG' | 'INFO' | 'WA' | 'CMD' | 'PLUGIN' | 'MEDIA' | 'AI' | 'SECURITY' | 'WARN' | 'ERROR';
+
+export interface LogEntry {
+  id: string;
+  ts: number;
+  time: string;
+  level: LogLevel;
+  accountId?: string;
+  component: string;
+  message: string;
+}
+
+export interface AccountConfig {
+  botName: string;
+  ownerName: string;
+  ownerNumber: string;
+  prefix: string;
+  mode: 'private' | 'public';
+  aiName: string;
+  aiGroupMode: 'off' | 'private' | 'group';
+  stickerPack: string;
+  stickerAuthor: string;
+  autoSaveViewOnce: boolean;
+  antiDeleteMode: 'off' | 'private' | 'chat';
+  antiEditEnabled: boolean;
+  autoReadStatus: boolean;
+  autoLikeStatus: boolean;
+  antiCallEnabled: boolean;
+  reactionCommands: boolean;
+  readReceiptPolicy: ReadReceiptPolicy;
+  readReceiptsPrivacySync: 'default' | 'all' | 'none';
+  maxMb: number;
+  maxSongMinutes: number;
+  ttsLang: string;
+  timezone: string;
+  warnLimit: number;
+  sudoNumbers: string[];
+  blockedCommands: string[];
+  startupMessage: boolean;
+  saveEmojis: string[];
+  maxMediaCacheMb: number;
+}
+
+export const DEFAULT_ACCOUNT_CONFIG: AccountConfig = {
+  botName: 'Vortex',
+  ownerName: 'Owner',
+  ownerNumber: '',
+  prefix: '.',
+  mode: 'private',
+  aiName: 'Riri',
+  aiGroupMode: 'private',
+  stickerPack: 'Vortex Core',
+  stickerAuthor: 'Vortex',
+  autoSaveViewOnce: true,
+  antiDeleteMode: 'private',
+  antiEditEnabled: true,
+  autoReadStatus: false,
+  autoLikeStatus: false,
+  antiCallEnabled: false,
+  reactionCommands: true,
+  readReceiptPolicy: 'never',
+  readReceiptsPrivacySync: 'default',
+  maxMb: 60,
+  maxSongMinutes: 20,
+  ttsLang: 'id',
+  timezone: 'Asia/Jakarta',
+  warnLimit: 3,
+  sudoNumbers: [],
+  blockedCommands: [],
+  startupMessage: false,
+  saveEmojis: ['💾'],
+  maxMediaCacheMb: 250,
+};
+
+export interface AccountRecord {
+  id: string;
+  label: string;
+  phoneNumber: string | null;
+  enabled: boolean;
+  hasAuthState: boolean;
+  createdAt: number;
+  updatedAt: number;
+  config: AccountConfig;
+  pluginStates: Record<string, boolean>;
+  hasCustomGeminiKey: boolean;
+}
+
+export interface AccountRuntimeSnapshot {
+  accountId: string;
+  label: string;
+  phoneNumber: string | null;
+  state: ConnectionState;
+  connectedJid: string | null;
+  qrDataUrl: string | null;
+  qrRaw: string | null;
+  pairingCode: string | null;
+  lastError: string | null;
+  reconnectAttempts: number;
+  crashLoopLocked: boolean;
+  startedAt: number | null;
+  connectedAt: number | null;
+  uptimeSeconds: number;
+  messagesReceived: number;
+  messagesSent: number;
+  commandsExecuted: number;
+  receiptsSent: number;
+  readReceiptPolicy: ReadReceiptPolicy;
+  hasAuthState: boolean;
+  hasCustomGeminiKey: boolean;
+}
+
+export interface QuotedRef {
+  waMessageId: string;
+  senderJid: string;
+  senderName: string;
+  text: string;
+  kind: MessageKind;
+}
+
+export interface StoredMedia {
+  id: string;
+  accountId: string;
+  messageId: string;
+  kind: MessageKind;
+  mimeType: string;
+  fileName: string;
+  sizeBytes: number;
+  localPath: string | null;
+  available: boolean;
+  createdAt: number;
+}
+
+export interface StoredMessage {
+  id: string;
+  accountId: string;
+  chatId: string;
+  waMessageId: string;
+  senderJid: string;
+  senderName: string;
+  fromMe: boolean;
+  isGroup: boolean;
+  kind: MessageKind;
+  text: string;
+  caption: string | null;
+  quoted: QuotedRef | null;
+  media: StoredMedia | null;
+  isViewOnce: boolean;
+  isDeleted: boolean;
+  editedFromText: string | null;
+  timestampMs: number;
+  // Strictly separated receipt & delivery lifecycle timestamps
+  receivedAt: number;
+  persistedAt: number;
+  viewedInInboxAt: number | null;
+  receiptSentAt: number | null;
+  participantJid: string | null;
+}
+
+export interface ConversationSummary {
+  accountId: string;
+  chatId: string;
+  chatType: 'PRIVATE' | 'GROUP' | 'UNSAVED' | 'BROADCAST';
+  displayName: string;
+  lastMessageText: string;
+  lastMessageKind: MessageKind;
+  lastMessageFromMe: boolean;
+  lastMessageAt: number;
+  messageCount: number;
+  unreadInInboxCount: number;
+  pendingReceiptCount: number;
+}
+
+export interface StudioReadReceiptStatus {
+  policy: ReadReceiptPolicy;
+  studioNeverSendsReadReceipts: true;
+  autoReadStatusEnabled: boolean;
+  privacyNote: string;
+}
+
+export interface PluginCommandSpec {
+  name: string;
+  aliases?: string[];
+  description: string;
+  usage?: string;
+  category:
+    | 'General'
+    | 'Admin'
+    | 'Group'
+    | 'Moderation'
+    | 'Sticker'
+    | 'Media'
+    | 'Music'
+    | 'Download'
+    | 'Privacy'
+    | 'Games'
+    | 'Economy'
+    | 'Tools'
+    | 'AI';
+  permission: 'all' | 'group' | 'group_admin' | 'sudo' | 'owner';
+  requires?: Array<'ffmpeg' | 'ffprobe' | 'magick' | 'yt-dlp' | 'gemini'>;
+}
+
+export interface BotPlatformCapabilities {
+  ffmpeg: string | null;
+  ffprobe: string | null;
+  magick: string | null;
+  ytDlp: string | null;
+  geminiAvailable: boolean;
+}
+
+export interface PluginCommandContext {
+  accountId: string;
+  config: AccountConfig;
+  command: string;
+  prefix: string;
+  args: string[];
+  rawArgs: string;
+  text: string;
+  chatId: string;
+  senderJid: string;
+  senderDigits: string;
+  senderName: string;
+  isGroup: boolean;
+  isOwner: boolean;
+  isSudo: boolean;
+  isFromMe: boolean;
+  isGroupAdmin: boolean;
+  isBotGroupAdmin: boolean;
+  messageId: string;
+  quoted: {
+    waMessageId: string;
+    senderJid: string;
+    text: string;
+    kind: MessageKind;
+    rawMessage?: unknown;
+  } | null;
+  rawMessage?: unknown;
+  capabilities: BotPlatformCapabilities;
+  geminiApiKey: string | null;
+  reply: (text: string) => Promise<void>;
+  sendMedia: (payload: {
+    kind: 'image' | 'video' | 'audio' | 'sticker' | 'document';
+    buffer: Buffer;
+    mimeType: string;
+    caption?: string;
+    fileName?: string;
+    ptt?: boolean;
+    toJid?: string;
+  }) => Promise<void>;
+  react: (emoji: string) => Promise<void>;
+  downloadMedia: (target: 'current' | 'quoted') => Promise<{ buffer: Buffer; mimeType: string; kind: MessageKind } | null>;
+  groupOps: {
+    getMetadata: (jid: string) => Promise<{
+      subject: string;
+      participants: Array<{ id: string; admin: 'admin' | 'superadmin' | null }>;
+    } | null>;
+    updateParticipants: (jid: string, participants: string[], action: 'add' | 'remove' | 'promote' | 'demote') => Promise<void>;
+    updateSetting: (jid: string, setting: 'announcement' | 'not_announcement') => Promise<void>;
+    getInviteCode: (jid: string) => Promise<string | null>;
+    deleteMessage: (jid: string, key: { id: string; remoteJid: string; participant?: string; fromMe?: boolean }) => Promise<void>;
+  };
+  updateConfig: (patch: Partial<AccountConfig>) => AccountConfig;
+  getOwnerJid: () => string | null;
+  getUptimeSeconds: () => number;
+  getPluginSummaries: () => Array<{ id: string; name: string; enabled: boolean; commands: string[] }>;
+}
+
+export interface VortexPlugin {
+  id: string;
+  name: string;
+  description: string;
+  category: PluginCommandSpec['category'];
+  enabledByDefault: boolean;
+  requires?: Array<'ffmpeg' | 'ffprobe' | 'magick' | 'yt-dlp' | 'gemini'>;
+  commands: Array<
+    PluginCommandSpec & {
+      handler: (ctx: PluginCommandContext) => Promise<void>;
+    }
+  >;
+  onMessage?: (ctx: {
+    accountId: string;
+    config: AccountConfig;
+    chatId: string;
+    senderJid: string;
+    senderDigits: string;
+    senderName: string;
+    isGroup: boolean;
+    isOwner: boolean;
+    isSudo: boolean;
+    isFromMe: boolean;
+    messageId: string;
+    text: string;
+    kind: MessageKind;
+    reply: (text: string) => Promise<void>;
+    deleteMessage: () => Promise<void>;
+  }) => Promise<boolean>;
+}
+
+export interface StickerBindingRecord {
+  id: string;
+  accountId: string;
+  stickerSha256: string;
+  label: string;
+  command: string;
+  createdAt: number;
+}
+
+export interface ReminderRecord {
+  id: string;
+  accountId: string;
+  chatId: string;
+  senderJid: string;
+  message: string;
+  dueAt: number;
+  createdAt: number;
+  sent: boolean;
+}
+
+export interface GroupPolicyRecord {
+  accountId: string;
+  groupJid: string;
+  antilink: boolean;
+  antispam: boolean;
+  antitoxic: boolean;
+  antifakePrefixes: string[];
+  pdm: boolean;
+  updatedAt: number;
+}

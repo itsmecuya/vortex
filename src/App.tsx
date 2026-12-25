@@ -7,7 +7,9 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Bot,
   Film,
+  Inbox,
   LayoutDashboard,
+  Lock,
   Menu,
   Moon,
   Puzzle,
@@ -16,6 +18,7 @@ import {
   Settings,
   Smartphone,
   Sun,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -29,8 +32,17 @@ import {
   type StickerCommandBinding,
   type ThemeMode,
 } from './core/designTokens';
+import {
+  setSessionApiToken,
+  vortexApi,
+  withApiTokenQuery,
+  type AccountWithRuntimeDto,
+  type SystemCapacityDto,
+} from './core/apiClient';
 import { VORTEX_PLUGINS } from './core/vortexCatalog';
 import { DashboardView } from './components/DashboardView';
+import { AccountsView } from './components/AccountsView';
+import { StudioInboxView } from './components/StudioInboxView';
 import { PairingSessionView } from './components/PairingSessionView';
 import { AiSandboxView } from './components/AiSandboxView';
 import { PluginsView } from './components/PluginsView';
@@ -40,32 +52,30 @@ import { LogsView, type LogEntry, type LogLevel } from './components/LogsView';
 import { SettingsView } from './components/SettingsView';
 import type { VortexBackupPayload } from './utils/vortexCore';
 
-const STORAGE_KEY = 'vortex_core_state_v1';
+const STORAGE_KEY = 'vortex_core_prefs_v2';
 
-interface PersistedState {
+interface PersistedPrefs {
   language: Language;
   themeMode: ThemeMode;
   seed: MaterialYouSeedId;
   blurScale: number;
   config: BotRuntimeConfig;
-  sessionLinked: boolean;
   enabledPlugins: Record<string, boolean>;
   stickerBinds: StickerCommandBinding[];
 }
 
-function loadInitialState(): PersistedState {
+function loadInitialPrefs(): PersistedPrefs {
   const defaultPlugins: Record<string, boolean> = {};
   for (const p of VORTEX_PLUGINS) {
     defaultPlugins[p.id] = p.enabledByDefault;
   }
 
-  const fallback: PersistedState = {
+  const fallback: PersistedPrefs = {
     language: 'id',
     themeMode: 'light',
     seed: 'lavender',
     blurScale: 1,
     config: DEFAULT_BOT_CONFIG,
-    sessionLinked: false,
     enabledPlugins: defaultPlugins,
     stickerBinds: DEFAULT_STICKER_BINDS,
   };
@@ -74,7 +84,7 @@ function loadInitialState(): PersistedState {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return fallback;
-    const parsed = JSON.parse(raw) as Partial<PersistedState>;
+    const parsed = JSON.parse(raw) as Partial<PersistedPrefs>;
     return {
       ...fallback,
       ...parsed,
@@ -87,46 +97,31 @@ function loadInitialState(): PersistedState {
   }
 }
 
-function createInitialLogs(): LogEntry[] {
-  const now = new Date().toLocaleTimeString('en-GB', {
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
-  return [
-    {
-      id: 'l-1',
-      time: now,
-      level: 'INFO',
-      message: 'Loaded Vortex-WhatsApp-AI-Bot schema (20 plugins, Node.js 22 target).',
-    },
-    {
-      id: 'l-2',
-      time: now,
-      level: 'WA',
-      message: 'Baileys 7.0.2 socket adapter initialized for Android 16 (API 36 / arm64-v8a).',
-    },
-    {
-      id: 'l-3',
-      time: now,
-      level: 'FFMPEG',
-      message: 'Media pipeline configured: ffmpeg, ffprobe, and magick (ImageMagick).',
-    },
-  ];
+function mapServerLevel(lvl: string): LogLevel {
+  if (lvl === 'WA' || lvl === 'AI' || lvl === 'WARN' || lvl === 'ERROR') return lvl;
+  if (lvl === 'MEDIA') return 'FFMPEG';
+  return 'INFO';
 }
 
 export default function App() {
-  const [state, setState] = useState<PersistedState>(loadInitialState);
+  const [state, setState] = useState<PersistedPrefs>(loadInitialPrefs);
   const [route, setRoute] = useState<NavRoute>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [serviceRunning, setServiceRunning] = useState(false);
-  const [uptimeSeconds, setUptimeSeconds] = useState(0);
   const [exporting, setExporting] = useState(false);
-  const [logs, setLogs] = useState<LogEntry[]>(createInitialLogs);
+
+  // Real backend state
+  const [accounts, setAccounts] = useState<AccountWithRuntimeDto[]>([]);
+  const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
+  const [capacity, setCapacity] = useState<SystemCapacityDto | null>(null);
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [liveMessageTick, setLiveMessageTick] = useState(0);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [tokenInput, setTokenInput] = useState('');
+  const [authUnlocked, setAuthUnlocked] = useState(true);
 
   const isId = state.language === 'id';
 
-  const appendLog = useCallback((level: LogLevel, message: string) => {
+  const appendLocalLog = useCallback((level: LogLevel, message: string) => {
     const time = new Date().toLocaleTimeString('en-GB', {
       hour: '2-digit',
       minute: '2-digit',
@@ -134,9 +129,96 @@ export default function App() {
     });
     setLogs((prev) => [
       { id: `l-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, time, level, message },
-      ...prev.slice(0, 149),
+      ...prev.slice(0, 199),
     ]);
   }, []);
+
+  const refreshBackendState = useCallback(async () => {
+    try {
+      const [accRes, logRes] = await Promise.all([
+        vortexApi.listAccounts(),
+        vortexApi.listLogs({ limit: 150 }),
+      ]);
+      setAccounts(accRes.accounts);
+      setCapacity(accRes.capacity);
+      setSelectedAccountId((prev) =>
+        prev && accRes.accounts.some((a) => a.id === prev) ? prev : accRes.accounts[0]?.id ?? null
+      );
+      setLogs(
+        logRes.logs.map((l) => ({
+          id: l.id,
+          time: l.time,
+          level: mapServerLevel(l.level),
+          message: `[${l.component}${l.accountId ? `:${l.accountId}` : ''}] ${l.message}`,
+        }))
+      );
+      setAuthUnlocked(true);
+    } catch (err) {
+      if (err instanceof Error && err.message.toLowerCase().includes('unauthorized')) {
+        setAuthRequired(true);
+        setAuthUnlocked(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const health = await vortexApi.health();
+        setAuthRequired(health.authRequired);
+        if (!health.authRequired) {
+          await refreshBackendState();
+        } else {
+          setAuthUnlocked(false);
+        }
+      } catch {
+        // Backend still starting
+      }
+    })();
+  }, [refreshBackendState]);
+
+  // Real-time SSE subscription for account snapshots, incoming messages, and redacted logs
+  useEffect(() => {
+    if (!authUnlocked) return;
+    const source = new EventSource(withApiTokenQuery('/api/events'));
+
+    source.addEventListener('snapshot', () => {
+      void refreshBackendState();
+    });
+    source.addEventListener('accounts_changed', () => {
+      void refreshBackendState();
+    });
+    source.addEventListener('message', () => {
+      setLiveMessageTick((t) => t + 1);
+    });
+    source.addEventListener('log', (ev) => {
+      try {
+        const entry = JSON.parse((ev as MessageEvent<string>).data) as {
+          id: string;
+          time: string;
+          level: string;
+          component: string;
+          accountId?: string;
+          message: string;
+        };
+        setLogs((prev) => [
+          {
+            id: entry.id,
+            time: entry.time,
+            level: mapServerLevel(entry.level),
+            message: `[${entry.component}${entry.accountId ? `:${entry.accountId}` : ''}] ${entry.message}`,
+          },
+          ...prev.slice(0, 199),
+        ]);
+      } catch {
+        // ignore malformed event
+      }
+    });
+
+    return () => {
+      source.close();
+    };
+  }, [authUnlocked, refreshBackendState]);
 
   // Apply Material You seed, Light/Dark class, and blur scale to <html>
   useEffect(() => {
@@ -151,7 +233,7 @@ export default function App() {
     }
   }, [state.blurScale, state.language, state.seed, state.themeMode]);
 
-  // Persist preferences & bot config to localStorage
+  // Persist UI preferences only (no auth tokens or API keys)
   useEffect(() => {
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
@@ -160,67 +242,73 @@ export default function App() {
     }
   }, [state]);
 
-  // Live uptime counter while Foreground Service simulation is running
-  useEffect(() => {
-    if (!serviceRunning) return;
-    const timer = window.setInterval(() => {
-      setUptimeSeconds((s) => s + 1);
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [serviceRunning]);
+  const selectedAccount = accounts.find((a) => a.id === selectedAccountId) ?? accounts[0] ?? null;
+  const serviceRunning = selectedAccount
+    ? ['CONNECTED', 'CONNECTING', 'AWAITING_QR', 'AWAITING_PAIRING_CODE', 'INITIALIZING', 'RECONNECTING'].includes(
+        selectedAccount.runtime.state
+      )
+    : false;
+  const uptimeSeconds = selectedAccount?.runtime.uptimeSeconds ?? 0;
+  const sessionLinked = selectedAccount?.runtime.state === 'CONNECTED';
 
-  const handleStartService = () => {
-    setServiceRunning(true);
-    appendLog('INFO', 'BotForegroundService (dataSync) started · Node.js 22.14.0 active on 127.0.0.1:4822');
+  const handleStartService = async () => {
+    if (!selectedAccount) {
+      setRoute('accounts');
+      return;
+    }
+    try {
+      await vortexApi.startAccount(selectedAccount.id, selectedAccount.runtime.crashLoopLocked);
+      await refreshBackendState();
+    } catch (err) {
+      appendLocalLog('ERROR', err instanceof Error ? err.message : 'Failed starting account.');
+    }
   };
 
-  const handleStopService = () => {
-    setServiceRunning(false);
-    setUptimeSeconds(0);
-    appendLog('WARN', 'BotForegroundService stopped and WakeLock released.');
+  const handleStopService = async () => {
+    if (!selectedAccount) return;
+    try {
+      await vortexApi.stopAccount(selectedAccount.id);
+      await refreshBackendState();
+    } catch (err) {
+      appendLocalLog('ERROR', err instanceof Error ? err.message : 'Failed stopping account.');
+    }
   };
 
-  const handleRestartService = () => {
-    setUptimeSeconds(0);
-    setServiceRunning(true);
-    appendLog('INFO', 'BotForegroundService restarted · Baileys 7.0.2 socket reloaded.');
+  const handleRestartService = async () => {
+    if (!selectedAccount) return;
+    try {
+      await vortexApi.restartAccount(selectedAccount.id);
+      await refreshBackendState();
+    } catch (err) {
+      appendLocalLog('ERROR', err instanceof Error ? err.message : 'Failed restarting account.');
+    }
   };
 
   const handleExportAndroid = async () => {
     if (exporting) return;
     setExporting(true);
-    appendLog('INFO', 'Packaging Android 16 (API 36) arm64-v8a archive with full live config…');
     try {
-      const response = await fetch('/api/android/export', {
+      const response = await fetch(withApiTokenQuery('/api/android/export'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           config: state.config,
           enabledPlugins: state.enabledPlugins,
-          stickerBinds: state.stickerBinds,
         }),
       });
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const blob = await response.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'vortex-core-android16-arm64.zip';
+      a.download = 'vortex-android-project.zip';
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      const enabledCount = VORTEX_PLUGINS.filter(
-        (p) => state.enabledPlugins[p.id] ?? p.enabledByDefault
-      ).length;
-      appendLog(
-        'INFO',
-        `Exported vortex-core-android16-arm64.zip (${Math.round(blob.size / 1024)} KB · ${enabledCount}/${VORTEX_PLUGINS.length} plugins · ${state.config.sudoNumbers.length} sudo).`
-      );
+      appendLocalLog('INFO', `Exported vortex-android-project.zip (${Math.round(blob.size / 1024)} KB).`);
     } catch (err) {
-      appendLog('ERROR', `Android ZIP export failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
+      appendLocalLog('ERROR', `Android ZIP export failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
     } finally {
       setExporting(false);
     }
@@ -247,7 +335,7 @@ export default function App() {
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-    appendLog('INFO', 'Exported full Vortex Core configuration backup JSON.');
+    appendLocalLog('INFO', 'Exported Vortex Core preferences JSON (no secrets included).');
   };
 
   const handleImportBackup = (payload: VortexBackupPayload) => {
@@ -261,7 +349,7 @@ export default function App() {
       enabledPlugins: { ...prev.enabledPlugins, ...payload.enabledPlugins },
       stickerBinds: payload.stickerBinds.length > 0 ? payload.stickerBinds : prev.stickerBinds,
     }));
-    appendLog('INFO', `Restored Vortex Core backup (${payload.exportedAt.slice(0, 10)}).`);
+    appendLocalLog('INFO', `Restored preferences backup (${payload.exportedAt.slice(0, 10)}).`);
   };
 
   const updateConfig = (patch: Partial<BotRuntimeConfig>) => {
@@ -269,15 +357,49 @@ export default function App() {
       ...prev,
       config: { ...prev.config, ...patch },
     }));
+    if (selectedAccount) {
+      void vortexApi
+        .updateAccount(selectedAccount.id, {
+          config: {
+            botName: patch.botName,
+            ownerName: patch.ownerName,
+            ownerNumber: patch.ownerNumber,
+            prefix: patch.prefix,
+            mode: patch.mode,
+            aiName: patch.aiName,
+            aiGroupMode: patch.aiGroupMode,
+            stickerPack: patch.stickerPack,
+            stickerAuthor: patch.stickerAuthor,
+            autoSaveViewOnce: patch.autoSaveViewOnce,
+            antiDeleteMode: patch.antiDeleteMode,
+            antiEditEnabled: patch.antiEditEnabled,
+            autoReadStatus: patch.autoReadStatus,
+            autoLikeStatus: patch.autoLikeStatus,
+            antiCallEnabled: patch.antiCallEnabled,
+            reactionCommands: patch.reactionCommands,
+            maxMb: patch.maxMb,
+            maxSongMinutes: patch.maxSongMinutes,
+            ttsLang: patch.ttsLang,
+            timezone: patch.timezone,
+            warnLimit: patch.warnLimit,
+            sudoNumbers: patch.sudoNumbers,
+            startupMessage: patch.startupMessage,
+            saveEmojis: patch.saveEmojis,
+          },
+        })
+        .catch(() => undefined);
+    }
   };
 
   const navItems: Array<{ id: NavRoute; labelId: string; labelEn: string; icon: React.ReactNode }> = [
     { id: 'dashboard', labelId: 'Beranda', labelEn: 'Dashboard', icon: <LayoutDashboard className="h-4 w-4" /> },
-    { id: 'pairing', labelId: 'Pairing & Sesi', labelEn: 'Pairing & Session', icon: <QrCode className="h-4 w-4" /> },
-    { id: 'ai', labelId: 'Asisten Riri', labelEn: 'Riri AI', icon: <Bot className="h-4 w-4" /> },
-    { id: 'plugins', labelId: 'Fitur & Perintah', labelEn: 'Plugins', icon: <Puzzle className="h-4 w-4" /> },
+    { id: 'accounts', labelId: 'Multi-Akun', labelEn: 'Accounts', icon: <Users className="h-4 w-4" /> },
+    { id: 'inbox', labelId: 'Studio Inbox', labelEn: 'Studio Inbox', icon: <Inbox className="h-4 w-4" /> },
+    { id: 'pairing', labelId: 'Pairing & QR', labelEn: 'Pair & QR', icon: <QrCode className="h-4 w-4" /> },
+    { id: 'plugins', labelId: 'Plugin & Perintah', labelEn: 'Plugins', icon: <Puzzle className="h-4 w-4" /> },
     { id: 'media', labelId: 'Media FFmpeg', labelEn: 'Media Pipeline', icon: <Film className="h-4 w-4" /> },
-    { id: 'android', labelId: 'Runtime Android', labelEn: 'Android Bundle', icon: <Smartphone className="h-4 w-4" /> },
+    { id: 'ai', labelId: 'AI Opsional', labelEn: 'Optional AI', icon: <Bot className="h-4 w-4" /> },
+    { id: 'android', labelId: 'Proyek Android', labelEn: 'Android Project', icon: <Smartphone className="h-4 w-4" /> },
     { id: 'logs', labelId: 'Log Konsol', labelEn: 'Logs', icon: <ScrollText className="h-4 w-4" /> },
     { id: 'settings', labelId: 'Setelan', labelEn: 'Settings', icon: <Settings className="h-4 w-4" /> },
   ];
@@ -288,6 +410,48 @@ export default function App() {
     setRoute(next);
     setMobileMenuOpen(false);
   };
+
+  if (authRequired && !authUnlocked) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-6">
+        <div className="lg-surface-elevated rounded-3xl p-8 max-w-md w-full space-y-4">
+          <div className="flex items-center gap-3">
+            <Lock className="h-5 w-5 text-[var(--md-primary)]" />
+            <h1 className="text-lg font-bold text-[var(--md-on-surface)]">
+              {isId ? 'Akses API Vortex Dilindungi' : 'Vortex API Protected'}
+            </h1>
+          </div>
+          <p className="text-sm text-[var(--md-on-surface-muted)]">
+            {isId
+              ? 'Server ini mengaktifkan VORTEX_API_TOKEN. Masukkan token sesi (hanya disimpan di memori).'
+              : 'This server requires VORTEX_API_TOKEN. Enter your token (held in memory only).'}
+          </p>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              setSessionApiToken(tokenInput);
+              void refreshBackendState();
+            }}
+            className="space-y-3"
+          >
+            <input
+              type="password"
+              value={tokenInput}
+              onChange={(e) => setTokenInput(e.target.value)}
+              placeholder="VORTEX_API_TOKEN"
+              className="w-full h-11 px-4 rounded-xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-sm text-[var(--md-on-surface)]"
+            />
+            <button
+              type="submit"
+              className="w-full h-11 rounded-xl bg-[var(--md-primary)] text-[var(--md-on-primary)] text-sm font-semibold cursor-pointer"
+            >
+              {isId ? 'Buka Studio' : 'Unlock Studio'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen flex flex-col lg:flex-row">
@@ -333,10 +497,10 @@ export default function App() {
 
         <div className="p-4 border-t border-[var(--md-outline-variant)] text-xs text-[var(--md-on-surface-muted)] space-y-1">
           <p className="font-medium text-[var(--md-on-surface-variant)]">
-            Node.js 22 · Baileys 7.0.2
+            {capacity ? `Node ${capacity.nodeVersion} · Baileys` : 'Node.js 22 · Baileys'}
           </p>
           <p className="text-[11px]">
-            Ref: Vortex & CUYARA-Core
+            {accounts.length} {isId ? 'akun' : 'account(s)'} · {isId ? 'Privasi default: never' : 'Receipts: never'}
           </p>
         </div>
       </aside>
@@ -397,7 +561,6 @@ export default function App() {
 
       {/* Main Content Area */}
       <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
-        {/* Clean Single-Row Top Header */}
         <header className="sticky top-0 z-20 lg-nav-glass border-b px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <button
@@ -422,7 +585,6 @@ export default function App() {
                   language: prev.language === 'id' ? 'en' : 'id',
                 }))
               }
-              aria-label={isId ? 'Ganti bahasa ke English' : 'Switch language to Indonesian'}
               className="h-9 px-3 rounded-xl text-xs font-semibold text-[var(--md-on-surface-variant)] hover:bg-[var(--md-secondary-container)] hover:text-[var(--md-on-surface)] transition-colors cursor-pointer"
             >
               {state.language.toUpperCase()}
@@ -436,15 +598,7 @@ export default function App() {
                   themeMode: prev.themeMode === 'light' ? 'dark' : 'light',
                 }))
               }
-              aria-label={
-                state.themeMode === 'light'
-                  ? isId
-                    ? 'Aktifkan mode gelap'
-                    : 'Enable dark mode'
-                  : isId
-                    ? 'Aktifkan mode terang'
-                    : 'Enable light mode'
-              }
+              aria-label={state.themeMode === 'light' ? 'Dark mode' : 'Light mode'}
               className="h-9 w-9 inline-flex items-center justify-center rounded-xl text-[var(--md-on-surface-variant)] hover:bg-[var(--md-secondary-container)] hover:text-[var(--md-on-surface)] transition-colors cursor-pointer"
             >
               {state.themeMode === 'light' ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
@@ -459,28 +613,48 @@ export default function App() {
               config={state.config}
               serviceRunning={serviceRunning}
               uptimeSeconds={uptimeSeconds}
-              sessionLinked={state.sessionLinked}
+              sessionLinked={sessionLinked}
               enabledPlugins={state.enabledPlugins}
-              onStartService={handleStartService}
-              onStopService={handleStopService}
-              onRestartService={handleRestartService}
+              onStartService={() => void handleStartService()}
+              onStopService={() => void handleStopService()}
+              onRestartService={() => void handleRestartService()}
               onNavigate={selectRoute}
               onExportAndroid={handleExportAndroid}
               exporting={exporting}
             />
           )}
 
+          {route === 'accounts' && (
+            <AccountsView
+              language={state.language}
+              accounts={accounts}
+              selectedAccountId={selectedAccountId}
+              capacity={capacity}
+              onSelectAccount={setSelectedAccountId}
+              onRefresh={refreshBackendState}
+              onNavigateInbox={() => selectRoute('inbox')}
+              onNavigatePairing={() => selectRoute('pairing')}
+            />
+          )}
+
+          {route === 'inbox' && (
+            <StudioInboxView
+              language={state.language}
+              accounts={accounts}
+              selectedAccountId={selectedAccountId}
+              onSelectAccount={setSelectedAccountId}
+              liveMessageTick={liveMessageTick}
+            />
+          )}
+
           {route === 'pairing' && (
             <PairingSessionView
               language={state.language}
-              config={state.config}
-              sessionLinked={state.sessionLinked}
-              onUpdateOwnerNumber={(phone) => updateConfig({ ownerNumber: phone })}
-              onSetSessionLinked={(linked, reason) => {
-                setState((prev) => ({ ...prev, sessionLinked: linked }));
-                appendLog('WA', reason);
-              }}
-              onLog={(level, msg) => appendLog(level, msg)}
+              accounts={accounts}
+              selectedAccountId={selectedAccountId}
+              onSelectAccount={setSelectedAccountId}
+              onRefresh={refreshBackendState}
+              onNavigateAccounts={() => selectRoute('accounts')}
             />
           )}
 
@@ -490,7 +664,7 @@ export default function App() {
               config={state.config}
               enabledPlugins={state.enabledPlugins}
               stickerBinds={state.stickerBinds}
-              onLog={(level, msg) => appendLog(level, msg)}
+              onLog={(level, msg) => appendLocalLog(level, msg)}
             />
           )}
 
@@ -503,7 +677,9 @@ export default function App() {
               onTogglePlugin={(pluginId) => {
                 setState((prev) => {
                   const nextVal = !(prev.enabledPlugins[pluginId] ?? true);
-                  appendLog('INFO', `Plugin "${pluginId}" ${nextVal ? 'enabled' : 'disabled'}.`);
+                  if (selectedAccount) {
+                    void vortexApi.setPluginEnabled(selectedAccount.id, pluginId, nextVal).catch(() => undefined);
+                  }
                   return {
                     ...prev,
                     enabledPlugins: { ...prev.enabledPlugins, [pluginId]: nextVal },
@@ -514,13 +690,12 @@ export default function App() {
               onAddStickerBind={(label, command) => {
                 const next: StickerCommandBinding = {
                   id: `sb-${Date.now()}`,
-                  stickerHash: `sha256:${Math.random().toString(16).slice(2, 8)}...${Math.random().toString(16).slice(2, 6)}`,
+                  stickerHash: 'pending-upload',
                   label,
                   command,
                   createdAt: new Date().toISOString().slice(0, 10),
                 };
                 setState((prev) => ({ ...prev, stickerBinds: [next, ...prev.stickerBinds] }));
-                appendLog('INFO', `Bound sticker "${label}" -> ${state.config.prefix}${command}`);
               }}
               onRemoveStickerBind={(id) => {
                 setState((prev) => ({
@@ -536,7 +711,7 @@ export default function App() {
               language={state.language}
               config={state.config}
               onUpdateConfig={updateConfig}
-              onLog={(level, msg) => appendLog(level, msg)}
+              onLog={(level, msg) => appendLocalLog(level, msg)}
             />
           )}
 
@@ -548,7 +723,7 @@ export default function App() {
               stickerBinds={state.stickerBinds}
               onExportAndroid={handleExportAndroid}
               exporting={exporting}
-              onLog={(level, msg) => appendLog(level, msg)}
+              onLog={(level, msg) => appendLocalLog(level, msg)}
             />
           )}
 
@@ -556,7 +731,10 @@ export default function App() {
             <LogsView
               language={state.language}
               logs={logs}
-              onClearLogs={() => setLogs([])}
+              onClearLogs={() => {
+                void vortexApi.clearLogs().catch(() => undefined);
+                setLogs([]);
+              }}
             />
           )}
 
@@ -576,8 +754,7 @@ export default function App() {
               onImportBackup={handleImportBackup}
               onResetDefaults={() => {
                 window.localStorage.removeItem(STORAGE_KEY);
-                setState(loadInitialState());
-                appendLog('WARN', 'Configuration reset to default Vortex Core values.');
+                setState(loadInitialPrefs());
               }}
             />
           )}

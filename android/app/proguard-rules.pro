@@ -1,0 +1,3 @@
+-keep class com.caoccao.javet.** { *; }
+-keep class com.vortex.core.** { *; }
+-dontwarn com.caoccao.javet.**

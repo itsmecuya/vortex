@@ -68,6 +68,8 @@ export type ThemeMode = 'light' | 'dark';
 
 export type NavRoute =
   | 'dashboard'
+  | 'accounts'
+  | 'inbox'
   | 'pairing'
   | 'ai'
   | 'plugins'

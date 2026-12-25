@@ -1,121 +1,697 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
-import fs from 'fs';
-import path from 'path';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
 import JSZip from 'jszip';
 import { GoogleGenAI } from '@google/genai';
-import { fileURLToPath } from 'url';
+import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
 import {
-  ANDROID_BUNDLE_META,
-  buildAndroidProjectFiles,
-} from './src/core/androidBundle.ts';
-import { VORTEX_PLUGINS } from './src/core/vortexCatalog.ts';
-import {
-  buildVortexExportConfig,
-  type BuildVortexExportConfigInput,
-} from './src/utils/vortexCore.ts';
+  DEFAULT_ACCOUNT_CONFIG,
+  MultiAccountManager,
+  resolveSafeSubpath,
+  sanitizeAccountId,
+  sanitizeErrorMessage,
+  timingSafeTokenEqual,
+  type LogLevel,
+  type ReadReceiptPolicy,
+} from './bot-core/index.ts';
+import { ANDROID_BUNDLE_META } from './src/core/androidBundle.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
+const DATA_DIR = path.resolve(process.env.VORTEX_DATA_DIR || path.join(__dirname, 'data'));
+const ANDROID_DIR = path.resolve(__dirname, 'android');
+const API_TOKEN = process.env.VORTEX_API_TOKEN?.trim() || '';
+
+const readReceiptPolicySchema = z.enum(['never', 'manual', 'auto_commands', 'auto_all']);
+
+const accountConfigPatchSchema = z
+  .object({
+    botName: z.string().trim().min(1).max(40).optional(),
+    ownerName: z.string().trim().min(1).max(40).optional(),
+    ownerNumber: z.string().max(24).optional(),
+    prefix: z.string().trim().min(1).max(4).optional(),
+    mode: z.enum(['private', 'public']).optional(),
+    aiName: z.string().trim().min(1).max(32).optional(),
+    aiGroupMode: z.enum(['off', 'private', 'group']).optional(),
+    stickerPack: z.string().trim().min(1).max(60).optional(),
+    stickerAuthor: z.string().trim().min(1).max(60).optional(),
+    autoSaveViewOnce: z.boolean().optional(),
+    antiDeleteMode: z.enum(['off', 'private', 'chat']).optional(),
+    antiEditEnabled: z.boolean().optional(),
+    autoReadStatus: z.boolean().optional(),
+    autoLikeStatus: z.boolean().optional(),
+    antiCallEnabled: z.boolean().optional(),
+    reactionCommands: z.boolean().optional(),
+    readReceiptPolicy: readReceiptPolicySchema.optional(),
+    readReceiptsPrivacySync: z.enum(['default', 'all', 'none']).optional(),
+    maxMb: z.number().int().min(1).max(200).optional(),
+    maxSongMinutes: z.number().int().min(1).max(60).optional(),
+    ttsLang: z.string().trim().min(2).max(10).optional(),
+    timezone: z.string().trim().min(2).max(60).optional(),
+    warnLimit: z.number().int().min(1).max(20).optional(),
+    sudoNumbers: z.array(z.string().max(24)).max(50).optional(),
+    blockedCommands: z.array(z.string().max(40)).max(100).optional(),
+    startupMessage: z.boolean().optional(),
+    saveEmojis: z.array(z.string().max(8)).max(10).optional(),
+    maxMediaCacheMb: z.number().int().min(20).max(5000).optional(),
+  })
+  .strict();
+
+function requireApiToken(req: Request, res: Response, next: NextFunction): void {
+  if (!API_TOKEN) {
+    next();
+    return;
+  }
+  const authHeader = req.headers.authorization || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const headerToken = typeof req.headers['x-vortex-token'] === 'string' ? req.headers['x-vortex-token'].trim() : '';
+  const queryToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+  const supplied = bearer || headerToken || queryToken;
+  if (!supplied || !timingSafeTokenEqual(supplied, API_TOKEN)) {
+    res.status(401).json({ error: 'Unauthorized: valid Vortex API token required.' });
+    return;
+  }
+  next();
+}
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
-    return null;
-  }
+  if (!apiKey) return null;
   return new GoogleGenAI({
     apiKey,
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
 }
 
-function buildRiriSystemPrompt(botName: string, aiName: string, prefix: string, mode: string, language: string): string {
-  const catalogSummary = VORTEX_PLUGINS.map(
-    (p) => `- ${p.titleEn} (${p.file}): ${p.commands.map((c) => `${prefix}${c.name}`).join(', ')}`
-  ).join('\n');
+function walkDirFiles(baseDir: string, currentDir = baseDir): string[] {
+  if (!fs.existsSync(currentDir)) return [];
+  const entries = fs.readdirSync(currentDir, { withFileTypes: true });
+  const results: string[] = [];
+  for (const entry of entries) {
+    if (entry.name === 'build' || entry.name === '.gradle' || entry.name === 'node_modules') continue;
+    const full = path.join(currentDir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...walkDirFiles(baseDir, full));
+    } else if (entry.isFile()) {
+      results.push(path.relative(baseDir, full).replace(/\\/g, '/'));
+    }
+  }
+  return results.sort();
+}
 
-  const langHint =
-    language === 'en'
-      ? 'Respond clearly and concisely in English.'
-      : 'Respond clearly and concisely in natural Indonesian (Bahasa Indonesia).';
+function detectLanguage(relPath: string): string {
+  if (relPath.endsWith('.kt') || relPath.endsWith('.kts')) return 'kotlin';
+  if (relPath.endsWith('.xml')) return 'xml';
+  if (relPath.endsWith('.json')) return 'json';
+  if (relPath.endsWith('.mjs') || relPath.endsWith('.js')) return 'javascript';
+  if (relPath.endsWith('.sh')) return 'bash';
+  if (relPath.endsWith('.properties') || relPath.endsWith('.toml')) return 'ini';
+  return 'text';
+}
 
-  return [
-    `You are ${aiName}, the built-in AI assistant inside ${botName} (Vortex Core Android).`,
-    `Architecture: Standalone Android 16 (API 36), arm64-v8a, embedded Node.js 22 runtime, @whiskeysockets/baileys 7.0.2, FFmpeg + FFprobe + ImageMagick, Android Foreground Service (dataSync).`,
-    `Current mode: ${mode}. Active command prefix: "${prefix}".`,
-    `Imported Vortex plugins and commands:\n${catalogSummary}`,
-    `When users test a command (like ${prefix}menu, ${prefix}s, ${prefix}s+a, ${prefix}play, ${prefix}vv, ${prefix}antidelete, ${prefix}alive, ${prefix}remind), explain what Vortex executes locally via Baileys 7.0.2 / FFmpeg / ImageMagick and produce a crisp WhatsApp-style bot reply preview.`,
-    `Keep replies focused, friendly, and concise (under 180 words unless asked for details).`,
-    langHint,
-  ].join('\n\n');
+function detectCategory(relPath: string): string {
+  if (relPath.endsWith('.kt')) return 'kotlin';
+  if (relPath.includes('gradle') || relPath.endsWith('.toml') || relPath.endsWith('.properties')) return 'gradle';
+  if (relPath.includes('res/') || relPath.endsWith('AndroidManifest.xml')) return 'manifest';
+  if (relPath.includes('assets/')) return 'runtime';
+  return 'config';
 }
 
 async function createApp() {
   const app = express();
+  app.disable('x-powered-by');
   app.use(express.json({ limit: '1mb' }));
 
+  const manager = new MultiAccountManager(DATA_DIR);
+  manager.logger.info(
+    'Server',
+    `Vortex Core booted on Node ${process.version} (data dir initialized, API auth: ${API_TOKEN ? 'enabled' : 'local-open'}).`
+  );
+
+  // Public health endpoint (non-sensitive summary)
   app.get('/api/health', (_req: Request, res: Response) => {
+    const caps = manager.getCapabilities();
     res.json({
       ok: true,
-      service: 'vortex-core-studio',
+      service: 'vortex-core-runtime',
       node: process.version,
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      authRequired: Boolean(API_TOKEN),
+      geminiConfigured: caps.geminiAvailable,
+      binaries: {
+        ffmpeg: Boolean(caps.ffmpeg),
+        ffprobe: Boolean(caps.ffprobe),
+        magick: Boolean(caps.magick),
+        ytDlp: Boolean(caps.ytDlp),
+      },
+      db: manager.db.getDatabaseStats(),
     });
   });
 
-  app.get('/api/android/manifest', (_req: Request, res: Response) => {
-    const files = buildAndroidProjectFiles().map((file) => ({
-      path: file.path,
-      language: file.language,
-      category: file.category,
-      summaryId: file.summaryId,
-      summaryEn: file.summaryEn,
-      sizeBytes: Buffer.byteLength(file.content, 'utf8'),
-    }));
+  // Protected API routes
+  const api = express.Router();
+  api.use(requireApiToken);
+
+  api.get('/system/status', (_req: Request, res: Response) => {
+    const caps = manager.getCapabilities();
     res.json({
-      meta: ANDROID_BUNDLE_META,
+      capacity: manager.getCapacity(),
+      capabilities: {
+        ffmpeg: Boolean(caps.ffmpeg),
+        ffprobe: Boolean(caps.ffprobe),
+        magick: Boolean(caps.magick),
+        ytDlp: Boolean(caps.ytDlp),
+        geminiAvailable: caps.geminiAvailable,
+      },
+      db: manager.db.getDatabaseStats(),
+      pluginCount: manager.plugins.getPlugins().length,
+      commandCount: manager.plugins.getUniqueCommands().length,
+      androidProjectPresent: fs.existsSync(path.join(ANDROID_DIR, 'app', 'build.gradle.kts')),
+      workflowPresent: fs.existsSync(path.join(__dirname, '.github', 'workflows', 'build-apk.yml')),
+    });
+  });
+
+  // Server-Sent Events stream for real-time account snapshots, messages, and redacted logs
+  api.get('/events', (req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const sendEvent = (type: string, data: unknown) => {
+      res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    sendEvent('connected', { ts: Date.now() });
+
+    const unsubscribe = manager.subscribe((ev) => {
+      sendEvent(ev.type, ev.data);
+    });
+
+    const keepAlive = setInterval(() => {
+      res.write(': ping\n\n');
+    }, 25_000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      unsubscribe();
+    });
+  });
+
+  // --- Accounts CRUD & Lifecycle ---
+
+  api.get('/accounts', (_req: Request, res: Response) => {
+    res.json({
+      capacity: manager.getCapacity(),
+      accounts: manager.listAccountsWithRuntime(),
+    });
+  });
+
+  api.post('/accounts', (req: Request, res: Response) => {
+    const schema = z.object({
+      id: z.string().max(48).optional(),
+      label: z.string().trim().min(1).max(64),
+      config: accountConfigPatchSchema.optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid account payload.' });
+      return;
+    }
+    try {
+      const account = manager.createAccount({
+        id: parsed.data.id,
+        label: parsed.data.label,
+        config: parsed.data.config,
+      });
+      res.status(201).json({ account, runtime: manager.getRuntime(account.id)?.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id', (req: Request, res: Response) => {
+    let accountId: string;
+    try {
+      accountId = sanitizeAccountId(String(req.params.id));
+    } catch {
+      res.status(400).json({ error: 'Invalid account ID.' });
+      return;
+    }
+    const account = manager.db.getAccount(accountId);
+    if (!account) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+    res.json({
+      account,
+      runtime: manager.getRuntime(accountId)?.getSnapshot(),
+      readReceiptStatus: manager.inbox.getReadReceiptStatus(accountId),
+      mediaUsage: manager.db.getMediaStorageUsage(accountId),
+    });
+  });
+
+  api.patch('/accounts/:id', (req: Request, res: Response) => {
+    let accountId: string;
+    try {
+      accountId = sanitizeAccountId(String(req.params.id));
+    } catch {
+      res.status(400).json({ error: 'Invalid account ID.' });
+      return;
+    }
+    const schema = z.object({
+      label: z.string().trim().min(1).max(64).optional(),
+      enabled: z.boolean().optional(),
+      config: accountConfigPatchSchema.optional(),
+      pluginStates: z.record(z.string(), z.boolean()).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid update payload.' });
+      return;
+    }
+    const updated = manager.updateAccount(accountId, parsed.data);
+    if (!updated) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+    res.json({ account: updated, readReceiptStatus: manager.inbox.getReadReceiptStatus(accountId) });
+  });
+
+  api.delete('/accounts/:id', async (req: Request, res: Response) => {
+    let accountId: string;
+    try {
+      accountId = sanitizeAccountId(String(req.params.id));
+    } catch {
+      res.status(400).json({ error: 'Invalid account ID.' });
+      return;
+    }
+    const ok = await manager.deleteAccount(accountId);
+    if (!ok) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+    res.json({ ok: true, accountId });
+  });
+
+  api.post('/accounts/:id/start', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const reset = Boolean((req.body as { resetCrashLock?: boolean } | undefined)?.resetCrashLock);
+      const runtime = await manager.startAccount(accountId, reset);
+      res.json({ runtime });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/stop', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const runtime = await manager.stopAccount(accountId);
+      res.json({ runtime });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/restart', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const runtime = await manager.restartAccount(accountId);
+      res.json({ runtime });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/logout', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const runtime = await manager.logoutAccount(accountId);
+      res.json({ runtime });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/pairing-code', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const phone = typeof (req.body as { phoneNumber?: unknown })?.phoneNumber === 'string'
+        ? (req.body as { phoneNumber: string }).phoneNumber
+        : '';
+      const rt = manager.getRuntime(accountId);
+      if (!rt) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const code = await rt.requestPairingCode(phone);
+      res.json({ pairingCode: code, runtime: rt.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.put('/accounts/:id/read-receipt-policy', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const schema = z.object({
+        policy: readReceiptPolicySchema,
+        privacySync: z.enum(['default', 'all', 'none']).optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid read receipt policy.' });
+        return;
+      }
+      const updated = manager.updateAccount(accountId, {
+        config: {
+          readReceiptPolicy: parsed.data.policy as ReadReceiptPolicy,
+          ...(parsed.data.privacySync ? { readReceiptsPrivacySync: parsed.data.privacySync } : {}),
+        },
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      if (parsed.data.privacySync && parsed.data.privacySync !== 'default') {
+        const rt = manager.getRuntime(accountId);
+        await rt?.syncReadReceiptsPrivacy(parsed.data.privacySync).catch(() => undefined);
+      }
+      res.json({
+        account: updated,
+        readReceiptStatus: manager.inbox.getReadReceiptStatus(accountId),
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.put('/accounts/:id/gemini-key', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const keyRaw = (req.body as { apiKey?: string | null })?.apiKey;
+      const value = typeof keyRaw === 'string' && keyRaw.trim() ? keyRaw.trim() : null;
+      manager.db.setAccountGeminiKey(accountId, value);
+      manager.logger.security(
+        'SecretVault',
+        value ? 'Stored encrypted per-account Gemini API key.' : 'Cleared per-account Gemini API key.',
+        accountId
+      );
+      res.json({ ok: true, hasCustomGeminiKey: Boolean(value) });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  // --- Plugins & Sticker Bindings ---
+
+  api.get('/accounts/:id/plugins', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const account = manager.db.getAccount(accountId);
+      if (!account) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const caps = {
+        ...manager.getCapabilities(),
+        geminiAvailable: Boolean(account.hasCustomGeminiKey || process.env.GEMINI_API_KEY?.trim()),
+      };
+      res.json({
+        plugins: manager.plugins.getPluginSummaries(account.pluginStates, caps),
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.put('/accounts/:id/plugins/:pluginId', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const pluginId = String(req.params.pluginId).trim();
+      const enabled = Boolean((req.body as { enabled?: boolean })?.enabled);
+      const account = manager.db.getAccount(accountId);
+      if (!account) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const updated = manager.updateAccount(accountId, {
+        pluginStates: { [pluginId]: enabled },
+      });
+      res.json({ ok: true, pluginId, enabled, pluginStates: updated?.pluginStates });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/sticker-binds', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      res.json({ binds: manager.db.listStickerBindings(accountId) });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.delete('/accounts/:id/sticker-binds/:bindId', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const ok = manager.db.deleteStickerBinding(accountId, String(req.params.bindId));
+      res.json({ ok });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  // --- Studio Inbox (strictly local read; explicit send & explicit mark-read) ---
+
+  api.get('/accounts/:id/chats', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const filterRaw = typeof req.query.filter === 'string' ? req.query.filter.toUpperCase() : 'ALL';
+      const filter = ['ALL', 'PRIVATE', 'GROUP', 'UNREAD'].includes(filterRaw)
+        ? (filterRaw as 'ALL' | 'PRIVATE' | 'GROUP' | 'UNREAD')
+        : 'ALL';
+      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+      const limit = Number(req.query.limit || 50);
+      const offset = Number(req.query.offset || 0);
+      const result = manager.inbox.listConversations(accountId, { search, filter, limit, offset });
+      if (!result) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/chats/:chatId/messages', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const chatId = decodeURIComponent(String(req.params.chatId));
+      const limit = Number(req.query.limit || 60);
+      const offset = Number(req.query.offset || 0);
+      const markViewedLocally = req.query.markViewed !== 'false';
+      const result = manager.inbox.getMessages(accountId, chatId, {
+        limit,
+        offset,
+        markViewedLocally,
+      });
+      if (!result) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.delete('/accounts/:id/chats/:chatId', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const chatId = decodeURIComponent(String(req.params.chatId));
+      const ok = manager.inbox.deleteConversation(accountId, chatId);
+      res.json({ ok });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/chats/:chatId/send', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const chatId = decodeURIComponent(String(req.params.chatId));
+      const text = typeof (req.body as { text?: unknown })?.text === 'string'
+        ? (req.body as { text: string }).text.trim()
+        : '';
+      if (!text || text.length > 4000) {
+        res.status(400).json({ error: 'Message text is required (1-4000 characters).' });
+        return;
+      }
+      const rt = manager.getRuntime(accountId);
+      if (!rt) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const message = await rt.sendText(chatId, text);
+      res.status(201).json({ message });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/chats/:chatId/mark-read', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const chatId = decodeURIComponent(String(req.params.chatId));
+      const messageIds = Array.isArray((req.body as { messageIds?: unknown })?.messageIds)
+        ? (req.body as { messageIds: string[] }).messageIds.filter((x) => typeof x === 'string')
+        : undefined;
+      const rt = manager.getRuntime(accountId);
+      if (!rt) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const result = await rt.markChatReadOnWhatsApp(chatId, messageIds);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/media/:mediaId', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const mediaId = String(req.params.mediaId);
+      const resolved = manager.inbox.resolveMediaFile(accountId, mediaId);
+      if (!resolved) {
+        res.status(404).json({ error: 'Media item not found.' });
+        return;
+      }
+      res.setHeader('Content-Type', resolved.media.mimeType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.sendFile(resolved.absPath);
+    } catch {
+      res.status(404).json({ error: 'Media item not accessible.' });
+    }
+  });
+
+  // --- Redacted Logs ---
+
+  api.get('/logs', (req: Request, res: Response) => {
+    const accountId = typeof req.query.accountId === 'string' && req.query.accountId ? req.query.accountId : undefined;
+    const levelRaw = typeof req.query.level === 'string' && req.query.level !== 'ALL' ? req.query.level : undefined;
+    const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+    const limit = Number(req.query.limit || 200);
+    res.json({
+      logs: manager.logger.getEntries({
+        accountId,
+        level: levelRaw as LogLevel | undefined,
+        search,
+        limit,
+      }),
+    });
+  });
+
+  api.delete('/logs', (req: Request, res: Response) => {
+    const accountId = typeof req.query.accountId === 'string' && req.query.accountId ? req.query.accountId : undefined;
+    manager.logger.clear(accountId);
+    res.json({ ok: true });
+  });
+
+  // --- Real Android Project Inspection & Export ---
+
+  api.get('/android/manifest', (_req: Request, res: Response) => {
+    const relFiles = walkDirFiles(ANDROID_DIR);
+    const files = relFiles.map((rel) => {
+      const abs = resolveSafeSubpath(ANDROID_DIR, rel);
+      const stat = fs.statSync(abs);
+      return {
+        path: `android/${rel}`,
+        language: detectLanguage(rel),
+        category: detectCategory(rel),
+        summaryId: `File project Android real: ${rel}`,
+        summaryEn: `Real Android project file: ${rel}`,
+        sizeBytes: stat.size,
+      };
+    });
+    res.json({
+      meta: {
+        ...ANDROID_BUNDLE_META,
+        realProjectOnDisk: files.length > 0,
+        fileCount: files.length,
+      },
       files,
     });
   });
 
-  app.get('/api/android/file', (req: Request, res: Response) => {
-    const requestedPath = typeof req.query.path === 'string' ? req.query.path : '';
-    const match = buildAndroidProjectFiles().find((f) => f.path === requestedPath);
-    if (!match) {
-      res.status(404).json({ error: 'File not found in Android bundle allowlist' });
+  api.get('/android/file', (req: Request, res: Response) => {
+    const requested = typeof req.query.path === 'string' ? req.query.path : '';
+    const rel = requested.startsWith('android/') ? requested.slice('android/'.length) : requested;
+    if (!rel) {
+      res.status(400).json({ error: 'File path query parameter is required.' });
       return;
     }
-    res.json(match);
+    try {
+      const abs = resolveSafeSubpath(ANDROID_DIR, rel);
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+        res.status(404).json({ error: 'Android project file not found.' });
+        return;
+      }
+      const content = fs.readFileSync(abs, 'utf8');
+      res.json({
+        path: `android/${rel}`,
+        language: detectLanguage(rel),
+        category: detectCategory(rel),
+        summaryId: `File project Android real: ${rel}`,
+        summaryEn: `Real Android project file: ${rel}`,
+        content,
+      });
+    } catch {
+      res.status(400).json({ error: 'Invalid Android project path.' });
+    }
   });
 
-  const sendAndroidZip = async (
-    res: Response,
-    exportInput: Omit<BuildVortexExportConfigInput, 'plugins' | 'meta'>
-  ) => {
+  api.post('/android/export', async (req: Request, res: Response) => {
     try {
       const zip = new JSZip();
-      const files = buildAndroidProjectFiles();
-      for (const file of files) {
-        zip.file(file.path, file.content);
+      const relFiles = walkDirFiles(ANDROID_DIR);
+      for (const rel of relFiles) {
+        const abs = resolveSafeSubpath(ANDROID_DIR, rel);
+        zip.file(`android/${rel}`, fs.readFileSync(abs));
       }
 
-      const generatedConfig = buildVortexExportConfig({
-        ...exportInput,
-        plugins: VORTEX_PLUGINS,
-        meta: {
-          nodeVersion: ANDROID_BUNDLE_META.nodeVersion,
-          baileysVersion: ANDROID_BUNDLE_META.baileysVersion,
-          targetSdk: ANDROID_BUNDLE_META.targetSdk,
-          abi: ANDROID_BUNDLE_META.abi,
-        },
-      });
+      const workflowPath = path.join(__dirname, '.github', 'workflows', 'build-apk.yml');
+      if (fs.existsSync(workflowPath)) {
+        zip.file('.github/workflows/build-apk.yml', fs.readFileSync(workflowPath));
+      }
 
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        config?: Record<string, unknown>;
+        enabledPlugins?: Record<string, boolean>;
+      };
+      const exportConfig = {
+        ...DEFAULT_ACCOUNT_CONFIG,
+        ...(body.config ?? {}),
+        pluginStates: body.enabledPlugins ?? {},
+        exportedAt: new Date().toISOString(),
+        note: 'No secrets, API keys, or WhatsApp session credentials are included in this archive.',
+      };
       zip.file(
         'android/app/src/main/assets/bot-runtime/vortex.config.json',
-        JSON.stringify(generatedConfig, null, 2)
+        JSON.stringify(exportConfig, null, 2)
       );
 
       const buffer = await zip.generateAsync({
@@ -125,77 +701,27 @@ async function createApp() {
       });
 
       res.setHeader('Content-Type', 'application/zip');
-      res.setHeader(
-        'Content-Disposition',
-        'attachment; filename="vortex-core-android16-arm64.zip"'
-      );
+      res.setHeader('Content-Disposition', 'attachment; filename="vortex-android-project.zip"');
       res.send(buffer);
     } catch (err) {
-      console.error('Export zip failed:', err);
-      res.status(500).json({ error: 'Failed to generate Android project archive.' });
+      res.status(500).json({ error: sanitizeErrorMessage(err) });
     }
-  };
-
-  app.post('/api/android/export', async (req: Request, res: Response) => {
-    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
-      config?: Record<string, unknown>;
-      enabledPlugins?: Record<string, boolean>;
-      stickerBinds?: Array<{
-        id: string;
-        stickerHash: string;
-        label: string;
-        command: string;
-        createdAt: string;
-      }>;
-    };
-
-    const safeEnabled: Record<string, boolean> = {};
-    if (body.enabledPlugins && typeof body.enabledPlugins === 'object') {
-      for (const [k, v] of Object.entries(body.enabledPlugins)) {
-        if (typeof v === 'boolean') safeEnabled[k] = v;
-      }
-    }
-
-    await sendAndroidZip(res, {
-      config: (body.config && typeof body.config === 'object' ? body.config : {}) as Record<string, never>,
-      enabledPlugins: safeEnabled,
-      stickerBinds: Array.isArray(body.stickerBinds) ? body.stickerBinds : [],
-    });
   });
 
-  app.get('/api/android/export', async (req: Request, res: Response) => {
-    await sendAndroidZip(res, {
-      config: {
-        botName: typeof req.query.botName === 'string' ? req.query.botName : 'Vortex',
-        prefix: typeof req.query.prefix === 'string' ? req.query.prefix : '.',
-        mode: req.query.mode === 'public' ? 'public' : 'private',
-        ownerNumber: typeof req.query.ownerNumber === 'string' ? req.query.ownerNumber : '',
-        aiName: typeof req.query.aiName === 'string' ? req.query.aiName : 'Riri',
-        stickerPack: typeof req.query.stickerPack === 'string' ? req.query.stickerPack : 'Vortex Core',
-        stickerAuthor:
-          typeof req.query.stickerAuthor === 'string' ? req.query.stickerAuthor : 'Vortex Android',
-      },
-    });
-  });
+  // --- Optional Gemini AI Test Endpoint (explicitly optional) ---
 
-  app.post('/api/ai/chat', async (req: Request, res: Response) => {
-    const { message, botName, aiName, prefix, mode, language, history } = (req.body || {}) as {
+  api.post('/ai/chat', async (req: Request, res: Response) => {
+    const { message, aiName, botName, prefix, mode, language } = (req.body || {}) as {
       message?: string;
-      botName?: string;
       aiName?: string;
+      botName?: string;
       prefix?: string;
       mode?: string;
       language?: string;
-      history?: Array<{ role: 'user' | 'assistant'; text: string }>;
     };
-
     const trimmed = typeof message === 'string' ? message.trim() : '';
-    if (!trimmed) {
-      res.status(400).json({ error: 'Message text is required.' });
-      return;
-    }
-    if (trimmed.length > 2000) {
-      res.status(400).json({ error: 'Message is too long (max 2000 characters).' });
+    if (!trimmed || trimmed.length > 2000) {
+      res.status(400).json({ error: 'Message text is required (max 2000 characters).' });
       return;
     }
 
@@ -203,59 +729,38 @@ async function createApp() {
     if (!ai) {
       res.status(503).json({
         error:
-          'GEMINI_API_KEY is not configured in the server environment. Configure it in Settings > Secrets to chat live with Riri AI.',
+          'GEMINI_API_KEY is not configured. AI is optional — all core WhatsApp bot commands work without it.',
       });
       return;
     }
 
-    const safeBot = typeof botName === 'string' && botName.trim() ? botName.trim().slice(0, 40) : 'Vortex';
-    const safeAi = typeof aiName === 'string' && aiName.trim() ? aiName.trim().slice(0, 30) : 'Riri';
-    const safePrefix = typeof prefix === 'string' && prefix.trim() ? prefix.trim().slice(0, 3) : '.';
-    const safeMode = mode === 'public' ? 'public' : 'private';
-    const safeLang = language === 'en' ? 'en' : 'id';
-
-    const priorTurns = Array.isArray(history)
-      ? history
-          .slice(-6)
-          .filter((h) => h && (h.role === 'user' || h.role === 'assistant') && typeof h.text === 'string')
-          .map((h) => `${h.role === 'user' ? 'User' : safeAi}: ${h.text.slice(0, 500)}`)
-          .join('\n')
-      : '';
-
-    const composedInput = priorTurns
-      ? `Recent conversation:\n${priorTurns}\n\nUser: ${trimmed}`
-      : trimmed;
-
     try {
+      const safeAi = typeof aiName === 'string' && aiName.trim() ? aiName.trim().slice(0, 32) : 'Riri';
+      const safeBot = typeof botName === 'string' && botName.trim() ? botName.trim().slice(0, 32) : 'Vortex';
+      const safePrefix = typeof prefix === 'string' && prefix.trim() ? prefix.trim().slice(0, 4) : '.';
+      const safeMode = mode === 'public' ? 'public' : 'private';
+      const langHint = language === 'en' ? 'Reply concisely in English.' : 'Reply concisely in Indonesian.';
+
       const interaction = await ai.interactions.create({
         model: 'gemini-helium',
-        input: composedInput,
-        system_instruction: buildRiriSystemPrompt(safeBot, safeAi, safePrefix, safeMode, safeLang),
-        generation_config: {
-          thinking_level: 'low',
-        },
+        input: trimmed,
+        system_instruction: `You are ${safeAi}, the optional AI assistant inside ${safeBot} (prefix "${safePrefix}", mode "${safeMode}"). ${langHint}`,
+        generation_config: { thinking_level: 'low' },
         store: false,
       });
 
       const reply = interaction.output_text?.trim();
       if (!reply) {
-        res.status(502).json({ error: 'The AI model returned an empty response.' });
+        res.status(502).json({ error: 'AI returned an empty response.' });
         return;
       }
-
-      res.json({
-        reply,
-        model: 'gemini-helium',
-        aiName: safeAi,
-      });
-    } catch (err: unknown) {
-      const errMsg = err instanceof Error ? err.message : 'Unexpected AI service error.';
-      console.error('Gemini interaction error:', errMsg);
-      res.status(502).json({
-        error: `AI request failed: ${errMsg}`,
-      });
+      res.json({ reply, model: 'gemini-helium', aiName: safeAi });
+    } catch (err) {
+      res.status(502).json({ error: `AI request failed: ${sanitizeErrorMessage(err)}` });
     }
   });
+
+  app.use('/api', api);
 
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
@@ -277,12 +782,22 @@ async function createApp() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Vortex Core Studio running at http://localhost:${PORT}`);
   });
+
+  const gracefulShutdown = async (signal: string) => {
+    console.log(`Received ${signal}; shutting down Vortex runtimes cleanly...`);
+    await manager.shutdownAll();
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+
+  process.on('SIGINT', () => void gracefulShutdown('SIGINT'));
+  process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
 }
 
 createApp().catch((err) => {
-  console.error('Failed to start server:', err);
+  console.error('Failed to start server:', sanitizeErrorMessage(err));
   process.exit(1);
 });
