@@ -90,6 +90,13 @@ export interface LogEntry {
   message: string;
 }
 
+export interface AutoForwardTarget {
+  type: 'current_chat' | 'contact' | 'phone' | 'group';
+  value: string;
+  label: string;
+  phone?: string;
+}
+
 export interface AccountConfig {
   botName: string;
   ownerName: string;
@@ -132,10 +139,12 @@ export interface AccountConfig {
   autoDownloadStatusBlacklistEnabled: boolean;
   autoForwardEnabled: boolean;
   autoForwardDestinationJid: string;
+  autoForwardTargets?: AutoForwardTarget[];
   autoForwardMediaFilter: MessageKind[];
   autoForwardTextFilter: string;
   unlimitedMedia: boolean;
   antiCallEnabled: boolean;
+  autoSyncContacts?: boolean;
   reactionCommands: boolean;
   readReceiptPolicy: ReadReceiptPolicy;
   readReceiptsPrivacySync: 'default' | 'all' | 'none';
@@ -147,6 +156,7 @@ export interface AccountConfig {
   sudoNumbers: string[];
   blockedCommands: string[];
   startupMessage: boolean;
+  updateNotify?: boolean;
   saveEmojis: string[];
   maxMediaCacheMb: number;
 }
@@ -182,21 +192,23 @@ export const DEFAULT_ACCOUNT_CONFIG: AccountConfig = {
   antiEditWhitelistEnabled: false,
   antiEditBlacklistEnabled: false,
   autoReadStatus: false,
-  autoLikeStatus: true,
+  autoLikeStatus: false,
   autoLikeEmoji: '❤️',
   autoLikeWhitelistEnabled: false,
   autoLikeBlacklistEnabled: false,
-  autoDownloadStatus: false,
+  autoDownloadStatus: true,
   autoDownloadStatusPhoto: true,
   autoDownloadStatusVideo: true,
   autoDownloadStatusWhitelistEnabled: false,
   autoDownloadStatusBlacklistEnabled: false,
   autoForwardEnabled: false,
   autoForwardDestinationJid: '',
+  autoForwardTargets: [],
   autoForwardMediaFilter: [],
   autoForwardTextFilter: '',
   unlimitedMedia: true,
   antiCallEnabled: false,
+  autoSyncContacts: true,
   reactionCommands: true,
   readReceiptPolicy: 'never',
   readReceiptsPrivacySync: 'default',
@@ -207,7 +219,8 @@ export const DEFAULT_ACCOUNT_CONFIG: AccountConfig = {
   warnLimit: 3,
   sudoNumbers: [],
   blockedCommands: [],
-  startupMessage: false,
+  startupMessage: true,
+  updateNotify: true,
   saveEmojis: ['💾'],
   maxMediaCacheMb: 250,
 };
@@ -325,6 +338,8 @@ export interface StoredMedia {
   createdAt: number;
 }
 
+export type AvatarStatus = 'available' | 'unavailable' | 'restricted' | 'unknown';
+
 export interface StoredMessage {
   id: string;
   accountId: string;
@@ -332,7 +347,13 @@ export interface StoredMessage {
   waMessageId: string;
   senderJid: string;
   senderName: string;
+  senderPhone?: string | null;
+  senderContactName?: string | null;
+  senderProfileName?: string | null;
+  senderIsSaved?: boolean;
+  senderDisplayLabel?: string;
   fromMe: boolean;
+  isAutomated?: boolean;
   isGroup: boolean;
   kind: MessageKind;
   text: string;
@@ -351,18 +372,99 @@ export interface StoredMessage {
   participantJid: string | null;
 }
 
+export interface ConversationCounts {
+  all: number;
+  private: number;
+  group: number;
+  unread: number;
+  unreplied: number;
+}
+
 export interface ConversationSummary {
   accountId: string;
   chatId: string;
   chatType: 'PRIVATE' | 'GROUP' | 'UNSAVED' | 'BROADCAST';
   displayName: string;
+  phoneNumber?: string | null;
+  contactName?: string | null;
+  profileName?: string | null;
+  isSavedContact?: boolean;
+  avatarUrl?: string | null;
+  avatarStatus?: AvatarStatus;
+  displayLabel?: string;
   lastMessageText: string;
   lastMessageKind: MessageKind;
   lastMessageFromMe: boolean;
   lastMessageAt: number;
+  lastIncomingAt?: number | null;
+  lastOutgoingReplyAt?: number | null;
+  isUnreplied?: boolean;
   messageCount: number;
   unreadInInboxCount: number;
   pendingReceiptCount: number;
+}
+
+export interface GroupListItem {
+  accountId: string;
+  groupJid: string;
+  displayName: string;
+  messageCount: number;
+  lastMessageAt: number;
+  avatarUrl: string | null;
+  avatarStatus: AvatarStatus;
+}
+
+export interface ContactListItem extends ContactRecord {
+  displayLabel: string;
+  avatarUrl: string | null;
+  avatarStatus: AvatarStatus;
+  lastMessageAt: number | null;
+}
+
+export interface ContactListCounts {
+  all: number;
+  saved: number;
+  unsaved: number;
+  recent: number;
+}
+
+export type MediaLibraryCategory =
+  | 'all'
+  | 'image'
+  | 'video'
+  | 'audio'
+  | 'document'
+  | 'private'
+  | 'group'
+  | 'status';
+
+export interface MediaLibraryItem {
+  id: string;
+  source: 'message' | 'status';
+  accountId: string;
+  messageId: string | null;
+  chatId: string | null;
+  chatType: 'PRIVATE' | 'GROUP' | 'UNSAVED' | 'BROADCAST' | 'STATUS';
+  sourceLabel: string;
+  senderLabel: string;
+  kind: MessageKind;
+  mimeType: string;
+  fileName: string;
+  sizeBytes: number;
+  available: boolean;
+  caption: string | null;
+  createdAt: number;
+}
+
+export interface MediaLibraryCounts {
+  all: number;
+  image: number;
+  video: number;
+  audio: number;
+  document: number;
+  private: number;
+  group: number;
+  status: number;
 }
 
 export interface StudioReadReceiptStatus {
@@ -421,6 +523,7 @@ export interface PluginCommandContext {
   senderDigits: string;
   senderName: string;
   isGroup: boolean;
+  isDeveloper?: boolean;
   isOwner: boolean;
   isSudo: boolean;
   isFromMe: boolean;
@@ -526,6 +629,7 @@ export interface VortexPlugin {
     senderDigits: string;
     senderName: string;
     isGroup: boolean;
+    isDeveloper?: boolean;
     isOwner: boolean;
     isSudo: boolean;
     isFromMe: boolean;

@@ -77,6 +77,8 @@ import { SettingsView } from './components/SettingsView';
 import { FeatureParityView } from './components/FeatureParityView';
 import { AutomationStudioView } from './components/AutomationStudioView';
 import { AutomationCenterView } from './components/AutomationCenterView';
+import { ContactsGridView } from './components/ContactsGridView';
+import { MediaLibraryView } from './components/MediaLibraryView';
 import { PersonalVaultView } from './components/PersonalVaultView';
 import { AboutView } from './components/AboutView';
 import { WaAgentLogo } from './components/WaAgentLogo';
@@ -134,6 +136,7 @@ export default function App() {
   const [explorerTab, setExplorerTab] = useState<'plugins' | 'parity'>('plugins');
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [liveMessageTick, setLiveMessageTick] = useState(0);
+  const [inboxTargetChatId, setInboxTargetChatId] = useState<string | null>(null);
 
   const isId = state.language === 'id';
   const collapsed = state.sidebarCollapsed;
@@ -428,6 +431,8 @@ export default function App() {
             antiEditEnabled: patch.antiEditEnabled,
             autoReadStatus: patch.autoReadStatus,
             autoLikeStatus: patch.autoLikeStatus,
+            autoDownloadStatus: patch.autoDownloadStatus,
+            autoSyncContacts: patch.autoSyncContacts,
             antiCallEnabled: patch.antiCallEnabled,
             reactionCommands: patch.reactionCommands,
             maxMb: patch.maxMb,
@@ -437,6 +442,7 @@ export default function App() {
             warnLimit: patch.warnLimit,
             sudoNumbers: patch.sudoNumbers,
             startupMessage: patch.startupMessage,
+            updateNotify: patch.updateNotify,
             saveEmojis: patch.saveEmojis,
           },
         })
@@ -465,14 +471,16 @@ export default function App() {
         titleEn: 'Automation & Messaging',
         items: [
           { id: 'inbox', labelId: 'Studio Inbox', labelEn: 'Studio Inbox', icon: <Inbox className="h-4 w-4" /> },
-          { id: 'automations', labelId: 'Automation Studio', labelEn: 'Automation Studio', icon: <Workflow className="h-4 w-4" /> },
-          { id: 'protection', labelId: 'Status, List & Kontak', labelEn: 'Status, Lists & Contacts', icon: <ShieldCheck className="h-4 w-4" /> },
-          { id: 'vault', labelId: 'Personal Vault', labelEn: 'Personal Vault', icon: <Vault className="h-4 w-4" /> },
-          { id: 'commands', labelId: 'Command Center', labelEn: 'Command Center', icon: <Terminal className="h-4 w-4" /> },
+          { id: 'contacts', labelId: 'Kontak', labelEn: 'Contacts', icon: <Users className="h-4 w-4" /> },
+          { id: 'media_library', labelId: 'Galeri Media', labelEn: 'Media Gallery', icon: <Film className="h-4 w-4" /> },
+          { id: 'automations', labelId: 'Otomasi', labelEn: 'Automation Studio', icon: <Workflow className="h-4 w-4" /> },
+          { id: 'protection', labelId: 'Status & Penerusan', labelEn: 'Status & Forwarding', icon: <ShieldCheck className="h-4 w-4" /> },
+          { id: 'vault', labelId: 'Brankas Pribadi', labelEn: 'Personal Vault', icon: <Vault className="h-4 w-4" /> },
+          { id: 'commands', labelId: 'Pusat Perintah', labelEn: 'Command Center', icon: <Terminal className="h-4 w-4" /> },
           { id: 'plugins', labelId: 'Plugin & Paritas', labelEn: 'Plugins & Parity', icon: <Puzzle className="h-4 w-4" /> },
           { id: 'groups', labelId: 'Manajemen Grup', labelEn: 'Group Management', icon: <Shield className="h-4 w-4" /> },
           { id: 'moderation', labelId: 'Moderasi & Keamanan', labelEn: 'Moderation & Security', icon: <ShieldCheck className="h-4 w-4" /> },
-          { id: 'media', labelId: 'Media & Downloader', labelEn: 'Media & Downloader', icon: <Film className="h-4 w-4" /> },
+          { id: 'media', labelId: 'Alat Media & Unduhan', labelEn: 'Media Tools', icon: <Film className="h-4 w-4" /> },
           { id: 'scheduler', labelId: 'Pengingat', labelEn: 'Reminders', icon: <CalendarClock className="h-4 w-4" /> },
           { id: 'ai', labelId: 'Konfigurasi AI', labelEn: 'AI Config', icon: <Bot className="h-4 w-4" /> },
         ],
@@ -843,10 +851,36 @@ export default function App() {
           {route === 'inbox' && (
             <StudioInboxView
               language={state.language}
+              experienceMode={state.experienceMode}
               accounts={accounts}
               selectedAccountId={selectedAccountId}
               onSelectAccount={setSelectedAccountId}
               liveMessageTick={liveMessageTick}
+              initialChatId={inboxTargetChatId}
+              onConsumeInitialChat={() => setInboxTargetChatId(null)}
+            />
+          )}
+
+          {route === 'contacts' && (
+            <ContactsGridView
+              language={state.language}
+              experienceMode={state.experienceMode}
+              accounts={accounts}
+              selectedAccountId={selectedAccountId}
+              onSelectAccount={setSelectedAccountId}
+              onOpenChat={(chatId) => {
+                setInboxTargetChatId(chatId);
+                selectRoute('inbox');
+              }}
+            />
+          )}
+
+          {route === 'media_library' && (
+            <MediaLibraryView
+              language={state.language}
+              accounts={accounts}
+              selectedAccountId={selectedAccountId}
+              onSelectAccount={setSelectedAccountId}
             />
           )}
 
@@ -1085,10 +1119,10 @@ export default function App() {
         className="fixed bottom-3 left-3 right-3 z-30 lg:hidden lg-surface-elevated rounded-2xl border border-[var(--lg-glass-border-strong)] px-1.5 py-1.5 grid grid-cols-5 gap-1 shadow-lg"
       >
         {[
-          { id: 'dashboard' as NavRoute, label: 'Home', icon: <Home className="h-4 w-4" /> },
-          { id: 'accounts' as NavRoute, label: 'Bots', icon: <Bot className="h-4 w-4" /> },
-          { id: 'pairing' as NavRoute, label: 'Pair', icon: <QrCode className="h-4 w-4" /> },
-          { id: 'logs' as NavRoute, label: 'Log', icon: <ScrollText className="h-4 w-4" /> },
+          { id: 'dashboard' as NavRoute, label: isId ? 'Beranda' : 'Home', icon: <Home className="h-4 w-4" /> },
+          { id: 'inbox' as NavRoute, label: 'Inbox', icon: <Inbox className="h-4 w-4" /> },
+          { id: 'contacts' as NavRoute, label: isId ? 'Kontak' : 'Contacts', icon: <Users className="h-4 w-4" /> },
+          { id: 'media_library' as NavRoute, label: 'Media', icon: <Film className="h-4 w-4" /> },
         ].map((item) => {
           const active = route === item.id;
           return (

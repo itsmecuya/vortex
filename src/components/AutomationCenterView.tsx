@@ -18,6 +18,7 @@ import {
 import type { Language } from '../core/designTokens';
 import { vortexApi, type AccountWithRuntimeDto } from '../core/apiClient';
 import { GlassButton, GlassCard, StatusPill } from './LiquidGlass';
+import { ForwardDestinationDialog, type ForwardTargetEntry } from './ForwardDestinationDialog';
 
 interface AutomationCenterViewProps {
   language: Language;
@@ -67,7 +68,8 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
   const [ruleTarget, setRuleTarget] = useState('');
   const [ruleLabel, setRuleLabel] = useState('');
   const [contactSearch, setContactSearch] = useState('');
-  const [forwardDest, setForwardDest] = useState('');
+  const [forwardTargets, setForwardTargets] = useState<ForwardTargetEntry[]>([]);
+  const [forwardPickerOpen, setForwardPickerOpen] = useState(false);
   const [forwardTextFilter, setForwardTextFilter] = useState('');
   const [storyKind, setStoryKind] = useState<'text' | 'image' | 'video'>('text');
   const [storyCaption, setStoryCaption] = useState('');
@@ -78,7 +80,21 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
 
   useEffect(() => {
     if (account) {
-      setForwardDest(account.config.autoForwardDestinationJid ?? '');
+      const savedTargets = account.config.autoForwardTargets;
+      if (Array.isArray(savedTargets) && savedTargets.length > 0) {
+        setForwardTargets(savedTargets);
+      } else if (account.config.autoForwardDestinationJid) {
+        const jid = account.config.autoForwardDestinationJid;
+        setForwardTargets([
+          {
+            type: jid.endsWith('@g.us') ? 'group' : 'phone',
+            value: jid,
+            label: jid.includes('@') ? jid.split('@')[0] : jid,
+          },
+        ]);
+      } else {
+        setForwardTargets([]);
+      }
       setForwardTextFilter(account.config.autoForwardTextFilter ?? '');
     }
   }, [account?.id]);
@@ -258,11 +274,11 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
           <GlassCard className="space-y-4">
             <h3 className="text-sm font-bold text-[var(--md-on-surface)]">Auto Like Status</h3>
             <label className="flex items-center justify-between text-xs text-[var(--md-on-surface)]">
-              <span>{isId ? 'Aktifkan Auto Like (default ON)' : 'Enable Auto Like (default ON)'}</span>
+              <span>{isId ? 'Aktifkan Auto Like (default OFF)' : 'Enable Auto Like (default OFF)'}</span>
               <input
                 type="checkbox"
-                checked={account.config.autoLikeStatus !== false}
-                onChange={(e) => void patchConfig({ autoLikeStatus: e.target.checked }, 'Auto Like updated.')}
+                checked={account.config.autoLikeStatus === true}
+                onChange={(e) => void patchConfig({ autoLikeStatus: e.target.checked }, isId ? 'Auto Like diperbarui.' : 'Auto Like updated.')}
               />
             </label>
             <label className="block text-xs space-y-1">
@@ -521,13 +537,47 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
                 }
               />
             </label>
-            <input
-              type="text"
-              value={forwardDest}
-              onChange={(e) => setForwardDest(e.target.value)}
-              placeholder="62812...@s.whatsapp.net"
-              className="w-full h-9 px-3 rounded-lg border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] text-xs font-mono"
-            />
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-[var(--md-on-surface)]">
+                  {isId ? `Tujuan Aktif (${forwardTargets.length})` : `Active Destinations (${forwardTargets.length})`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setForwardPickerOpen(true)}
+                  className="h-8 px-3 rounded-lg bg-[var(--md-secondary-container)] text-[var(--md-primary)] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>{isId ? 'Pilih Tujuan' : 'Select Destinations'}</span>
+                </button>
+              </div>
+              {forwardTargets.length === 0 ? (
+                <p className="text-[11px] text-[var(--md-on-surface-muted)] rounded-lg border border-dashed border-[var(--md-outline-variant)] px-3 py-2.5">
+                  {isId
+                    ? 'Belum ada tujuan dipilih. Klik "Pilih Tujuan" untuk memilih kontak, grup, nomor telepon, atau beberapa tujuan.'
+                    : 'No destinations selected yet. Click "Select Destinations" to choose contacts, groups, phone numbers, or multiple targets.'}
+                </p>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {forwardTargets.map((t) => (
+                    <span
+                      key={t.value}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-xs text-[var(--md-on-surface)]"
+                    >
+                      <span className="truncate max-w-[180px]">{t.label}</span>
+                      <button
+                        type="button"
+                        onClick={() => setForwardTargets((prev) => prev.filter((x) => x.value !== t.value))}
+                        aria-label={isId ? `Hapus ${t.label}` : `Remove ${t.label}`}
+                        className="text-[var(--md-on-surface-muted)] hover:text-[var(--lg-error-text)] cursor-pointer"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
             <input
               type="text"
               value={forwardTextFilter}
@@ -536,15 +586,29 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
               className="w-full h-9 px-3 rounded-lg border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] text-xs"
             />
             <GlassButton
-              onClick={() =>
+              onClick={() => {
+                const firstJid = forwardTargets.find((t) => t.type !== 'current_chat')?.value ?? '';
                 void patchConfig(
-                  { autoForwardDestinationJid: forwardDest.trim(), autoForwardTextFilter: forwardTextFilter.trim() },
-                  'Auto Forward destination saved.'
-                )
-              }
+                  {
+                    autoForwardTargets: forwardTargets,
+                    autoForwardDestinationJid: firstJid,
+                    autoForwardTextFilter: forwardTextFilter.trim(),
+                  },
+                  isId ? 'Tujuan penerusan pesan disimpan.' : 'Auto Forward destinations saved.'
+                );
+              }}
             >
               {isId ? 'Simpan Aturan' : 'Save Rule'}
             </GlassButton>
+            <ForwardDestinationDialog
+              open={forwardPickerOpen}
+              language={language}
+              accountId={account.id}
+              isConnected={account.runtime.state === 'CONNECTED'}
+              selectedTargets={forwardTargets}
+              onClose={() => setForwardPickerOpen(false)}
+              onSave={(targets) => setForwardTargets(targets)}
+            />
           </GlassCard>
 
           <GlassCard className="space-y-3">

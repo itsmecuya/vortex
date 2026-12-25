@@ -29,10 +29,17 @@ function createTestAccount(db: VortexDatabase, id: string, label: string): void 
   });
 }
 
-test('WA AGENT defaults: autoLikeStatus ON, unlimitedMedia ON, developer identity', () => {
-  assert.equal(DEFAULT_ACCOUNT_CONFIG.autoLikeStatus, true);
+test('WA AGENT defaults: autoLikeStatus OFF, autoDownloadStatus ON, autoSyncContacts ON, startupMessage ON, updateNotify ON, developer identity', () => {
+  assert.equal(DEFAULT_ACCOUNT_CONFIG.autoLikeStatus, false);
+  assert.equal(DEFAULT_ACCOUNT_CONFIG.autoReadStatus, false);
   assert.equal(DEFAULT_ACCOUNT_CONFIG.autoLikeEmoji, '❤️');
-  assert.equal(DEFAULT_ACCOUNT_CONFIG.autoDownloadStatus, false);
+  assert.equal(DEFAULT_ACCOUNT_CONFIG.autoDownloadStatus, true);
+  assert.equal(DEFAULT_ACCOUNT_CONFIG.antiDeleteMode, 'private');
+  assert.equal(DEFAULT_ACCOUNT_CONFIG.antiEditEnabled, true);
+  assert.equal(DEFAULT_ACCOUNT_CONFIG.antiCallEnabled, false);
+  assert.equal(DEFAULT_ACCOUNT_CONFIG.autoSyncContacts, true);
+  assert.equal(DEFAULT_ACCOUNT_CONFIG.startupMessage, true);
+  assert.equal(DEFAULT_ACCOUNT_CONFIG.updateNotify, true);
   assert.equal(DEFAULT_ACCOUNT_CONFIG.autoForwardEnabled, false);
   assert.equal(DEFAULT_ACCOUNT_CONFIG.unlimitedMedia, true);
   assert.equal(DEFAULT_ACCOUNT_CONFIG.stickerAuthor, '@ITSME.CUYA - SURYA ALFARIZKY');

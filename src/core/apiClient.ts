@@ -80,10 +80,17 @@ export interface AccountConfigDto {
   autoDownloadStatusBlacklistEnabled?: boolean;
   autoForwardEnabled?: boolean;
   autoForwardDestinationJid?: string;
+  autoForwardTargets?: Array<{
+    type: 'current_chat' | 'contact' | 'phone' | 'group';
+    value: string;
+    label: string;
+    phone?: string;
+  }>;
   autoForwardMediaFilter?: string[];
   autoForwardTextFilter?: string;
   unlimitedMedia?: boolean;
   antiCallEnabled: boolean;
+  autoSyncContacts?: boolean;
   reactionCommands: boolean;
   readReceiptPolicy: ReadReceiptPolicy;
   readReceiptsPrivacySync: 'default' | 'all' | 'none';
@@ -95,6 +102,7 @@ export interface AccountConfigDto {
   sudoNumbers: string[];
   blockedCommands: string[];
   startupMessage: boolean;
+  updateNotify?: boolean;
   saveEmojis: string[];
   maxMediaCacheMb: number;
 }
@@ -327,15 +335,35 @@ export interface StudioReadReceiptStatusDto {
   privacyNote: string;
 }
 
+export type AvatarStatusDto = 'available' | 'unavailable' | 'restricted' | 'unknown';
+
+export interface ConversationCountsDto {
+  all: number;
+  private: number;
+  group: number;
+  unread: number;
+  unreplied: number;
+}
+
 export interface ConversationSummaryDto {
   accountId: string;
   chatId: string;
   chatType: 'PRIVATE' | 'GROUP' | 'UNSAVED' | 'BROADCAST';
   displayName: string;
+  phoneNumber?: string | null;
+  contactName?: string | null;
+  profileName?: string | null;
+  isSavedContact?: boolean;
+  avatarUrl?: string | null;
+  avatarStatus?: AvatarStatusDto;
+  displayLabel?: string;
   lastMessageText: string;
   lastMessageKind: string;
   lastMessageFromMe: boolean;
   lastMessageAt: number;
+  lastIncomingAt?: number | null;
+  lastOutgoingReplyAt?: number | null;
+  isUnreplied?: boolean;
   messageCount: number;
   unreadInInboxCount: number;
   pendingReceiptCount: number;
@@ -361,7 +389,13 @@ export interface StoredMessageDto {
   waMessageId: string;
   senderJid: string;
   senderName: string;
+  senderPhone?: string | null;
+  senderContactName?: string | null;
+  senderProfileName?: string | null;
+  senderIsSaved?: boolean;
+  senderDisplayLabel?: string;
   fromMe: boolean;
+  isAutomated?: boolean;
   isGroup: boolean;
   kind: string;
   text: string;
@@ -383,6 +417,71 @@ export interface StoredMessageDto {
   viewedInInboxAt: number | null;
   receiptSentAt: number | null;
   participantJid: string | null;
+}
+
+export interface ContactListItemDto {
+  accountId: string;
+  jid: string;
+  lid: string | null;
+  phoneNumber: string | null;
+  name: string | null;
+  notify: string | null;
+  verifiedName: string | null;
+  isSaved: boolean;
+  updatedAt: number;
+  displayLabel?: string;
+  avatarUrl?: string | null;
+  avatarStatus?: AvatarStatusDto;
+  lastMessageAt?: number | null;
+}
+
+export interface GroupListItemDto {
+  accountId: string;
+  groupJid: string;
+  displayName: string;
+  messageCount: number;
+  lastMessageAt: number;
+  avatarUrl: string | null;
+  avatarStatus: AvatarStatusDto;
+}
+
+export type MediaLibraryCategoryDto =
+  | 'all'
+  | 'image'
+  | 'video'
+  | 'audio'
+  | 'document'
+  | 'private'
+  | 'group'
+  | 'status';
+
+export interface MediaLibraryItemDto {
+  id: string;
+  source: 'message' | 'status';
+  accountId: string;
+  messageId: string | null;
+  chatId: string | null;
+  chatType: 'PRIVATE' | 'GROUP' | 'UNSAVED' | 'BROADCAST' | 'STATUS';
+  sourceLabel: string;
+  senderLabel: string;
+  kind: string;
+  mimeType: string;
+  fileName: string;
+  sizeBytes: number;
+  available: boolean;
+  caption: string | null;
+  createdAt: number;
+}
+
+export interface MediaLibraryCountsDto {
+  all: number;
+  image: number;
+  video: number;
+  audio: number;
+  document: number;
+  private: number;
+  group: number;
+  status: number;
 }
 
 export interface RealPluginSummaryDto {
@@ -688,7 +787,7 @@ export const vortexApi = {
 
   listChats: (
     accountId: string,
-    opts?: { search?: string; filter?: 'ALL' | 'PRIVATE' | 'GROUP' | 'UNREAD'; limit?: number; offset?: number }
+    opts?: { search?: string; filter?: 'ALL' | 'PRIVATE' | 'GROUP' | 'UNREAD' | 'UNREPLIED'; limit?: number; offset?: number }
   ) => {
     const qs = new URLSearchParams();
     if (opts?.search) qs.set('search', opts.search);
@@ -698,9 +797,39 @@ export const vortexApi = {
     return requestJson<{
       accountId: string;
       total: number;
+      counts: ConversationCountsDto;
       items: ConversationSummaryDto[];
       readReceiptStatus: StudioReadReceiptStatusDto;
     }>(`/api/accounts/${encodeURIComponent(accountId)}/chats?${qs.toString()}`);
+  },
+
+  getAvatar: (accountId: string, jid: string, refresh = false) =>
+    requestJson<{ url: string | null; status: AvatarStatusDto; cached: boolean }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/avatar?jid=${encodeURIComponent(jid)}${refresh ? '&refresh=1' : ''}`
+    ),
+
+  listGroups: (accountId: string, opts?: { search?: string; limit?: number; offset?: number }) => {
+    const qs = new URLSearchParams();
+    if (opts?.search) qs.set('search', opts.search);
+    if (opts?.limit) qs.set('limit', String(opts.limit));
+    if (opts?.offset) qs.set('offset', String(opts.offset));
+    return requestJson<{ items: GroupListItemDto[]; total: number }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/groups?${qs.toString()}`
+    );
+  },
+
+  listMediaLibrary: (
+    accountId: string,
+    opts?: { category?: MediaLibraryCategoryDto; search?: string; limit?: number; offset?: number }
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts?.category) qs.set('category', opts.category);
+    if (opts?.search) qs.set('search', opts.search);
+    if (opts?.limit) qs.set('limit', String(opts.limit));
+    if (opts?.offset) qs.set('offset', String(opts.offset));
+    return requestJson<{ items: MediaLibraryItemDto[]; total: number; counts: MediaLibraryCountsDto }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/media?${qs.toString()}`
+    );
   },
 
   listMessages: (accountId: string, chatId: string, markViewed = true, limit = 60, offset = 0) =>
@@ -863,23 +992,22 @@ export const vortexApi = {
       };
     }>(`/api/accounts/${encodeURIComponent(accountId)}/sync-status`),
 
-  listContacts: (accountId: string, opts?: { search?: string; savedOnly?: boolean }) => {
+  listContacts: (
+    accountId: string,
+    opts?: { search?: string; savedOnly?: boolean; filter?: 'all' | 'saved' | 'unsaved' | 'recent'; limit?: number; offset?: number }
+  ) => {
     const qs = new URLSearchParams();
     if (opts?.search) qs.set('search', opts.search);
     if (opts?.savedOnly) qs.set('savedOnly', 'true');
+    if (opts?.filter) qs.set('filter', opts.filter);
+    if (opts?.limit) qs.set('limit', String(opts.limit));
+    if (opts?.offset) qs.set('offset', String(opts.offset));
     return requestJson<{
-      contacts: Array<{
-        accountId: string;
-        jid: string;
-        lid: string | null;
-        phoneNumber: string | null;
-        name: string | null;
-        notify: string | null;
-        verifiedName: string | null;
-        isSaved: boolean;
-        updatedAt: number;
-      }>;
+      contacts: ContactListItemDto[];
+      items: ContactListItemDto[];
+      total: number;
       totalCount: number;
+      counts: { all: number; saved: number; unsaved: number; recent: number };
     }>(`/api/accounts/${encodeURIComponent(accountId)}/contacts?${qs.toString()}`);
   },
 

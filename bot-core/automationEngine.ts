@@ -1,5 +1,5 @@
-import type { AccountConfig, AutomationRule, ViewOnceDestinationMode } from './types.ts';
-import { normalizeDigits } from './commandParser.ts';
+import type { AccountConfig, AutoForwardTarget, AutomationRule, ViewOnceDestinationMode } from './types.ts';
+import { canonicalizePhoneDigits, normalizeDigits } from './commandParser.ts';
 
 const PLACEHOLDER_OWNER_DIGITS = new Set([
   '628000000000',
@@ -28,7 +28,7 @@ export function normalizeBareJid(jid: string | null | undefined): string | null 
     if (!cleanUser) return null;
     return `${cleanUser}@${domain}`;
   }
-  const digits = normalizeDigits(trimmed);
+  const digits = canonicalizePhoneDigits(trimmed);
   if (digits.length < 7 || digits.length > 16) return null;
   return `${digits}@s.whatsapp.net`;
 }
@@ -75,7 +75,7 @@ export function resolveViewOnceDestination(
   }
 
   // OWNER_DM (default) — must explicitly configure a valid non-placeholder ownerNumber
-  const ownerDigits = normalizeDigits(config.ownerNumber);
+  const ownerDigits = canonicalizePhoneDigits(config.ownerNumber);
   if (isPlaceholderOwnerNumber(ownerDigits)) {
     return {
       jid: null,
@@ -293,6 +293,8 @@ export function normalizeAccessIdentity(value: string | null | undefined): strin
   if (trimmed.includes('@g.us') || trimmed.includes('@newsletter') || trimmed.includes('@lid')) {
     return trimmed;
   }
+  const canonical = canonicalizePhoneDigits(trimmed);
+  if (canonical) return canonical;
   const userPart = trimmed.includes('@') ? trimmed.split('@')[0].split(':')[0] : trimmed;
   const digits = normalizeDigits(userPart);
   return digits || trimmed;
@@ -462,5 +464,43 @@ export function shouldAutoForwardMessage(params: {
   }
 
   return { forward: true, reason: 'matched', destinationJid: dest };
+}
+
+/**
+ * Resolves deduplicated, anti-loop-safe forwarding destination JIDs from both the new
+ * `autoForwardTargets` array and legacy single `autoForwardDestinationJid` field.
+ */
+export function resolveAutoForwardDestinations(params: {
+  targets?: AutoForwardTarget[];
+  legacyDestinationJid?: string | null;
+  sourceChatId: string;
+}): string[] {
+  const sourceNorm = normalizeAccessIdentity(params.sourceChatId);
+  const seen = new Set<string>();
+  const resolved: string[] = [];
+
+  const pushCandidate = (raw: string | null | undefined) => {
+    const bare = normalizeBareJid(raw);
+    if (!bare) return;
+    if (!bare.endsWith('@s.whatsapp.net') && !bare.endsWith('@g.us')) return;
+    const norm = normalizeAccessIdentity(bare);
+    if (!norm || norm === sourceNorm || seen.has(norm)) return;
+    seen.add(norm);
+    resolved.push(bare);
+  };
+
+  if (Array.isArray(params.targets) && params.targets.length > 0) {
+    for (const t of params.targets) {
+      if (t.type === 'current_chat') {
+        // Current chat is intentionally skipped by anti-loop for passive auto-forwarding
+        continue;
+      }
+      pushCandidate(t.value);
+    }
+  } else if (params.legacyDestinationJid) {
+    pushCandidate(params.legacyDestinationJid);
+  }
+
+  return resolved;
 }
 

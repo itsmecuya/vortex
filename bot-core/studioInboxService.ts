@@ -36,10 +36,11 @@ export class StudioInboxService {
 
   listConversations(
     accountId: string,
-    opts?: { search?: string; filter?: 'ALL' | 'PRIVATE' | 'GROUP' | 'UNREAD'; limit?: number; offset?: number }
+    opts?: { search?: string; filter?: 'ALL' | 'PRIVATE' | 'GROUP' | 'UNREAD' | 'UNREPLIED'; limit?: number; offset?: number }
   ): {
     accountId: string;
     total: number;
+    counts: { all: number; private: number; group: number; unread: number; unreplied: number };
     items: ConversationSummary[];
     readReceiptStatus: StudioReadReceiptStatus;
   } | null {
@@ -49,6 +50,7 @@ export class StudioInboxService {
     return {
       accountId,
       total: res.total,
+      counts: res.counts,
       items: res.items,
       readReceiptStatus: buildStudioReadReceiptStatus(
         account.config.readReceiptPolicy,

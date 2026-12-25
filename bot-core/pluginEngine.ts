@@ -151,12 +151,13 @@ export class PluginEngine {
       config: ctx.config,
       isOwner: ctx.isOwner,
       isSudo: ctx.isSudo,
+      isDeveloper: ctx.isDeveloper,
       isGroup: ctx.isGroup,
       isGroupAdmin: ctx.isGroupAdmin,
     });
     if (!perm.allowed) {
       // Silently ignore non-sudo messages in private mode to avoid spamming chats
-      if (ctx.config.mode !== 'private' || ctx.isSudo || ctx.isOwner) {
+      if (ctx.config.mode !== 'private' || ctx.isSudo || ctx.isOwner || ctx.isDeveloper) {
         await ctx.reply(perm.reason ?? 'Permission denied.');
       }
       return { handled: true, pluginId: reg.plugin.id };

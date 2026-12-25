@@ -749,18 +749,35 @@ export function SettingsView({
           <GlassToggle
             id="tgl-autoread"
             label="Auto Read Status"
+            description={isId ? 'Default nonaktif — terpisah dari tanda terima baca pesan.' : 'Default OFF — separate from chat read receipts.'}
             checked={config.autoReadStatus}
             onChange={(val) => onUpdateConfig({ autoReadStatus: val })}
           />
           <GlassToggle
             id="tgl-autolike"
             label="Auto Like Status"
+            description={isId ? 'Default nonaktif.' : 'Default OFF.'}
             checked={config.autoLikeStatus}
             onChange={(val) => onUpdateConfig({ autoLikeStatus: val })}
           />
           <GlassToggle
+            id="tgl-autodlstatus"
+            label="Auto Download Status"
+            description={isId ? 'Default aktif — menyimpan media status yang dapat diakses.' : 'Default ON — archives accessible status media.'}
+            checked={config.autoDownloadStatus ?? true}
+            onChange={(val) => onUpdateConfig({ autoDownloadStatus: val })}
+          />
+          <GlassToggle
+            id="tgl-autosynccontacts"
+            label={isId ? 'Auto Sinkron Kontak' : 'Auto Sync Contacts'}
+            description={isId ? 'Default aktif — menyinkronkan nama & profil kontak dari WhatsApp.' : 'Default ON — syncs WhatsApp contact names & profiles.'}
+            checked={config.autoSyncContacts ?? true}
+            onChange={(val) => onUpdateConfig({ autoSyncContacts: val })}
+          />
+          <GlassToggle
             id="tgl-anticall"
-            label={isId ? 'Tolak Panggilan Masuk' : 'Reject Incoming Calls'}
+            label={isId ? 'Tolak Panggilan Masuk (Anti Call)' : 'Reject Incoming Calls'}
+            description={isId ? 'Default nonaktif.' : 'Default OFF.'}
             checked={config.antiCallEnabled}
             onChange={(val) => onUpdateConfig({ antiCallEnabled: val })}
           />
@@ -772,13 +789,15 @@ export function SettingsView({
           />
           <GlassToggle
             id="tgl-startup"
-            label={isId ? 'Pesan Notifikasi Start' : 'Startup Message'}
+            label={isId ? 'Notifikasi Saat Bot Dimulai' : 'Startup Notification'}
+            description={isId ? 'Default aktif — mengirim pemberitahuan saat koneksi aktif.' : 'Default ON — notifies once when connected.'}
             checked={config.startupMessage}
             onChange={(val) => onUpdateConfig({ startupMessage: val })}
           />
           <GlassToggle
             id="tgl-updatenotify"
-            label={isId ? 'Notifikasi Pembaruan' : 'Update Notifications'}
+            label={isId ? 'Notifikasi Pembaruan Aplikasi' : 'Update Notifications'}
+            description={isId ? 'Default aktif.' : 'Default ON.'}
             checked={config.updateNotify}
             onChange={(val) => onUpdateConfig({ updateNotify: val })}
           />

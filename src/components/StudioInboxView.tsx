@@ -1,33 +1,44 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowLeft,
   Check,
   CheckCheck,
   Database,
   Eye,
   FileText,
   Inbox,
+  Loader2,
   Lock,
   Search,
   Send,
   ShieldAlert,
   Trash2,
+  X,
 } from 'lucide-react';
-import type { Language } from '../core/designTokens';
+import type { ExperienceMode, Language } from '../core/designTokens';
 import {
   fetchApiBlob,
   vortexApi,
   type AccountWithRuntimeDto,
+  type ConversationCountsDto,
   type ConversationSummaryDto,
   type StoredMessageDto,
   type StudioReadReceiptStatusDto,
 } from '../core/apiClient';
 import { GlassCard } from './LiquidGlass';
+import { ContactAvatar } from './ContactAvatar';
+
+const CHAT_PAGE_SIZE = 40;
+const MSG_PAGE_SIZE = 50;
+const BOTTOM_THRESHOLD_PX = 96;
 
 const StoredMediaPreview: React.FC<{
   url: string;
   kind: StoredMessageDto['kind'];
   fileName: string;
-}> = ({ url, kind, fileName }) => {
+  isId: boolean;
+}> = ({ url, kind, fileName, isId }) => {
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
 
@@ -60,13 +71,18 @@ const StoredMediaPreview: React.FC<{
     );
   }
   if (!objectUrl) {
-    return <span className="text-[11px] opacity-60">Loading media…</span>;
+    return (
+      <span className="inline-flex items-center gap-1.5 text-[11px] opacity-65">
+        <Loader2 className="h-3 w-3 animate-spin" />
+        <span>{isId ? 'Memuat media…' : 'Loading media…'}</span>
+      </span>
+    );
   }
   if (kind === 'IMAGE' || kind === 'STICKER') {
-    return <img src={objectUrl} alt={fileName} className="max-h-60 rounded-xl object-contain" />;
+    return <img src={objectUrl} alt={fileName} loading="lazy" className="max-h-64 rounded-xl object-contain bg-black/5" />;
   }
   if (kind === 'VIDEO' || kind === 'GIF') {
-    return <video src={objectUrl} controls className="max-h-60 rounded-xl" />;
+    return <video src={objectUrl} controls preload="metadata" className="max-h-64 rounded-xl" />;
   }
   if (kind === 'AUDIO' || kind === 'VOICE_NOTE') {
     return <audio src={objectUrl} controls className="max-w-full" />;
@@ -81,29 +97,111 @@ const StoredMediaPreview: React.FC<{
 
 interface StudioInboxViewProps {
   language: Language;
+  experienceMode?: ExperienceMode;
   accounts: AccountWithRuntimeDto[];
   selectedAccountId: string | null;
   onSelectAccount: (accountId: string) => void;
   liveMessageTick: number;
+  initialChatId?: string | null;
+  onConsumeInitialChat?: () => void;
 }
 
+type InboxFilter = 'ALL' | 'UNREPLIED' | 'UNREAD' | 'PRIVATE' | 'GROUP';
+
 function formatClock(ts: number): string {
+  if (!ts) return '';
   return new Date(ts).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+}
+
+function formatDayLabel(ts: number, isId: boolean): string {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const now = new Date();
+  const sameDay = (a: Date, b: Date) =>
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate();
+  if (sameDay(d, now)) return isId ? 'Hari ini' : 'Today';
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (sameDay(d, yesterday)) return isId ? 'Kemarin' : 'Yesterday';
+  return d.toLocaleDateString(isId ? 'id-ID' : 'en-US', {
+    day: 'numeric',
+    month: 'short',
+    year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric',
+  });
+}
+
+function formatListTime(ts: number, isId: boolean): string {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const now = new Date();
+  if (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  ) {
+    return formatClock(ts);
+  }
+  return formatDayLabel(ts, isId);
+}
+
+function getChatTitle(chat: ConversationSummaryDto): string {
+  if (chat.displayLabel && chat.displayLabel.trim()) return chat.displayLabel;
+  if (chat.displayName && !chat.displayName.includes('@')) return chat.displayName;
+  if (chat.phoneNumber) return chat.phoneNumber;
+  return chat.chatType === 'GROUP' ? 'Grup WhatsApp' : 'Kontak WhatsApp';
+}
+
+function getChatSubtitle(chat: ConversationSummaryDto, isId: boolean): string | null {
+  if (chat.chatType === 'GROUP') return isId ? 'Grup WhatsApp' : 'WhatsApp Group';
+  if (chat.isSavedContact) return null;
+  if (!chat.profileName) return isId ? 'Belum disimpan' : 'Unsaved';
+  return isId ? 'Belum disimpan · Profil WA' : 'Unsaved · WA Profile';
+}
+
+function mergeDedupeMessages(older: StoredMessageDto[], current: StoredMessageDto[]): StoredMessageDto[] {
+  const byKey = new Map<string, StoredMessageDto>();
+  for (const m of [...older, ...current]) {
+    byKey.set(m.id, m);
+  }
+  return Array.from(byKey.values()).sort((a, b) => a.timestampMs - b.timestampMs);
 }
 
 export function StudioInboxView({
   language,
+  experienceMode = 'BEGINNER',
   accounts,
   selectedAccountId,
   onSelectAccount,
   liveMessageTick,
+  initialChatId = null,
+  onConsumeInitialChat,
 }: StudioInboxViewProps) {
   const isId = language === 'id';
-  const [filter, setFilter] = useState<'ALL' | 'PRIVATE' | 'GROUP' | 'UNREAD'>('ALL');
-  const [search, setSearch] = useState('');
+  const [filter, setFilter] = useState<InboxFilter>('ALL');
+  const [searchInput, setSearchInput] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+
   const [chats, setChats] = useState<ConversationSummaryDto[]>([]);
+  const [chatsTotal, setChatsTotal] = useState(0);
+  const [counts, setCounts] = useState<ConversationCountsDto>({
+    all: 0,
+    private: 0,
+    group: 0,
+    unread: 0,
+    unreplied: 0,
+  });
+  const [loadingChats, setLoadingChats] = useState(false);
+  const [loadingMoreChats, setLoadingMoreChats] = useState(false);
+
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [activeChatSnapshot, setActiveChatSnapshot] = useState<ConversationSummaryDto | null>(null);
   const [messages, setMessages] = useState<StoredMessageDto[]>([]);
+  const [messagesTotal, setMessagesTotal] = useState(0);
+  const [loadingMessages, setLoadingMessages] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+
   const [receiptStatus, setReceiptStatus] = useState<StudioReadReceiptStatusDto | null>(null);
   const [composer, setComposer] = useState('');
   const [sending, setSending] = useState(false);
@@ -112,54 +210,233 @@ export function StudioInboxView({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const [showJumpBottom, setShowJumpBottom] = useState(false);
+  const [newIncomingWhileUp, setNewIncomingWhileUp] = useState(0);
+
+  const scrollBoxRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef(true);
+  const pendingScrollActionRef = useRef<
+    | { type: 'bottom' }
+    | { type: 'preserve'; prevScrollHeight: number; prevScrollTop: number }
+    | null
+  >(null);
+  const prevLastMsgIdRef = useRef<string | null>(null);
+  const prevActiveChatRef = useRef<string | null>(null);
   const activeAccount = accounts.find((a) => a.id === selectedAccountId) ?? accounts[0] ?? null;
+  const isConnected = activeAccount?.runtime.state === 'CONNECTED';
 
-  const loadChats = useCallback(async () => {
-    if (!activeAccount) {
-      setChats([]);
-      return;
-    }
-    try {
-      const res = await vortexApi.listChats(activeAccount.id, { filter, search, limit: 80 });
-      setChats(res.items);
-      setReceiptStatus(res.readReceiptStatus);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed loading conversations.');
-    }
-  }, [activeAccount, filter, search]);
+  // Debounce search query (300ms)
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedSearch(searchInput.trim()), 300);
+    return () => window.clearTimeout(t);
+  }, [searchInput]);
 
-  const loadMessages = useCallback(
-    async (chatId: string) => {
-      if (!activeAccount) return;
+  // Honor initialChatId navigation (e.g., from Contacts Grid)
+  useEffect(() => {
+    if (initialChatId && activeAccount) {
+      setActiveChatId(initialChatId);
+      setConfirmDelete(false);
+      onConsumeInitialChat?.();
+    }
+  }, [initialChatId, activeAccount, onConsumeInitialChat]);
+
+  const loadChats = useCallback(
+    async (opts?: { append?: boolean; currentLen?: number }) => {
+      if (!activeAccount) {
+        setChats([]);
+        setChatsTotal(0);
+        setCounts({ all: 0, private: 0, group: 0, unread: 0, unreplied: 0 });
+        return;
+      }
+      const append = Boolean(opts?.append);
+      const offset = append ? opts?.currentLen ?? 0 : 0;
+      if (append) setLoadingMoreChats(true);
+      else setLoadingChats(true);
       try {
-        // markViewed=true only updates local viewedInInboxAt — NEVER sends WhatsApp read receipts
-        const res = await vortexApi.listMessages(activeAccount.id, chatId, true, 80, 0);
-        setMessages(res.items);
+        const res = await vortexApi.listChats(activeAccount.id, {
+          filter,
+          search: debouncedSearch || undefined,
+          limit: CHAT_PAGE_SIZE,
+          offset,
+        });
+        setChats((prev) => {
+          if (!append) return res.items;
+          const byId = new Map<string, ConversationSummaryDto>();
+          for (const c of [...prev, ...res.items]) byId.set(c.chatId, c);
+          return Array.from(byId.values());
+        });
+        setChatsTotal(res.total);
+        if (res.counts) setCounts(res.counts);
         setReceiptStatus(res.readReceiptStatus);
-        if (res.markedViewedCount > 0) {
-          void loadChats();
-        }
+        setError(null);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed loading messages.');
+        setError(err instanceof Error ? err.message : isId ? 'Gagal memuat daftar percakapan.' : 'Failed loading conversations.');
+      } finally {
+        setLoadingChats(false);
+        setLoadingMoreChats(false);
       }
     },
-    [activeAccount, loadChats]
+    [activeAccount, debouncedSearch, filter, isId]
   );
 
+  // Load chats when filter/search/account changes or live event arrives
   useEffect(() => {
-    void loadChats();
+    void loadChats({ append: false });
   }, [loadChats, liveMessageTick]);
 
+  // Keep active chat snapshot updated even if filter hides it momentarily
   useEffect(() => {
-    if (!activeAccount) {
-      setActiveChatId(null);
-      setMessages([]);
+    if (!activeChatId) {
+      setActiveChatSnapshot(null);
       return;
     }
-    if (activeChatId) {
-      void loadMessages(activeChatId);
+    const found = chats.find((c) => c.chatId === activeChatId);
+    if (found) setActiveChatSnapshot(found);
+  }, [activeChatId, chats]);
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
+    const el = scrollBoxRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior });
+    isNearBottomRef.current = true;
+    setShowJumpBottom(false);
+    setNewIncomingWhileUp(0);
+  }, []);
+
+  const loadLatestMessages = useCallback(
+    async (chatId: string, isInitialOpen: boolean) => {
+      if (!activeAccount) return;
+      if (isInitialOpen) {
+        setLoadingMessages(true);
+        setNewIncomingWhileUp(0);
+        setShowJumpBottom(false);
+      }
+      try {
+        // markViewed=true only updates local viewed_in_inbox_at — NEVER sends WhatsApp read receipts
+        const res = await vortexApi.listMessages(activeAccount.id, chatId, true, MSG_PAGE_SIZE, 0);
+        setReceiptStatus(res.readReceiptStatus);
+        setMessagesTotal(res.total);
+
+        if (isInitialOpen) {
+          pendingScrollActionRef.current = { type: 'bottom' };
+          setMessages(res.items);
+          prevLastMsgIdRef.current = res.items[res.items.length - 1]?.id ?? null;
+        } else {
+          setMessages((prev) => {
+            const merged = mergeDedupeMessages(prev, res.items);
+            const nextLast = merged[merged.length - 1]?.id ?? null;
+            const prevLast = prevLastMsgIdRef.current;
+            if (nextLast && nextLast !== prevLast) {
+              prevLastMsgIdRef.current = nextLast;
+              if (isNearBottomRef.current) {
+                pendingScrollActionRef.current = { type: 'bottom' };
+              } else {
+                const newCount = res.items.filter(
+                  (m) => !prev.some((p) => p.id === m.id) && !m.fromMe
+                ).length;
+                if (newCount > 0) {
+                  setNewIncomingWhileUp((c) => c + newCount);
+                }
+                setShowJumpBottom(true);
+              }
+            }
+            return merged;
+          });
+        }
+        if (res.markedViewedCount > 0) {
+          void loadChats({ append: false });
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : isId ? 'Gagal memuat pesan.' : 'Failed loading messages.');
+      } finally {
+        if (isInitialOpen) setLoadingMessages(false);
+      }
+    },
+    [activeAccount, isId, loadChats]
+  );
+
+  // Open or switch chat -> ALWAYS start at newest message
+  useEffect(() => {
+    if (!activeAccount || !activeChatId) {
+      setMessages([]);
+      setMessagesTotal(0);
+      prevActiveChatRef.current = null;
+      prevLastMsgIdRef.current = null;
+      return;
     }
-  }, [activeAccount, activeChatId, loadMessages, liveMessageTick]);
+    const switched = prevActiveChatRef.current !== activeChatId;
+    prevActiveChatRef.current = activeChatId;
+    void loadLatestMessages(activeChatId, switched);
+  }, [activeAccount, activeChatId, liveMessageTick, loadLatestMessages]);
+
+  const loadOlderMessages = useCallback(async () => {
+    if (!activeAccount || !activeChatId || loadingOlder) return;
+    if (messages.length >= messagesTotal) return;
+    const el = scrollBoxRef.current;
+    if (!el) return;
+    setLoadingOlder(true);
+    const prevScrollHeight = el.scrollHeight;
+    const prevScrollTop = el.scrollTop;
+    try {
+      const res = await vortexApi.listMessages(
+        activeAccount.id,
+        activeChatId,
+        false,
+        MSG_PAGE_SIZE,
+        messages.length
+      );
+      setMessagesTotal(res.total);
+      if (res.items.length > 0) {
+        pendingScrollActionRef.current = {
+          type: 'preserve',
+          prevScrollHeight,
+          prevScrollTop,
+        };
+        setMessages((prev) => mergeDedupeMessages(res.items, prev));
+      }
+    } catch {
+      // ignore transient pagination error
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [activeAccount, activeChatId, loadingOlder, messages.length, messagesTotal]);
+
+  // Apply scroll actions synchronously after DOM updates
+  useLayoutEffect(() => {
+    const action = pendingScrollActionRef.current;
+    const el = scrollBoxRef.current;
+    if (!action || !el) return;
+    pendingScrollActionRef.current = null;
+
+    if (action.type === 'bottom') {
+      el.scrollTop = el.scrollHeight;
+      isNearBottomRef.current = true;
+      setShowJumpBottom(false);
+      setNewIncomingWhileUp(0);
+    } else if (action.type === 'preserve') {
+      const delta = el.scrollHeight - action.prevScrollHeight;
+      el.scrollTop = action.prevScrollTop + Math.max(0, delta);
+    }
+  }, [messages]);
+
+  const handleScroll = () => {
+    const el = scrollBoxRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distFromBottom <= BOTTOM_THRESHOLD_PX;
+    isNearBottomRef.current = nearBottom;
+    if (nearBottom) {
+      setShowJumpBottom(false);
+      setNewIncomingWhileUp(0);
+    } else if (distFromBottom > 240) {
+      setShowJumpBottom(true);
+    }
+
+    // Trigger older message load when near the top
+    if (el.scrollTop < 72 && messages.length < messagesTotal && !loadingOlder && !loadingMessages) {
+      void loadOlderMessages();
+    }
+  };
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -168,12 +445,14 @@ export function StudioInboxView({
     setError(null);
     setNotice(null);
     try {
-      await vortexApi.sendMessage(activeAccount.id, activeChatId, composer.trim());
+      const res = await vortexApi.sendMessage(activeAccount.id, activeChatId, composer.trim());
       setComposer('');
-      await loadMessages(activeChatId);
-      await loadChats();
+      pendingScrollActionRef.current = { type: 'bottom' };
+      setMessages((prev) => mergeDedupeMessages(prev, [res.message]));
+      prevLastMsgIdRef.current = res.message.id;
+      void loadChats({ append: false });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Send failed.');
+      setError(err instanceof Error ? err.message : isId ? 'Gagal mengirim pesan.' : 'Send failed.');
     } finally {
       setSending(false);
     }
@@ -189,16 +468,16 @@ export function StudioInboxView({
       setNotice(
         res.sentCount > 0
           ? isId
-            ? `${res.sentCount} read receipt dikirim ke WhatsApp.`
+            ? `${res.sentCount} tanda terima baca dikirim ke WhatsApp.`
             : `Sent ${res.sentCount} read receipt(s) to WhatsApp.`
           : isId
-            ? 'Tidak ada pesan menunggu read receipt.'
+            ? 'Tidak ada pesan menunggu tanda terima baca.'
             : 'No messages pending read receipt.'
       );
-      await loadMessages(activeChatId);
-      await loadChats();
+      await loadLatestMessages(activeChatId, false);
+      await loadChats({ append: false });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not send read receipts.');
+      setError(err instanceof Error ? err.message : isId ? 'Gagal mengirim tanda terima baca.' : 'Could not send read receipts.');
     } finally {
       setMarkingRead(false);
     }
@@ -210,10 +489,11 @@ export function StudioInboxView({
       await vortexApi.deleteChat(activeAccount.id, activeChatId);
       setConfirmDelete(false);
       setActiveChatId(null);
+      setActiveChatSnapshot(null);
       setMessages([]);
-      await loadChats();
+      await loadChats({ append: false });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Delete failed.');
+      setError(err instanceof Error ? err.message : isId ? 'Gagal menghapus riwayat.' : 'Delete failed.');
     }
   };
 
@@ -222,35 +502,43 @@ export function StudioInboxView({
       <GlassCard className="p-10 text-center space-y-2">
         <Inbox className="h-8 w-8 mx-auto text-[var(--md-on-surface-muted)]" />
         <p className="text-base font-semibold text-[var(--md-on-surface)]">
-          {isId ? 'Studio Inbox belum memiliki akun aktif' : 'No accounts available for Studio Inbox'}
+          {isId ? 'Studio Inbox belum memiliki akun WhatsApp' : 'No WhatsApp accounts in Studio Inbox'}
         </p>
         <p className="text-sm text-[var(--md-on-surface-muted)] max-w-md mx-auto">
           {isId
-            ? 'Tambahkan dan tautkan akun WhatsApp terlebih dahulu di menu Akun. Tidak ada chat contoh atau dummy yang ditampilkan di mode produksi.'
-            : 'Create and pair a WhatsApp account in Accounts first. No sample or mock chats are ever displayed in Studio Inbox.'}
+            ? 'Tambahkan dan tautkan akun WhatsApp di menu Multi-Akun atau Pairing & Sesi. Tidak ada percakapan contoh atau data palsu yang ditampilkan.'
+            : 'Add and pair a WhatsApp account in Multi-Account or Pairing first. No mock or sample chats are displayed.'}
         </p>
       </GlassCard>
     );
   }
 
-  const activeChat = chats.find((c) => c.chatId === activeChatId) ?? null;
+  const activeChat = activeChatSnapshot;
+  const filterTabs: Array<{ id: InboxFilter; label: string; count: number }> = [
+    { id: 'ALL', label: isId ? 'Semua' : 'All', count: counts.all },
+    { id: 'UNREPLIED', label: isId ? 'Belum Dibalas' : 'Unreplied', count: counts.unreplied },
+    { id: 'UNREAD', label: isId ? 'Belum Dibaca' : 'Unread', count: counts.unread },
+    { id: 'PRIVATE', label: isId ? 'Pribadi' : 'Private', count: counts.private },
+    { id: 'GROUP', label: isId ? 'Grup' : 'Groups', count: counts.group },
+  ];
+
+  const hasOlderMessages = messages.length < messagesTotal;
 
   return (
     <div className="space-y-4">
-      {/* Privacy & Read-Receipt Governance Strip */}
+      {/* Privacy & Account Strip */}
       <GlassCard className="px-4 py-3 flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div className="flex items-start gap-2.5 text-xs text-[var(--md-on-surface-variant)]">
           <Lock className="h-4 w-4 text-[var(--lg-success-text)] shrink-0 mt-0.5" />
           <div>
             <span className="font-semibold text-[var(--md-on-surface)]">
-              {isId ? 'Read Receipt Governance:' : 'Read Receipt Governance:'}{' '}
+              {isId ? 'Kebijakan Tanda Terima Baca:' : 'Read Receipt Policy:'}{' '}
               <span className="font-mono uppercase">{receiptStatus?.policy ?? activeAccount.config.readReceiptPolicy}</span>
             </span>
             <span className="block text-[11px] text-[var(--md-on-surface-muted)]">
-              {receiptStatus?.privacyNote ??
-                (isId
-                  ? 'Membuka chat di Studio Inbox hanya mengubah status lokal (viewed_in_inbox_at), tidak pernah mengirim centang biru.'
-                  : 'Opening a chat in Studio Inbox only updates local state and never sends WhatsApp read receipts.')}
+              {isId
+                ? 'Membuka chat di Studio Inbox hanya mengubah status lokal dan tidak mengirim centang biru ke WhatsApp. Status "Belum Dibalas" terpisah dari status baca.'
+                : 'Opening a chat here only updates local state and never sends blue ticks. "Unreplied" is tracked separately from read status.'}
             </span>
           </div>
         </div>
@@ -260,22 +548,29 @@ export function StudioInboxView({
           onChange={(e) => {
             onSelectAccount(e.target.value);
             setActiveChatId(null);
+            setActiveChatSnapshot(null);
             setMessages([]);
           }}
+          aria-label={isId ? 'Pilih akun WhatsApp' : 'Select WhatsApp account'}
           className="h-9 px-3 rounded-xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-xs font-medium text-[var(--md-on-surface)]"
         >
           {accounts.map((a) => (
             <option key={a.id} value={a.id}>
-              {a.label} ({a.runtime.state})
+              {a.label} · {a.runtime.state}
             </option>
           ))}
         </select>
       </GlassCard>
 
       {error && (
-        <div className="px-4 py-2.5 rounded-xl bg-[color-mix(in_srgb,var(--lg-error)_10%,transparent)] border border-[color-mix(in_srgb,var(--lg-error)_24%,transparent)] text-xs text-[var(--lg-error-text)] flex items-center gap-2">
-          <ShieldAlert className="h-4 w-4 shrink-0" />
-          <span>{error}</span>
+        <div className="px-4 py-2.5 rounded-xl bg-[color-mix(in_srgb,var(--lg-error)_10%,transparent)] border border-[color-mix(in_srgb,var(--lg-error)_24%,transparent)] text-xs text-[var(--lg-error-text)] flex items-center justify-between gap-2">
+          <span className="flex items-center gap-2">
+            <ShieldAlert className="h-4 w-4 shrink-0" />
+            {error}
+          </span>
+          <button type="button" onClick={() => setError(null)} className="cursor-pointer opacity-70 hover:opacity-100">
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
       {notice && (
@@ -284,156 +579,293 @@ export function StudioInboxView({
         </div>
       )}
 
-      {/* Split Pane Real Inbox */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-0 lg:min-h-[540px]">
+      {/* Split Pane WhatsApp Web-style Inbox */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:h-[calc(100vh-230px)] lg:min-h-[540px]">
         {/* Left Conversation List */}
-        <GlassCard className="lg:col-span-4 flex flex-col overflow-hidden">
-          <div className="p-3 border-b border-[var(--md-outline-variant)] space-y-2.5">
+        <GlassCard
+          className={`lg:col-span-4 flex flex-col overflow-hidden min-h-0 ${
+            activeChat ? 'hidden lg:flex' : 'flex'
+          }`}
+        >
+          <div className="p-3 border-b border-[var(--md-outline-variant)] space-y-2.5 shrink-0">
             <div className="relative">
-              <Search className="h-4 w-4 text-[var(--md-on-surface-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
+              <Search className="h-4 w-4 text-[var(--md-on-surface-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder={isId ? 'Cari percakapan…' : 'Search conversations…'}
-                className="w-full h-9 pl-9 pr-3 rounded-xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-xs text-[var(--md-on-surface)]"
+                type="search"
+                value={searchInput}
+                onChange={(e) => setSearchInput(e.target.value)}
+                placeholder={isId ? 'Cari nama, nomor, grup, atau isi pesan…' : 'Search name, number, group, or message…'}
+                className="w-full h-9 pl-9 pr-3 rounded-xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-xs text-[var(--md-on-surface)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--md-primary)]"
               />
             </div>
 
             <div className="flex flex-wrap gap-1.5">
-              {(['ALL', 'PRIVATE', 'GROUP', 'UNREAD'] as const).map((f) => (
-                <button
-                  key={f}
-                  type="button"
-                  onClick={() => setFilter(f)}
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer ${
-                    filter === f
-                      ? 'bg-[var(--md-primary)] text-[var(--md-on-primary)]'
-                      : 'bg-[var(--md-surface-container-low)] text-[var(--md-on-surface-variant)]'
-                  }`}
-                >
-                  {f}
-                </button>
-              ))}
+              {filterTabs.map((tab) => {
+                const active = filter === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setFilter(tab.id)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                      active
+                        ? 'bg-[var(--md-primary)] text-[var(--md-on-primary)]'
+                        : 'bg-[var(--md-surface-container-low)] text-[var(--md-on-surface-variant)] hover:text-[var(--md-on-surface)]'
+                    }`}
+                  >
+                    <span>{tab.label}</span>
+                    <span className={`tabular-nums text-[10px] ${active ? 'opacity-90' : 'text-[var(--md-on-surface-muted)]'}`}>
+                      {tab.count}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto max-h-[300px] lg:max-h-none divide-y divide-[var(--md-outline-variant)]">
-            {chats.length === 0 ? (
-              <div className="p-8 text-center text-xs text-[var(--md-on-surface-muted)]">
-                {isId
-                  ? 'Belum ada pesan masuk tersimpan di SQLite untuk akun ini.'
-                  : 'No persisted WhatsApp messages for this account yet.'}
+          <div className="flex-1 overflow-y-auto min-h-[280px] divide-y divide-[var(--md-outline-variant)]">
+            {loadingChats && chats.length === 0 ? (
+              <div className="p-8 text-center text-xs text-[var(--md-on-surface-muted)] flex items-center justify-center gap-2">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>{isId ? 'Memuat percakapan…' : 'Loading conversations…'}</span>
+              </div>
+            ) : chats.length === 0 ? (
+              <div className="p-8 text-center text-xs text-[var(--md-on-surface-muted)] space-y-1">
+                <p className="font-medium text-[var(--md-on-surface)]">
+                  {debouncedSearch
+                    ? isId
+                      ? 'Tidak ada hasil yang cocok'
+                      : 'No matching conversations'
+                    : filter === 'UNREPLIED'
+                      ? isId
+                        ? 'Semua pesan sudah dibalas'
+                        : 'No unreplied conversations'
+                      : isId
+                        ? 'Belum ada percakapan tersimpan'
+                        : 'No saved conversations yet'}
+                </p>
+                <p>
+                  {isId
+                    ? 'Pesan nyata yang disinkronkan dari WhatsApp akan muncul otomatis di sini.'
+                    : 'Real messages synced from WhatsApp will appear here automatically.'}
+                </p>
               </div>
             ) : (
-              chats.map((chat) => {
-                const selected = chat.chatId === activeChatId;
-                return (
-                  <button
-                    key={chat.chatId}
-                    type="button"
-                    onClick={() => {
-                      setActiveChatId(chat.chatId);
-                      setConfirmDelete(false);
-                    }}
-                    className={`w-full text-left p-3.5 transition-colors cursor-pointer ${
-                      selected
-                        ? 'bg-[var(--md-secondary-container)]'
-                        : 'hover:bg-[var(--md-surface-container-low)]'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-semibold text-[var(--md-on-surface)] truncate">
-                        {chat.displayName}
-                      </span>
-                      <span className="text-[10px] font-mono text-[var(--md-on-surface-muted)] shrink-0">
-                        {formatClock(chat.lastMessageAt)}
-                      </span>
-                    </div>
-                    <p className="text-xs text-[var(--md-on-surface-muted)] truncate mt-0.5">
-                      {chat.lastMessageFromMe ? 'You: ' : ''}
-                      {chat.lastMessageText || `[${chat.lastMessageKind}]`}
-                    </p>
-                    <div className="flex items-center gap-2 mt-1.5 text-[10px] text-[var(--md-on-surface-muted)]">
-                      <span>{chat.chatType}</span>
-                      {chat.unreadInInboxCount > 0 && (
-                        <span className="px-1.5 py-0.5 rounded bg-[var(--md-primary)] text-[var(--md-on-primary)] font-semibold">
-                          {chat.unreadInInboxCount} new
-                        </span>
-                      )}
-                      {chat.pendingReceiptCount > 0 && (
-                        <span className="text-[var(--lg-warning-text)]">
-                          {chat.pendingReceiptCount} unacked
-                        </span>
-                      )}
-                    </div>
-                  </button>
-                );
-              })
+              <>
+                {chats.map((chat) => {
+                  const selected = chat.chatId === activeChatId;
+                  const title = getChatTitle(chat);
+                  const subtitle = getChatSubtitle(chat, isId);
+                  return (
+                    <button
+                      key={chat.chatId}
+                      type="button"
+                      onClick={() => {
+                        setActiveChatId(chat.chatId);
+                        setActiveChatSnapshot(chat);
+                        setConfirmDelete(false);
+                      }}
+                      className={`w-full text-left px-3.5 py-3 flex items-start gap-3 transition-colors cursor-pointer ${
+                        selected
+                          ? 'bg-[var(--md-secondary-container)]'
+                          : 'hover:bg-[var(--md-surface-container-low)]'
+                      }`}
+                    >
+                      <ContactAvatar
+                        accountId={activeAccount.id}
+                        jid={chat.chatId}
+                        label={title}
+                        isGroup={chat.chatType === 'GROUP'}
+                        initialUrl={chat.avatarUrl ?? null}
+                        initialStatus={chat.avatarStatus ?? 'unknown'}
+                        size="md"
+                        fetchIfConnected={isConnected}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[13px] font-semibold text-[var(--md-on-surface)] truncate">
+                            {title}
+                          </span>
+                          <span className="text-[10px] font-mono tabular-nums text-[var(--md-on-surface-muted)] shrink-0">
+                            {formatListTime(chat.lastMessageAt, isId)}
+                          </span>
+                        </div>
+
+                        {subtitle && (
+                          <p className="text-[10px] text-[var(--md-on-surface-muted)] truncate mt-0.5">
+                            {subtitle}
+                          </p>
+                        )}
+
+                        <p className="text-xs text-[var(--md-on-surface-variant)] truncate mt-0.5">
+                          {chat.lastMessageFromMe ? (isId ? 'Anda: ' : 'You: ') : ''}
+                          {chat.lastMessageText || `[${chat.lastMessageKind}]`}
+                        </p>
+
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mt-1 text-[10px]">
+                          {chat.isUnreplied && (
+                            <span className="font-semibold text-[var(--lg-warning-text)]">
+                              {isId ? 'Belum dibalas' : 'Unreplied'}
+                            </span>
+                          )}
+                          {chat.unreadInInboxCount > 0 && (
+                            <span className="px-1.5 py-0.5 rounded bg-[var(--md-primary)] text-[var(--md-on-primary)] font-semibold tabular-nums">
+                              {chat.unreadInInboxCount}
+                            </span>
+                          )}
+                          {chat.isUnreplied && chat.unreadInInboxCount === 0 && (
+                            <span className="text-[var(--md-on-surface-muted)]">
+                              {isId ? 'Sudah dibuka' : 'Opened'}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+                {chats.length < chatsTotal && (
+                  <div className="p-3 text-center">
+                    <button
+                      type="button"
+                      disabled={loadingMoreChats}
+                      onClick={() => void loadChats({ append: true, currentLen: chats.length })}
+                      className="h-8 px-4 rounded-xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-xs font-medium text-[var(--md-on-surface)] hover:bg-[var(--md-secondary-container)] cursor-pointer disabled:opacity-50"
+                    >
+                      {loadingMoreChats
+                        ? isId
+                          ? 'Memuat…'
+                          : 'Loading…'
+                        : isId
+                          ? `Muat lainnya (${chatsTotal - chats.length})`
+                          : `Load more (${chatsTotal - chats.length})`}
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </div>
         </GlassCard>
 
-        {/* Right Conversation View */}
-        <GlassCard className="lg:col-span-8 flex flex-col overflow-hidden">
+        {/* Right Conversation Room */}
+        <GlassCard
+          className={`lg:col-span-8 flex flex-col overflow-hidden min-h-0 relative ${
+            !activeChat ? 'hidden lg:flex' : 'flex'
+          }`}
+        >
           {!activeChat ? (
-            <div className="flex-1 flex flex-col items-center justify-center p-10 text-center text-sm text-[var(--md-on-surface-muted)]">
-              <Database className="h-7 w-7 mb-2 opacity-60" />
-              <p>
+            <div className="flex-1 flex flex-col items-center justify-center p-10 text-center space-y-2">
+              <Database className="h-7 w-7 text-[var(--md-on-surface-muted)] opacity-60" />
+              <p className="text-sm font-medium text-[var(--md-on-surface)]">
+                {isId ? 'Pilih percakapan untuk mulai membaca' : 'Select a conversation to start reading'}
+              </p>
+              <p className="text-xs text-[var(--md-on-surface-muted)] max-w-sm">
                 {isId
-                  ? 'Pilih percakapan di kiri untuk membaca riwayat lokal.'
-                  : 'Select a conversation to view its persisted message history locally.'}
+                  ? 'Saat ruang chat dibuka, tampilan otomatis langsung ke pesan terbaru dan pesan lama dimuat saat Anda menggulir ke atas.'
+                  : 'Opening a chat jumps straight to the newest messages and lazily loads older history when you scroll up.'}
               </p>
             </div>
           ) : (
             <>
-              <div className="px-4 py-3 border-b border-[var(--md-outline-variant)] flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="text-sm font-bold text-[var(--md-on-surface)] truncate">
-                    {activeChat.displayName}
-                  </p>
-                  <p className="text-[11px] font-mono text-[var(--md-on-surface-muted)] truncate">
-                    {activeChat.chatId}
-                  </p>
+              {/* Chat Header */}
+              <div className="px-4 py-3 border-b border-[var(--md-outline-variant)] flex items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-3 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveChatId(null);
+                      setActiveChatSnapshot(null);
+                    }}
+                    aria-label={isId ? 'Kembali ke daftar chat' : 'Back to chat list'}
+                    className="lg:hidden h-8 w-8 inline-flex items-center justify-center rounded-xl text-[var(--md-on-surface-variant)] hover:bg-[var(--md-surface-container-low)] cursor-pointer shrink-0"
+                  >
+                    <ArrowLeft className="h-4 w-4" />
+                  </button>
+                  <ContactAvatar
+                    accountId={activeAccount.id}
+                    jid={activeChat.chatId}
+                    label={getChatTitle(activeChat)}
+                    isGroup={activeChat.chatType === 'GROUP'}
+                    initialUrl={activeChat.avatarUrl ?? null}
+                    initialStatus={activeChat.avatarStatus ?? 'unknown'}
+                    size="md"
+                    fetchIfConnected={isConnected}
+                  />
+                  <div className="min-w-0">
+                    <p className="text-sm font-bold text-[var(--md-on-surface)] truncate">
+                      {getChatTitle(activeChat)}
+                    </p>
+                    <p className="text-[11px] text-[var(--md-on-surface-muted)] truncate tabular-nums">
+                      {activeChat.chatType === 'GROUP'
+                        ? isId
+                          ? `Grup · ${messagesTotal} pesan tersimpan`
+                          : `Group · ${messagesTotal} saved messages`
+                        : activeChat.isSavedContact
+                          ? isId
+                            ? `Kontak tersimpan · ${messagesTotal} pesan`
+                            : `Saved contact · ${messagesTotal} messages`
+                          : activeChat.profileName
+                            ? isId
+                              ? `Belum disimpan · Profil WhatsApp`
+                              : `Unsaved · WhatsApp Profile`
+                            : isId
+                              ? 'Belum disimpan'
+                              : 'Unsaved'}
+                      {activeChat.isUnreplied ? (isId ? ' · Belum dibalas' : ' · Unreplied') : ''}
+                    </p>
+                    {experienceMode === 'TECHNICAL' && (
+                      <p className="text-[10px] font-mono text-[var(--md-on-surface-muted)] truncate opacity-75">
+                        {activeChat.chatId}
+                      </p>
+                    )}
+                  </div>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
                     disabled={
                       markingRead ||
                       activeAccount.config.readReceiptPolicy === 'never' ||
-                      activeAccount.runtime.state !== 'CONNECTED'
+                      !isConnected
                     }
                     onClick={handleMarkRead}
                     title={
                       activeAccount.config.readReceiptPolicy === 'never'
                         ? isId
-                          ? 'Policy read receipt akun ini adalah "never"'
-                          : 'Account read receipt policy is "never"'
+                          ? 'Kebijakan tanda terima baca akun ini diatur ke "never"'
+                          : 'Read receipt policy is set to "never"'
                         : isId
-                          ? 'Kirim read receipt secara eksplisit ke WhatsApp'
-                          : 'Explicitly send read receipts to WhatsApp'
+                          ? 'Kirim tanda terima baca secara manual ke WhatsApp'
+                          : 'Manually send read receipts to WhatsApp'
                     }
-                    className="h-8 px-3 rounded-xl bg-[var(--md-secondary-container)] text-[var(--md-primary)] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                    className="h-8 px-3 rounded-xl bg-[var(--md-secondary-container)] text-[var(--md-primary)] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer whitespace-nowrap"
                   >
                     <CheckCheck className="h-3.5 w-3.5" />
-                    <span>{isId ? 'Mark Read on WA' : 'Mark Read on WA'}</span>
+                    <span className="hidden sm:inline">{isId ? 'Tandai Dibaca WA' : 'Mark Read WA'}</span>
                   </button>
 
                   {confirmDelete ? (
-                    <button
-                      type="button"
-                      onClick={handleDeleteChat}
-                      className="h-8 px-3 rounded-xl bg-[var(--lg-error)] text-white text-xs font-semibold cursor-pointer"
-                    >
-                      {isId ? 'Hapus Lokal' : 'Confirm Delete'}
-                    </button>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={handleDeleteChat}
+                        className="h-8 px-2.5 rounded-xl bg-[var(--lg-error)] text-white text-xs font-semibold cursor-pointer"
+                      >
+                        {isId ? 'Hapus' : 'Delete'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDelete(false)}
+                        className="h-8 px-2 rounded-xl border border-[var(--md-outline-variant)] text-xs cursor-pointer"
+                      >
+                        {isId ? 'Batal' : 'Cancel'}
+                      </button>
+                    </div>
                   ) : (
                     <button
                       type="button"
                       onClick={() => setConfirmDelete(true)}
-                      className="h-8 px-2.5 rounded-xl border border-[var(--md-outline-variant)] text-[var(--lg-error-text)] cursor-pointer"
+                      className="h-8 w-8 inline-flex items-center justify-center rounded-xl border border-[var(--md-outline-variant)] text-[var(--lg-error-text)] hover:bg-[color-mix(in_srgb,var(--lg-error)_8%,transparent)] cursor-pointer"
                       aria-label={isId ? 'Hapus riwayat chat lokal' : 'Delete local chat history'}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -442,112 +874,201 @@ export function StudioInboxView({
                 </div>
               </div>
 
-              <div className="flex-1 overflow-y-auto p-4 space-y-3 max-h-[420px]">
-                {messages.map((m) => (
-                  <div
-                    key={m.id}
-                    className={`flex flex-col ${m.fromMe ? 'items-end' : 'items-start'}`}
-                  >
-                    <div
-                      className={`max-w-[82%] rounded-2xl px-3.5 py-2.5 text-sm space-y-1.5 ${
-                        m.fromMe
-                          ? 'bg-[var(--md-primary)] text-[var(--md-on-primary)]'
-                          : 'bg-[var(--md-surface-container-low)] text-[var(--md-on-surface)] border border-[var(--md-outline-variant)]'
-                      }`}
+              {/* Chronological Message Stream (Old top -> New bottom) */}
+              <div
+                ref={scrollBoxRef}
+                onScroll={handleScroll}
+                className="flex-1 overflow-y-auto px-4 py-3 space-y-2.5 min-h-[320px] max-h-[60vh] lg:max-h-none"
+              >
+                {hasOlderMessages && (
+                  <div className="text-center pb-2">
+                    <button
+                      type="button"
+                      disabled={loadingOlder}
+                      onClick={() => void loadOlderMessages()}
+                      className="h-7 px-3 rounded-lg bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-[11px] font-medium text-[var(--md-on-surface-variant)] hover:text-[var(--md-on-surface)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                     >
-                      {m.isGroup && !m.fromMe && (
-                        <p className="text-[11px] font-semibold opacity-80">{m.senderName}</p>
-                      )}
+                      {loadingOlder && <Loader2 className="h-3 w-3 animate-spin" />}
+                      <span>
+                        {loadingOlder
+                          ? isId
+                            ? 'Memuat pesan lama…'
+                            : 'Loading older messages…'
+                          : isId
+                            ? `Muat pesan sebelumnya (${messagesTotal - messages.length})`
+                            : `Load older messages (${messagesTotal - messages.length})`}
+                      </span>
+                    </button>
+                  </div>
+                )}
 
-                      {m.quoted && (
-                        <div className="border-l-2 border-current/40 pl-2 py-0.5 text-[11px] opacity-80">
-                          <span className="font-semibold block">{m.quoted.senderName}</span>
-                          <span className="line-clamp-2">{m.quoted.text}</span>
-                        </div>
-                      )}
+                {loadingMessages && messages.length === 0 ? (
+                  <div className="py-16 text-center text-xs text-[var(--md-on-surface-muted)] flex items-center justify-center gap-2">
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>{isId ? 'Memuat pesan terbaru…' : 'Loading latest messages…'}</span>
+                  </div>
+                ) : messages.length === 0 ? (
+                  <div className="py-16 text-center text-xs text-[var(--md-on-surface-muted)]">
+                    {isId ? 'Belum ada pesan pada percakapan ini.' : 'No messages in this conversation yet.'}
+                  </div>
+                ) : (
+                  messages.map((m, idx) => {
+                    const prev = idx > 0 ? messages[idx - 1] : null;
+                    const dayLabel = formatDayLabel(m.timestampMs, isId);
+                    const showDay = !prev || formatDayLabel(prev.timestampMs, isId) !== dayLabel;
+                    const senderLabel =
+                      m.senderDisplayLabel ||
+                      (m.fromMe ? (isId ? 'Anda' : 'You') : m.senderName && !m.senderName.includes('@') ? m.senderName : m.senderPhone || (isId ? 'Kontak WhatsApp' : 'WhatsApp Contact'));
 
-                      {m.media && m.media.available && (
-                        <StoredMediaPreview
-                          url={`/api/accounts/${encodeURIComponent(activeAccount.id)}/media/${encodeURIComponent(m.media.id)}`}
-                          kind={m.kind}
-                          fileName={m.media.fileName}
-                        />
-                      )}
-
-                      {m.text && <p className="whitespace-pre-wrap break-words">{m.text}</p>}
-
-                      {m.editedFromText && (
-                        <p className="text-[10px] opacity-75 italic">
-                          edited (before: {m.editedFromText})
-                        </p>
-                      )}
-
-                      <div className="flex flex-wrap items-center gap-2 text-[10px] opacity-75 pt-0.5">
-                        <span>{formatClock(m.timestampMs)}</span>
-                        {m.isViewOnce && <span className="font-semibold">VIEW-ONCE</span>}
-                        {m.isDeleted && (
-                          <span
-                            className={`font-semibold ${
+                    return (
+                      <React.Fragment key={m.id}>
+                        {showDay && (
+                          <div className="flex justify-center py-1">
+                            <span className="text-[10px] font-medium text-[var(--md-on-surface-muted)] bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] rounded-lg px-2.5 py-0.5">
+                              {dayLabel}
+                            </span>
+                          </div>
+                        )}
+                        <div className={`flex flex-col ${m.fromMe ? 'items-end' : 'items-start'}`}>
+                          <div
+                            className={`max-w-[85%] sm:max-w-[78%] rounded-2xl px-3.5 py-2.5 text-sm space-y-1.5 ${
                               m.fromMe
-                                ? 'px-1.5 py-0.5 rounded bg-[var(--md-on-primary)]/15 text-[var(--md-on-primary)]'
-                                : 'text-[var(--lg-error-text)]'
+                                ? 'bg-[var(--md-primary)] text-[var(--md-on-primary)]'
+                                : 'bg-[var(--md-surface-container-low)] text-[var(--md-on-surface)] border border-[var(--md-outline-variant)]'
                             }`}
                           >
-                            DELETED
-                          </span>
-                        )}
-                        {!m.fromMe && (
-                          <>
-                            <span title={`Saved locally at ${formatClock(m.persistedAt)}`} className="inline-flex items-center gap-0.5">
-                              <Database className="h-2.5 w-2.5" />
-                              saved
-                            </span>
-                            {m.viewedInInboxAt && (
-                              <span title={`Viewed locally at ${formatClock(m.viewedInInboxAt)}`} className="inline-flex items-center gap-0.5">
-                                <Eye className="h-2.5 w-2.5" />
-                                local
-                              </span>
+                            {m.isGroup && !m.fromMe && (
+                              <p className="text-[11px] font-semibold text-[var(--md-primary)]">
+                                {senderLabel}
+                                {m.senderIsSaved === false && !m.senderProfileName && (
+                                  <span className="ml-1.5 text-[10px] font-normal text-[var(--md-on-surface-muted)]">
+                                    ({isId ? 'Belum disimpan' : 'Unsaved'})
+                                  </span>
+                                )}
+                              </p>
                             )}
-                            {m.receiptSentAt ? (
-                              <span title={`Receipt sent to WhatsApp at ${formatClock(m.receiptSentAt)}`} className="inline-flex items-center gap-0.5 text-[var(--md-primary)]">
-                                <CheckCheck className="h-3 w-3" />
-                                receipt sent
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-0.5 opacity-70">
-                                <Check className="h-2.5 w-2.5" />
-                                no receipt
-                              </span>
+
+                            {m.quoted && (
+                              <div className="border-l-2 border-current/40 pl-2 py-0.5 text-[11px] opacity-85">
+                                <span className="font-semibold block truncate">{m.quoted.senderName}</span>
+                                <span className="line-clamp-2">{m.quoted.text || `[${m.quoted.kind}]`}</span>
+                              </div>
                             )}
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                ))}
+
+                            {m.media && m.media.available && (
+                              <StoredMediaPreview
+                                url={`/api/accounts/${encodeURIComponent(activeAccount.id)}/media/${encodeURIComponent(m.media.id)}`}
+                                kind={m.kind}
+                                fileName={m.media.fileName}
+                                isId={isId}
+                              />
+                            )}
+
+                            {m.text && <p className="whitespace-pre-wrap break-words leading-relaxed">{m.text}</p>}
+
+                            {m.editedFromText && (
+                              <p className="text-[10px] opacity-75 italic">
+                                {isId ? 'Diedit dari: ' : 'Edited from: '}
+                                {m.editedFromText}
+                              </p>
+                            )}
+
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] opacity-75 pt-0.5 tabular-nums">
+                              <span>{formatClock(m.timestampMs)}</span>
+                              {m.isAutomated && (
+                                <span className="font-medium">
+                                  {isId ? 'Otomatis' : 'Automated'}
+                                </span>
+                              )}
+                              {m.isViewOnce && <span className="font-semibold">{isId ? 'Sekali Lihat' : 'View-Once'}</span>}
+                              {m.isDeleted && (
+                                <span
+                                  className={`font-semibold ${
+                                    m.fromMe ? 'opacity-95 underline' : 'text-[var(--lg-error-text)]'
+                                  }`}
+                                >
+                                  {isId ? 'Dihapus pengirim' : 'Deleted'}
+                                </span>
+                              )}
+                              {!m.fromMe && (
+                                <>
+                                  <span title={isId ? 'Tersimpan lokal' : 'Saved locally'} className="inline-flex items-center gap-0.5">
+                                    <Database className="h-2.5 w-2.5" />
+                                    {isId ? 'lokal' : 'saved'}
+                                  </span>
+                                  {m.viewedInInboxAt && (
+                                    <span title={isId ? 'Dilihat di Studio Inbox' : 'Viewed in Studio Inbox'} className="inline-flex items-center gap-0.5">
+                                      <Eye className="h-2.5 w-2.5" />
+                                      {isId ? 'dibuka' : 'opened'}
+                                    </span>
+                                  )}
+                                  {m.receiptSentAt ? (
+                                    <span
+                                      title={isId ? 'Tanda terima baca terkirim ke WhatsApp' : 'Read receipt sent to WhatsApp'}
+                                      className="inline-flex items-center gap-0.5 text-[var(--md-primary)]"
+                                    >
+                                      <CheckCheck className="h-3 w-3" />
+                                      {isId ? 'WA terbaca' : 'WA read'}
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-0.5 opacity-70">
+                                      <Check className="h-2.5 w-2.5" />
+                                      {isId ? 'belum centang biru' : 'no receipt'}
+                                    </span>
+                                  )}
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </React.Fragment>
+                    );
+                  })
+                )}
               </div>
 
-              <form onSubmit={handleSend} className="p-3 border-t border-[var(--md-outline-variant)] flex gap-2">
+              {/* Floating New Message / Back to Latest Button */}
+              {showJumpBottom && (
+                <button
+                  type="button"
+                  onClick={() => scrollToBottom('smooth')}
+                  className="absolute bottom-[74px] right-5 h-9 px-3 rounded-full bg-[var(--md-primary)] text-[var(--md-on-primary)] text-xs font-semibold shadow-md inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <ArrowDown className="h-3.5 w-3.5" />
+                  <span>
+                    {newIncomingWhileUp > 0
+                      ? isId
+                        ? `${newIncomingWhileUp} pesan baru`
+                        : `${newIncomingWhileUp} new`
+                      : isId
+                        ? 'Ke pesan terbaru'
+                        : 'Latest'}
+                  </span>
+                </button>
+              )}
+
+              {/* Composer */}
+              <form onSubmit={handleSend} className="p-3 border-t border-[var(--md-outline-variant)] flex gap-2 shrink-0">
                 <input
                   type="text"
                   value={composer}
                   onChange={(e) => setComposer(e.target.value)}
-                  disabled={activeAccount.runtime.state !== 'CONNECTED'}
+                  disabled={!isConnected}
                   placeholder={
-                    activeAccount.runtime.state === 'CONNECTED'
+                    isConnected
                       ? isId
                         ? 'Tulis balasan WhatsApp…'
                         : 'Write a WhatsApp reply…'
                       : isId
-                        ? 'Hubungkan akun di Pairing / QR untuk mengirim pesan'
-                        : 'Connect account in Pair / QR to send messages'
+                        ? 'Hubungkan akun di Pairing & Sesi untuk membalas'
+                        : 'Connect account in Pairing to reply'
                   }
-                  className="flex-1 h-10 px-4 rounded-xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-sm text-[var(--md-on-surface)] disabled:opacity-50"
+                  className="flex-1 h-10 px-4 rounded-xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-sm text-[var(--md-on-surface)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--md-primary)]"
                 />
                 <button
                   type="submit"
-                  disabled={sending || !composer.trim() || activeAccount.runtime.state !== 'CONNECTED'}
-                  className="h-10 px-4 rounded-xl bg-[var(--md-primary)] text-[var(--md-on-primary)] text-sm font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                  disabled={sending || !composer.trim() || !isConnected}
+                  className="h-10 px-4 rounded-xl bg-[var(--md-primary)] text-[var(--md-on-primary)] text-sm font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer shrink-0"
                 >
                   <Send className="h-4 w-4" />
                   <span>{isId ? 'Kirim' : 'Send'}</span>

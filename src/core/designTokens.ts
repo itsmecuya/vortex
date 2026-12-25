@@ -89,6 +89,8 @@ export type NavRoute =
   | 'parity'
   | 'groups'
   | 'moderation'
+  | 'contacts'
+  | 'media_library'
   | 'media'
   | 'scheduler'
   | 'ai'
@@ -112,6 +114,8 @@ export interface BotRuntimeConfig {
   antiEditEnabled: boolean;
   autoLikeStatus: boolean;
   autoReadStatus: boolean;
+  autoDownloadStatus?: boolean;
+  autoSyncContacts?: boolean;
   antiCallEnabled: boolean;
   reactionCommands: boolean;
   maxMb: number;
@@ -139,8 +143,10 @@ export const DEFAULT_BOT_CONFIG: BotRuntimeConfig = {
   autoSaveViewOnce: true,
   antiDeleteMode: 'private',
   antiEditEnabled: true,
-  autoLikeStatus: true,
+  autoLikeStatus: false,
   autoReadStatus: false,
+  autoDownloadStatus: true,
+  autoSyncContacts: true,
   antiCallEnabled: false,
   reactionCommands: true,
   maxMb: 60,
@@ -150,8 +156,8 @@ export const DEFAULT_BOT_CONFIG: BotRuntimeConfig = {
   warnLimit: 3,
   aiName: 'Riri',
   aiGroupMode: 'private',
-  startupMessage: false,
-  updateNotify: false,
+  startupMessage: true,
+  updateNotify: true,
   sudoNumbers: [],
   saveEmojis: ['💾'],
 };

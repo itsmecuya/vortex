@@ -19,6 +19,7 @@ import type {
   AccountConfig,
   AccountRecord,
   AccountRuntimeSnapshot,
+  AvatarStatus,
   ConnectionState,
   ConversationSummary,
   DisconnectCategory,
@@ -35,7 +36,12 @@ import { VortexDatabase } from './database.ts';
 import { RedactedLogger, sanitizeErrorMessage } from './logger.ts';
 import { MediaEngine } from './mediaEngine.ts';
 import { PluginEngine } from './pluginEngine.ts';
-import { isOwnerSender, isSudoSender, normalizeDigits, parseCommandText } from './commandParser.ts';
+import {
+  canonicalizePhoneDigits,
+  normalizeDigits,
+  parseCommandText,
+  resolveSenderAuthority,
+} from './commandParser.ts';
 import {
   buildReadReceiptKeys,
   canManualMarkRead,
@@ -52,6 +58,7 @@ import {
   isSingleGraphemeTrigger,
   isWithinBusinessHours,
   normalizeBareJid,
+  resolveAutoForwardDestinations,
   resolveViewOnceDestination,
   shouldAutoForwardMessage,
 } from './automationEngine.ts';
@@ -563,6 +570,8 @@ export class WhatsAppAccountRuntime {
   private readonly automationLastFired = new Map<string, number>();
   private readonly afkLastFired = new Map<string, number>();
   private readonly businessHoursLastFired = new Map<string, number>();
+  private readonly avatarInFlight = new Map<string, Promise<{ url: string | null; status: AvatarStatus }>>();
+  private startupNotifiedForConnectedAt: number | null = null;
   private channelFollowInFlight: Promise<void> | null = null;
   private readonly mediaDownloader?: (waMsg: WAMessage) => Promise<Buffer>;
 
@@ -1016,7 +1025,10 @@ export class WhatsAppAccountRuntime {
         sock.ev.on('groups.update', (list) => {
           if (this.sock !== sock) return;
           for (const g of list) {
-            if (g.id) this.groupMetaCache.delete(g.id);
+            if (g.id) {
+              this.groupMetaCache.delete(g.id);
+              this.db.invalidateAvatarCache(this.accountId, g.id);
+            }
           }
         });
 
@@ -1371,6 +1383,30 @@ export class WhatsAppAccountRuntime {
         await this.syncReadReceiptsPrivacy(account.config.readReceiptsPrivacySync).catch(() => undefined);
       }
 
+      // Send optional startup notification once per connection if enabled
+      if (
+        account &&
+        account.config.startupMessage &&
+        this.connectedAt !== null &&
+        this.startupNotifiedForConnectedAt !== this.connectedAt
+      ) {
+        this.startupNotifiedForConnectedAt = this.connectedAt;
+        const ownerDigits = !isPlaceholderOwnerNumber(account.config.ownerNumber)
+          ? canonicalizePhoneDigits(account.config.ownerNumber)
+          : '';
+        const targetJid = ownerDigits
+          ? `${ownerDigits}@s.whatsapp.net`
+          : normalizeBareJid(this.connectedJid);
+        if (targetJid) {
+          const msgText =
+            `WA AGENT aktif & terhubung.\n` +
+            `Akun: ${account.label}\n` +
+            `Mode: ${account.config.mode === 'private' ? 'Private (Owner & Developer)' : 'Public'}\n` +
+            `Prefix: ${account.config.prefix}`;
+          await this.sendText(targetJid, msgText, undefined, { isAutomated: true }).catch(() => undefined);
+        }
+      }
+
       // Safety: Never auto-follow WhatsApp channels on startup, initial pairing, reconnect, or recovery.
       // Official channel metadata inspection and newsletterFollow require explicit user action + confirmation.
       return;
@@ -1602,15 +1638,23 @@ export class WhatsAppAccountRuntime {
 
         const { content, isViewOnce } = unwrapMessageContent(waMsg.message);
 
-        // Handle View Once reaction trigger (owner / sudo only, strictly verified View Once)
+        // Handle View Once reaction trigger (owner / developer / sudo only, strictly verified View Once)
         const reaction = content.reactionMessage as { text?: string; key?: { remoteJid?: string; id?: string; participant?: string } } | undefined;
         if (reaction?.text && reaction.key?.id && payload.type === 'notify') {
           const reactSaveEnabled =
             account.config.viewOnceAutoReaction !== false &&
             this.db.getKv(`reactsave:${this.accountId}`) !== 'off';
-          const isOwnerR = isOwnerSender(senderDigits, fromMe, account.config);
-          const isSudoR = isSudoSender(senderDigits, isOwnerR, account.config);
-          if (reactSaveEnabled && (isOwnerR || isSudoR)) {
+          const resolvedLidPhoneR = senderJid.endsWith('@lid')
+            ? this.db.resolveLidToPhone(this.accountId, senderJid)
+            : null;
+          const reactAuth = resolveSenderAuthority({
+            senderJid,
+            participantJid,
+            resolvedPhoneDigits: resolvedLidPhoneR,
+            isFromMe: fromMe,
+            config: account.config,
+          });
+          if (reactSaveEnabled && (reactAuth.isOwner || reactAuth.isSudo)) {
             const norm = (e: string) => e.replace(/\uFE0F/g, '');
             const matchesConfiguredEmoji =
               account.config.viewOnceReactionAnyEmoji !== false ||
@@ -1795,8 +1839,19 @@ export class WhatsAppAccountRuntime {
         // Only process live notify events for hooks/commands/auto-receipts
         if (payload.type !== 'notify') continue;
 
-        const isOwner = isOwnerSender(senderDigits, fromMe, account.config);
-        const isSudo = isSudoSender(senderDigits, isOwner, account.config);
+        const resolvedLidPhone =
+          (participantJid?.endsWith('@lid') ? this.db.resolveLidToPhone(this.accountId, participantJid) : null) ||
+          (senderJid.endsWith('@lid') ? this.db.resolveLidToPhone(this.accountId, senderJid) : null);
+        const senderAuth = resolveSenderAuthority({
+          senderJid,
+          participantJid,
+          resolvedPhoneDigits: resolvedLidPhone,
+          isFromMe: fromMe,
+          config: account.config,
+        });
+        const isDeveloper = senderAuth.isDeveloper;
+        const isOwner = senderAuth.isOwner;
+        const isSudo = senderAuth.isSudo;
 
         // Resolve sticker SHA-256 command binding if applicable
         let commandText = classified.text;
@@ -1855,46 +1910,33 @@ export class WhatsAppAccountRuntime {
 
         if (fromMe && !isCommand) continue;
 
-        // Opt-in Auto Forward Private Chat (explicitly disabled by default; respects whitelist/blacklist, media/text filter, dedup, anti-loop)
+        // Opt-in Auto Forward Private Chat (explicitly disabled by default; supports single or multiple targets, whitelist/blacklist, media/text filter, dedup, anti-loop)
         if (!fromMe && !isGroup && account.config.autoForwardEnabled && this.sock) {
           const lists = this.db.getEffectiveAccessLists(this.accountId, 'auto_forward');
-          const fwdCheck = shouldAutoForwardMessage({
-            enabled: account.config.autoForwardEnabled,
-            fromMe,
-            isGroup,
-            destinationJid: account.config.autoForwardDestinationJid,
-            chatId,
-            senderJid,
-            kind: classified.kind,
-            text: classified.text || classified.caption || '',
-            mediaFilter: account.config.autoForwardMediaFilter ?? [],
-            textFilter: account.config.autoForwardTextFilter ?? '',
-            whitelist: lists.whitelist,
-            blacklist: lists.blacklist,
-            whitelistEnabled: lists.whitelist.length > 0,
-            blacklistEnabled: lists.blacklist.length > 0,
+          const destinations = resolveAutoForwardDestinations({
+            targets: account.config.autoForwardTargets,
+            legacyDestinationJid: account.config.autoForwardDestinationJid,
+            sourceChatId: chatId,
           });
-          if (fwdCheck.forward && fwdCheck.destinationJid) {
-            if (this.db.hasAutoForwardSent(this.accountId, waMessageId, fwdCheck.destinationJid)) {
-              this.db.addAutoForwardLog({
-                id: `af-${crypto.randomBytes(6).toString('hex')}`,
-                accountId: this.accountId,
-                sourceChatId: chatId,
-                sourceMessageId: waMessageId,
-                senderJid,
-                destinationJid: fwdCheck.destinationJid,
-                kind: classified.kind,
-                status: 'SKIPPED_DUPLICATE',
-                error: null,
-              });
-            } else {
-              try {
-                const header = `↪ Auto-Forward (${senderName}):\n`;
-                if (classified.text) {
-                  await this.sendText(fwdCheck.destinationJid, `${header}${classified.text}`);
-                } else {
-                  await this.sendText(fwdCheck.destinationJid, `${header}[${classified.kind}]${classified.caption ? ` ${classified.caption}` : ''}`);
-                }
+          for (const destCandidate of destinations) {
+            const fwdCheck = shouldAutoForwardMessage({
+              enabled: account.config.autoForwardEnabled,
+              fromMe,
+              isGroup,
+              destinationJid: destCandidate,
+              chatId,
+              senderJid,
+              kind: classified.kind,
+              text: classified.text || classified.caption || '',
+              mediaFilter: account.config.autoForwardMediaFilter ?? [],
+              textFilter: account.config.autoForwardTextFilter ?? '',
+              whitelist: lists.whitelist,
+              blacklist: lists.blacklist,
+              whitelistEnabled: lists.whitelist.length > 0,
+              blacklistEnabled: lists.blacklist.length > 0,
+            });
+            if (fwdCheck.forward && fwdCheck.destinationJid) {
+              if (this.db.hasAutoForwardSent(this.accountId, waMessageId, fwdCheck.destinationJid)) {
                 this.db.addAutoForwardLog({
                   id: `af-${crypto.randomBytes(6).toString('hex')}`,
                   accountId: this.accountId,
@@ -1903,21 +1945,41 @@ export class WhatsAppAccountRuntime {
                   senderJid,
                   destinationJid: fwdCheck.destinationJid,
                   kind: classified.kind,
-                  status: 'SENT',
+                  status: 'SKIPPED_DUPLICATE',
                   error: null,
                 });
-              } catch (err) {
-                this.db.addAutoForwardLog({
-                  id: `af-${crypto.randomBytes(6).toString('hex')}`,
-                  accountId: this.accountId,
-                  sourceChatId: chatId,
-                  sourceMessageId: waMessageId,
-                  senderJid,
-                  destinationJid: fwdCheck.destinationJid,
-                  kind: classified.kind,
-                  status: 'FAILED',
-                  error: sanitizeErrorMessage(err),
-                });
+              } else {
+                try {
+                  const header = `↪ Auto-Forward (${senderName}):\n`;
+                  if (classified.text) {
+                    await this.sendText(fwdCheck.destinationJid, `${header}${classified.text}`, undefined, { isAutomated: true });
+                  } else {
+                    await this.sendText(fwdCheck.destinationJid, `${header}[${classified.kind}]${classified.caption ? ` ${classified.caption}` : ''}`, undefined, { isAutomated: true });
+                  }
+                  this.db.addAutoForwardLog({
+                    id: `af-${crypto.randomBytes(6).toString('hex')}`,
+                    accountId: this.accountId,
+                    sourceChatId: chatId,
+                    sourceMessageId: waMessageId,
+                    senderJid,
+                    destinationJid: fwdCheck.destinationJid,
+                    kind: classified.kind,
+                    status: 'SENT',
+                    error: null,
+                  });
+                } catch (err) {
+                  this.db.addAutoForwardLog({
+                    id: `af-${crypto.randomBytes(6).toString('hex')}`,
+                    accountId: this.accountId,
+                    sourceChatId: chatId,
+                    sourceMessageId: waMessageId,
+                    senderJid,
+                    destinationJid: fwdCheck.destinationJid,
+                    kind: classified.kind,
+                    status: 'FAILED',
+                    error: sanitizeErrorMessage(err),
+                  });
+                }
               }
             }
           }
@@ -1945,7 +2007,7 @@ export class WhatsAppAccountRuntime {
               const { rule, branch, responseText } = evalRes.match;
               this.automationLastFired.set(`${rule.id}|${chatId}`, Date.now());
               try {
-                await this.sendText(chatId, responseText, waMsg);
+                await this.sendText(chatId, responseText, waMsg, { isAutomated: true });
                 this.db.addAutomationLog({
                   id: `al-${crypto.randomBytes(8).toString('hex')}`,
                   accountId: this.accountId,
@@ -1981,7 +2043,7 @@ export class WhatsAppAccountRuntime {
               const last = this.afkLastFired.get(chatId) ?? 0;
               if (nowMs - last >= cooldownMs) {
                 this.afkLastFired.set(chatId, nowMs);
-                await this.sendText(chatId, account.config.afkMessage.trim(), waMsg).catch(() => undefined);
+                await this.sendText(chatId, account.config.afkMessage.trim(), waMsg, { isAutomated: true }).catch(() => undefined);
               }
             } else if (
               account.config.businessHoursEnabled &&
@@ -1991,7 +2053,7 @@ export class WhatsAppAccountRuntime {
               const last = this.businessHoursLastFired.get(chatId) ?? 0;
               if (nowMs - last >= cooldownMs) {
                 this.businessHoursLastFired.set(chatId, nowMs);
-                await this.sendText(chatId, account.config.businessHoursAwayMessage.trim(), waMsg).catch(() => undefined);
+                await this.sendText(chatId, account.config.businessHoursAwayMessage.trim(), waMsg, { isAutomated: true }).catch(() => undefined);
               }
             }
           }
@@ -2007,6 +2069,7 @@ export class WhatsAppAccountRuntime {
             senderDigits,
             senderName,
             isGroup,
+            isDeveloper,
             isOwner,
             isSudo,
             isFromMe: fromMe,
@@ -2014,7 +2077,7 @@ export class WhatsAppAccountRuntime {
             text: classified.text,
             kind: classified.kind,
             reply: async (t) => {
-              await this.sendText(chatId, t, waMsg);
+              await this.sendText(chatId, t, waMsg, { isAutomated: true });
             },
             deleteMessage: async () => {
               if (this.sock) {
@@ -2065,6 +2128,7 @@ export class WhatsAppAccountRuntime {
             senderDigits,
             senderName,
             isGroup,
+            isDeveloper,
             isOwner,
             isSudo,
             isFromMe: fromMe,
@@ -2087,7 +2151,7 @@ export class WhatsAppAccountRuntime {
             },
             geminiApiKey: geminiKey,
             reply: async (t) => {
-              await this.sendText(chatId, t, waMsg);
+              await this.sendText(chatId, t, waMsg, { isAutomated: true });
             },
             sendMedia: async (p) => {
               return this.sendMedia(p.toJid ?? chatId, p, waMsg);
@@ -2539,7 +2603,7 @@ export class WhatsAppAccountRuntime {
           });
           if (allowed.allowed) {
             const validOwnerDigits = !isPlaceholderOwnerNumber(account.config.ownerNumber)
-              ? normalizeDigits(account.config.ownerNumber)
+              ? canonicalizePhoneDigits(account.config.ownerNumber)
               : '';
             const target =
               account.config.antiDeleteMode === 'chat'
@@ -2550,7 +2614,9 @@ export class WhatsAppAccountRuntime {
             if (target) {
               await this.sendText(
                 target,
-                `Anti-Delete [Recovered Copy] (${deleted.senderName}): ${deleted.text || `[${deleted.kind}]`}`
+                `Anti-Delete [Recovered Copy] (${deleted.senderName}): ${deleted.text || `[${deleted.kind}]`}`,
+                undefined,
+                { isAutomated: true }
               ).catch(() => undefined);
             }
           }
@@ -2565,7 +2631,7 @@ export class WhatsAppAccountRuntime {
         if (cls.text) {
           const diff = this.db.recordMessageEdit(this.accountId, chatId, waMessageId, cls.text);
           const validOwnerDigits = !isPlaceholderOwnerNumber(account.config.ownerNumber)
-            ? normalizeDigits(account.config.ownerNumber)
+            ? canonicalizePhoneDigits(account.config.ownerNumber)
             : '';
           if (diff && this.sock && validOwnerDigits && !diff.message.fromMe) {
             const lists = this.db.getEffectiveAccessLists(this.accountId, 'anti_edit');
@@ -2580,7 +2646,9 @@ export class WhatsAppAccountRuntime {
               const ownerJid = `${validOwnerDigits}@s.whatsapp.net`;
               await this.sendText(
                 ownerJid,
-                `Anti-Edit [Version Diff] (${diff.message.senderName})\nBefore: ${diff.before}\nAfter: ${diff.after}`
+                `Anti-Edit [Version Diff] (${diff.message.senderName})\nBefore: ${diff.before}\nAfter: ${diff.after}`,
+                undefined,
+                { isAutomated: true }
               ).catch(() => undefined);
             }
           }
@@ -2605,7 +2673,12 @@ export class WhatsAppAccountRuntime {
     }
   }
 
-  async sendText(chatId: string, text: string, quoted?: WAMessage): Promise<StoredMessage> {
+  async sendText(
+    chatId: string,
+    text: string,
+    quoted?: WAMessage,
+    options?: { isAutomated?: boolean }
+  ): Promise<StoredMessage> {
     if (!this.sock || this.state !== 'CONNECTED') {
       throw new Error('WhatsApp account is not connected.');
     }
@@ -2627,6 +2700,7 @@ export class WhatsAppAccountRuntime {
       senderJid: this.connectedJid ?? 'me@s.whatsapp.net',
       senderName: 'Me',
       fromMe: true,
+      isAutomated: Boolean(options?.isAutomated),
       isGroup,
       kind: 'TEXT',
       text,
@@ -2636,6 +2710,74 @@ export class WhatsAppAccountRuntime {
     this.events.onMessage?.(upsert.message);
     this.emitSnapshot();
     return upsert.message;
+  }
+
+  /**
+   * Fetches and caches a real WhatsApp profile picture URL via Baileys.
+   * Never fabricates avatars. Returns `unavailable` or `restricted` when WhatsApp hides or omits a photo.
+   */
+  async getProfilePictureUrlCached(
+    jid: string,
+    forceRefresh = false
+  ): Promise<{ url: string | null; status: AvatarStatus; cached: boolean }> {
+    const cleanJid = normalizeBareJid(jid);
+    if (!cleanJid || cleanJid === 'status@broadcast') {
+      return { url: null, status: 'unavailable', cached: false };
+    }
+
+    const TTL_HIT_MS = 6 * 60 * 60 * 1000;
+    const TTL_MISS_MS = 60 * 60 * 1000;
+    const cached = this.db.getAvatarCache(this.accountId, cleanJid);
+    const now = Date.now();
+    if (!forceRefresh && cached) {
+      const age = now - cached.fetchedAt;
+      if (cached.status === 'available' && cached.url && age < TTL_HIT_MS) {
+        return { url: cached.url, status: 'available', cached: true };
+      }
+      if ((cached.status === 'unavailable' || cached.status === 'restricted') && age < TTL_MISS_MS) {
+        return { url: null, status: cached.status, cached: true };
+      }
+    }
+
+    if (!this.sock || this.state !== 'CONNECTED') {
+      return {
+        url: cached?.url ?? null,
+        status: cached?.status ?? 'unknown',
+        cached: Boolean(cached),
+      };
+    }
+
+    const existingFlight = this.avatarInFlight.get(cleanJid);
+    if (existingFlight) {
+      const res = await existingFlight;
+      return { ...res, cached: false };
+    }
+
+    const task = (async (): Promise<{ url: string | null; status: AvatarStatus }> => {
+      try {
+        const url = await this.sock!.profilePictureUrl(cleanJid, 'image');
+        if (url && typeof url === 'string') {
+          this.db.upsertAvatarCache(this.accountId, cleanJid, { url, status: 'available', error: null });
+          return { url, status: 'available' };
+        }
+        this.db.upsertAvatarCache(this.accountId, cleanJid, { url: null, status: 'unavailable', error: null });
+        return { url: null, status: 'unavailable' };
+      } catch (err) {
+        const msg = sanitizeErrorMessage(err).toLowerCase();
+        const status: AvatarStatus =
+          msg.includes('401') || msg.includes('forbidden') || msg.includes('not-authorized') || msg.includes('privacy')
+            ? 'restricted'
+            : 'unavailable';
+        this.db.upsertAvatarCache(this.accountId, cleanJid, { url: null, status, error: msg.slice(0, 120) });
+        return { url: null, status };
+      } finally {
+        this.avatarInFlight.delete(cleanJid);
+      }
+    })();
+
+    this.avatarInFlight.set(cleanJid, task);
+    const res = await task;
+    return { ...res, cached: false };
   }
 
   async sendMedia(
@@ -3108,13 +3250,17 @@ export class WhatsAppAccountRuntime {
       verifiedName?: string | null;
     }>
   ): void {
+    const account = this.getAccount();
+    if (account && account.config.autoSyncContacts === false) {
+      return;
+    }
     let savedCount = 0;
     for (const c of contacts) {
       const rawJid = c.id?.trim();
       if (!rawJid || rawJid === 'status@broadcast' || rawJid.endsWith('@g.us')) continue;
       const isLid = rawJid.endsWith('@lid');
       const normalized = normalizeBareJid(rawJid) ?? rawJid;
-      const phone = !isLid ? normalizeDigits(normalized.split('@')[0]) || null : null;
+      const phone = !isLid ? canonicalizePhoneDigits(normalized) || null : null;
       const name = c.name?.trim() || null;
       const notify = c.notify?.trim() || null;
       const verifiedName = c.verifiedName?.trim() || null;
@@ -3128,6 +3274,7 @@ export class WhatsAppAccountRuntime {
         verifiedName,
         isSaved: Boolean(name),
       });
+      this.db.invalidateAvatarCache(this.accountId, normalized);
       savedCount += 1;
     }
     if (savedCount > 0) {
@@ -3311,10 +3458,10 @@ export class WhatsAppAccountRuntime {
       await this.sock.readMessages([key]).catch(() => undefined);
     }
 
-    // 1. Auto Like Status (default ON, ❤️, dedup ON, whitelist/blacklist precedence)
+    // 1. Auto Like Status (default OFF, ❤️, dedup ON, whitelist/blacklist precedence)
     let liked = existing?.liked ?? false;
     let likedEmoji = existing?.likedEmoji ?? null;
-    if (account.config.autoLikeStatus !== false && !liked && this.sock && !key.fromMe) {
+    if (account.config.autoLikeStatus === true && !liked && this.sock && !key.fromMe) {
       const likeLists = this.db.getEffectiveAccessLists(this.accountId, 'auto_like');
       const likeAllowed = evaluateAccessList({
         target: posterJid,

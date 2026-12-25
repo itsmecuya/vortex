@@ -80,6 +80,17 @@ const accountConfigPatchSchema = z
     autoDownloadStatusBlacklistEnabled: z.boolean().optional(),
     autoForwardEnabled: z.boolean().optional(),
     autoForwardDestinationJid: z.string().max(100).optional(),
+    autoForwardTargets: z
+      .array(
+        z.object({
+          type: z.enum(['current_chat', 'contact', 'phone', 'group']),
+          value: z.string().max(120),
+          label: z.string().max(120),
+          phone: z.string().max(32).optional(),
+        })
+      )
+      .max(50)
+      .optional(),
     autoForwardMediaFilter: z
       .array(z.enum(['TEXT', 'IMAGE', 'VIDEO', 'GIF', 'AUDIO', 'VOICE_NOTE', 'STICKER', 'DOCUMENT', 'LOCATION', 'CONTACT', 'SYSTEM']))
       .max(11)
@@ -87,6 +98,7 @@ const accountConfigPatchSchema = z
     autoForwardTextFilter: z.string().max(200).optional(),
     unlimitedMedia: z.boolean().optional(),
     antiCallEnabled: z.boolean().optional(),
+    autoSyncContacts: z.boolean().optional(),
     reactionCommands: z.boolean().optional(),
     readReceiptPolicy: readReceiptPolicySchema.optional(),
     readReceiptsPrivacySync: z.enum(['default', 'all', 'none']).optional(),
@@ -98,6 +110,7 @@ const accountConfigPatchSchema = z
     sudoNumbers: z.array(z.string().max(24)).max(50).optional(),
     blockedCommands: z.array(z.string().max(40)).max(100).optional(),
     startupMessage: z.boolean().optional(),
+    updateNotify: z.boolean().optional(),
     saveEmojis: z.array(z.string().max(8)).max(10).optional(),
     maxMediaCacheMb: z.number().int().min(20).max(50000).optional(),
   })
@@ -1467,8 +1480,8 @@ export async function createApp(options?: {
     try {
       const accountId = sanitizeAccountId(String(req.params.id));
       const filterRaw = typeof req.query.filter === 'string' ? req.query.filter.toUpperCase() : 'ALL';
-      const filter = ['ALL', 'PRIVATE', 'GROUP', 'UNREAD'].includes(filterRaw)
-        ? (filterRaw as 'ALL' | 'PRIVATE' | 'GROUP' | 'UNREAD')
+      const filter = ['ALL', 'PRIVATE', 'GROUP', 'UNREAD', 'UNREPLIED'].includes(filterRaw)
+        ? (filterRaw as 'ALL' | 'PRIVATE' | 'GROUP' | 'UNREAD' | 'UNREPLIED')
         : 'ALL';
       const search = typeof req.query.search === 'string' ? req.query.search : undefined;
       const limit = Number(req.query.limit || 50);
@@ -1554,6 +1567,70 @@ export async function createApp(options?: {
       }
       const result = await rt.markChatReadOnWhatsApp(chatId, messageIds);
       res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/avatar', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const jid = typeof req.query.jid === 'string' ? req.query.jid.trim() : '';
+      if (!jid || jid.length > 120 || !/^[A-Za-z0-9._:+-]+@(s\.whatsapp\.net|g\.us|lid)$/.test(jid)) {
+        res.status(400).json({ error: 'Invalid JID parameter.' });
+        return;
+      }
+      const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const rt = manager.getRuntime(accountId);
+      if (!rt) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const result = await rt.getProfilePictureUrlCached(jid, forceRefresh);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/groups', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+      const limit = Number(req.query.limit || 100);
+      const offset = Number(req.query.offset || 0);
+      res.json(manager.db.listGroups(accountId, { search, limit, offset }));
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/media', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const rawCat = typeof req.query.category === 'string' ? req.query.category.toLowerCase() : 'all';
+      const allowedCats = ['all', 'image', 'video', 'audio', 'document', 'private', 'group', 'status'];
+      const category = (allowedCats.includes(rawCat) ? rawCat : 'all') as
+        | 'all'
+        | 'image'
+        | 'video'
+        | 'audio'
+        | 'document'
+        | 'private'
+        | 'group'
+        | 'status';
+      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+      const limit = Number(req.query.limit || 36);
+      const offset = Number(req.query.offset || 0);
+      res.json(manager.db.listMediaLibrary(accountId, { category, search, limit, offset }));
     } catch (err) {
       res.status(400).json({ error: sanitizeErrorMessage(err) });
     }
@@ -1831,10 +1908,21 @@ export async function createApp(options?: {
       }
       const search = typeof req.query.search === 'string' ? req.query.search : undefined;
       const savedOnly = req.query.savedOnly === 'true' || req.query.savedOnly === '1';
-      const limit = Number(req.query.limit || 200);
+      const rawFilter = typeof req.query.filter === 'string' ? req.query.filter.toLowerCase() : savedOnly ? 'saved' : 'all';
+      const filter = (['all', 'saved', 'unsaved', 'recent'].includes(rawFilter) ? rawFilter : 'all') as
+        | 'all'
+        | 'saved'
+        | 'unsaved'
+        | 'recent';
+      const limit = Number(req.query.limit || 48);
+      const offset = Number(req.query.offset || 0);
+      const paged = manager.db.listContactsPaginated(accountId, { filter, search, limit, offset });
       res.json({
-        contacts: manager.db.listContacts(accountId, { search, savedOnly, limit }),
-        totalCount: manager.db.getContactCount(accountId),
+        contacts: paged.items,
+        items: paged.items,
+        total: paged.total,
+        totalCount: paged.counts.all,
+        counts: paged.counts,
       });
     } catch (err) {
       res.status(400).json({ error: sanitizeErrorMessage(err) });

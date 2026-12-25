@@ -11,11 +11,19 @@ import {
   type AutoForwardLogRecord,
   type AutomationLog,
   type AutomationRule,
+  type AvatarStatus,
   type ChannelFollowStateRecord,
+  type ContactListCounts,
+  type ContactListItem,
   type ContactRecord,
+  type ConversationCounts,
   type ConversationSummary,
+  type GroupListItem,
   type GroupPolicyRecord,
   type MediaFilterRuleRecord,
+  type MediaLibraryCategory,
+  type MediaLibraryCounts,
+  type MediaLibraryItem,
   type MessageKind,
   type QuotedRef,
   type ReminderRecord,
@@ -28,6 +36,7 @@ import {
   type VaultItem,
 } from './types.ts';
 import { SecretVault, resolveSafeSubpath } from './security.ts';
+import { canonicalizePhoneDigits, formatIdentityDisplayLabel } from './commandParser.ts';
 
 export class VortexDatabase {
   private readonly db: DatabaseSync;
@@ -420,6 +429,43 @@ export class VortexDatabase {
         throw err;
       }
     }
+
+    // Migration v4 — additive & idempotent (never drops or rewrites existing user data)
+    if (!applied.has(4)) {
+      this.db.exec('BEGIN');
+      try {
+        const msgCols = this.db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>;
+        if (!msgCols.some((c) => c.name === 'is_automated')) {
+          this.db.exec('ALTER TABLE messages ADD COLUMN is_automated INTEGER NOT NULL DEFAULT 0;');
+        }
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS avatar_cache (
+            account_id TEXT NOT NULL,
+            jid TEXT NOT NULL,
+            url TEXT,
+            status TEXT NOT NULL DEFAULT 'unknown',
+            error TEXT,
+            fetched_at INTEGER NOT NULL,
+            PRIMARY KEY (account_id, jid),
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_messages_reply_state
+            ON messages(account_id, chat_id, from_me, is_automated, kind, timestamp_ms DESC);
+
+          CREATE INDEX IF NOT EXISTS idx_media_account_created
+            ON media_items(account_id, kind, created_at DESC);
+
+          CREATE INDEX IF NOT EXISTS idx_contacts_account_lid
+            ON contacts(account_id, lid);
+        `);
+        recordStmt.run(4, Date.now());
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
   }
 
   close(): void {
@@ -548,6 +594,7 @@ export class VortexDatabase {
     senderName: string;
     participantJid?: string | null;
     fromMe: boolean;
+    isAutomated?: boolean;
     isGroup: boolean;
     kind: MessageKind;
     text: string;
@@ -575,9 +622,9 @@ export class VortexDatabase {
         .prepare(
           `INSERT INTO messages (
             id, account_id, chat_id, wa_message_id, sender_jid, sender_name, participant_jid,
-            from_me, is_group, kind, text, caption, quoted_json, is_view_once, is_deleted,
+            from_me, is_automated, is_group, kind, text, caption, quoted_json, is_view_once, is_deleted,
             timestamp_ms, received_at, persisted_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
         )
         .run(
           messageId,
@@ -588,6 +635,7 @@ export class VortexDatabase {
           input.senderName,
           input.participantJid ?? null,
           input.fromMe ? 1 : 0,
+          input.isAutomated ? 1 : 0,
           input.isGroup ? 1 : 0,
           input.kind,
           input.text,
@@ -692,6 +740,7 @@ export class VortexDatabase {
       senderName: String(row.sender_name),
       participantJid: row.participant_jid ? String(row.participant_jid) : null,
       fromMe: Number(row.from_me) === 1,
+      isAutomated: Number(row.is_automated ?? 0) === 1,
       isGroup: Number(row.is_group) === 1,
       kind: String(row.kind) as MessageKind,
       text: String(row.text),
@@ -707,6 +756,176 @@ export class VortexDatabase {
       viewedInInboxAt: row.viewed_in_inbox_at ? Number(row.viewed_in_inbox_at) : null,
       receiptSentAt: row.receipt_sent_at ? Number(row.receipt_sent_at) : null,
     };
+  }
+
+  private normalizeLookupJid(jid: string | null | undefined): string {
+    if (!jid) return '';
+    const trimmed = jid.trim().toLowerCase();
+    if (!trimmed.includes('@')) return trimmed;
+    const [userPart, domain] = trimmed.split('@');
+    return `${userPart.split(':')[0]}@${domain}`;
+  }
+
+  private loadContactsIndex(accountId: string): {
+    byJid: Map<string, ContactRecord>;
+    byLid: Map<string, ContactRecord>;
+    byPhone: Map<string, ContactRecord>;
+  } {
+    const byJid = new Map<string, ContactRecord>();
+    const byLid = new Map<string, ContactRecord>();
+    const byPhone = new Map<string, ContactRecord>();
+    const rows = this.db
+      .prepare('SELECT * FROM contacts WHERE account_id = ?')
+      .all(accountId) as Array<Record<string, unknown>>;
+    for (const r of rows) {
+      const rec: ContactRecord = {
+        accountId: String(r.account_id),
+        jid: String(r.jid),
+        lid: r.lid ? String(r.lid) : null,
+        phoneNumber: r.phone_number ? canonicalizePhoneDigits(String(r.phone_number)) || String(r.phone_number) : null,
+        name: r.name ? String(r.name) : null,
+        notify: r.notify ? String(r.notify) : null,
+        verifiedName: r.verified_name ? String(r.verified_name) : null,
+        isSaved: Number(r.is_saved) === 1,
+        updatedAt: Number(r.updated_at),
+      };
+      byJid.set(this.normalizeLookupJid(rec.jid), rec);
+      if (rec.lid) byLid.set(this.normalizeLookupJid(rec.lid), rec);
+      const phoneDigits = canonicalizePhoneDigits(rec.phoneNumber ?? rec.jid);
+      if (phoneDigits) byPhone.set(phoneDigits, rec);
+    }
+    return { byJid, byLid, byPhone };
+  }
+
+  private loadAvatarIndex(accountId: string): Map<string, { url: string | null; status: AvatarStatus }> {
+    const map = new Map<string, { url: string | null; status: AvatarStatus }>();
+    const rows = this.db
+      .prepare('SELECT jid, url, status FROM avatar_cache WHERE account_id = ?')
+      .all(accountId) as Array<Record<string, unknown>>;
+    for (const r of rows) {
+      map.set(this.normalizeLookupJid(String(r.jid)), {
+        url: r.url ? String(r.url) : null,
+        status: (String(r.status) as AvatarStatus) || 'unknown',
+      });
+    }
+    return map;
+  }
+
+  private resolveIdentityFromIndex(
+    idx: ReturnType<VortexDatabase['loadContactsIndex']>,
+    jid: string,
+    fallbackName?: string | null,
+    isGroup = false
+  ): {
+    phoneNumber: string | null;
+    contactName: string | null;
+    profileName: string | null;
+    isSavedContact: boolean;
+    displayLabel: string;
+  } {
+    if (isGroup || jid.endsWith('@g.us')) {
+      const fmt = formatIdentityDisplayLabel({ isGroup: true, groupSubject: fallbackName });
+      return {
+        phoneNumber: null,
+        contactName: fmt.displayLabel,
+        profileName: null,
+        isSavedContact: fmt.isSavedContact,
+        displayLabel: fmt.displayLabel,
+      };
+    }
+    const norm = this.normalizeLookupJid(jid);
+    const phoneFromJid = canonicalizePhoneDigits(jid);
+    const contact =
+      idx.byJid.get(norm) ??
+      idx.byLid.get(norm) ??
+      (phoneFromJid ? idx.byPhone.get(phoneFromJid) : undefined);
+
+    const phone =
+      canonicalizePhoneDigits(contact?.phoneNumber ?? '') ||
+      phoneFromJid ||
+      (contact?.jid ? canonicalizePhoneDigits(contact.jid) : '') ||
+      null;
+    const savedName = contact?.isSaved && contact.name?.trim() ? contact.name.trim() : null;
+    const cleanFallback =
+      fallbackName &&
+      !fallbackName.includes('@s.whatsapp.net') &&
+      !fallbackName.includes('@lid') &&
+      !fallbackName.includes('@g.us') &&
+      canonicalizePhoneDigits(fallbackName) !== phone
+        ? fallbackName.trim()
+        : null;
+    const profileName =
+      contact?.notify?.trim() ||
+      contact?.verifiedName?.trim() ||
+      (!contact?.isSaved && contact?.name?.trim() ? contact.name.trim() : null) ||
+      cleanFallback ||
+      null;
+
+    const fmt = formatIdentityDisplayLabel({
+      phoneNumber: phone,
+      contactName: savedName,
+      profileName,
+      isGroup: false,
+    });
+    return {
+      phoneNumber: fmt.phoneNumber,
+      contactName: savedName,
+      profileName,
+      isSavedContact: fmt.isSavedContact,
+      displayLabel: fmt.displayLabel,
+    };
+  }
+
+  resolveLidToPhone(accountId: string, lid: string | null | undefined): string | null {
+    if (!lid) return null;
+    const norm = this.normalizeLookupJid(lid);
+    const row = this.db
+      .prepare('SELECT phone_number, jid FROM contacts WHERE account_id = ? AND (LOWER(lid) = ? OR LOWER(jid) = ?) LIMIT 1')
+      .get(accountId, norm, norm) as { phone_number: string | null; jid: string } | undefined;
+    if (!row) return null;
+    return canonicalizePhoneDigits(row.phone_number ?? '') || canonicalizePhoneDigits(row.jid) || null;
+  }
+
+  getAvatarCache(
+    accountId: string,
+    jid: string
+  ): { url: string | null; status: AvatarStatus; fetchedAt: number; error: string | null } | null {
+    const norm = this.normalizeLookupJid(jid);
+    const row = this.db
+      .prepare('SELECT url, status, fetched_at, error FROM avatar_cache WHERE account_id = ? AND jid = ?')
+      .get(accountId, norm) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      url: row.url ? String(row.url) : null,
+      status: (String(row.status) as AvatarStatus) || 'unknown',
+      fetchedAt: Number(row.fetched_at),
+      error: row.error ? String(row.error) : null,
+    };
+  }
+
+  upsertAvatarCache(
+    accountId: string,
+    jid: string,
+    data: { url: string | null; status: AvatarStatus; error?: string | null }
+  ): void {
+    const norm = this.normalizeLookupJid(jid);
+    if (!norm) return;
+    this.db
+      .prepare(
+        `INSERT INTO avatar_cache (account_id, jid, url, status, error, fetched_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(account_id, jid) DO UPDATE SET
+           url = excluded.url,
+           status = excluded.status,
+           error = excluded.error,
+           fetched_at = excluded.fetched_at`
+      )
+      .run(accountId, norm, data.url, data.status, data.error ?? null, Date.now());
+  }
+
+  invalidateAvatarCache(accountId: string, jid: string): void {
+    const norm = this.normalizeLookupJid(jid);
+    this.db.prepare('DELETE FROM avatar_cache WHERE account_id = ? AND jid = ?').run(accountId, norm);
   }
 
   private getMediaForMessageIds(messageIds: string[]): Map<string, StoredMedia> {
@@ -776,28 +995,86 @@ export class VortexDatabase {
 
   listConversations(
     accountId: string,
-    opts?: { search?: string; filter?: 'ALL' | 'PRIVATE' | 'GROUP' | 'UNREAD'; limit?: number; offset?: number }
-  ): { total: number; items: ConversationSummary[] } {
+    opts?: {
+      search?: string;
+      filter?: 'ALL' | 'PRIVATE' | 'GROUP' | 'UNREAD' | 'UNREPLIED';
+      limit?: number;
+      offset?: number;
+    }
+  ): { total: number; counts: ConversationCounts; items: ConversationSummary[] } {
     const limit = Math.max(1, Math.min(200, opts?.limit ?? 50));
     const offset = Math.max(0, opts?.offset ?? 0);
-    const q = opts?.search?.trim() ? `%${opts.search.trim().toLowerCase()}%` : null;
+    const rawSearch = opts?.search?.trim().toLowerCase() ?? '';
+    const q = rawSearch ? `%${rawSearch}%` : null;
 
-    const where: string[] = ['c.account_id = ?'];
-    const params: Array<string | number> = [accountId];
+    const baseWhere: string[] = ['c.account_id = ?'];
+    const baseParams: Array<string | number> = [accountId];
     if (q) {
-      where.push('(LOWER(c.display_name) LIKE ? OR LOWER(c.chat_id) LIKE ? OR LOWER(c.last_message_text) LIKE ?)');
-      params.push(q, q, q);
+      baseWhere.push(`(
+        LOWER(c.display_name) LIKE ?
+        OR LOWER(c.chat_id) LIKE ?
+        OR LOWER(c.last_message_text) LIKE ?
+        OR EXISTS (
+          SELECT 1 FROM contacts ct
+          WHERE ct.account_id = c.account_id
+            AND (ct.jid = c.chat_id OR ct.lid = c.chat_id)
+            AND (
+              LOWER(COALESCE(ct.name, '')) LIKE ?
+              OR LOWER(COALESCE(ct.notify, '')) LIKE ?
+              OR LOWER(COALESCE(ct.verified_name, '')) LIKE ?
+              OR LOWER(COALESCE(ct.phone_number, '')) LIKE ?
+            )
+        )
+        OR EXISTS (
+          SELECT 1 FROM messages ms
+          WHERE ms.account_id = c.account_id
+            AND ms.chat_id = c.chat_id
+            AND LOWER(ms.text) LIKE ?
+        )
+      )`);
+      baseParams.push(q, q, q, q, q, q, q, q);
     }
+
+    // Real counts across all conversations of this account (independent of current filter)
+    const countRows = this.db
+      .prepare(
+        `SELECT
+          c.chat_type,
+          SUM(CASE WHEN m.from_me = 0 AND m.viewed_in_inbox_at IS NULL THEN 1 ELSE 0 END) AS unread_cnt,
+          MAX(CASE WHEN m.from_me = 0 AND m.kind != 'SYSTEM' THEN m.timestamp_ms END) AS last_in,
+          MAX(CASE WHEN m.from_me = 1 AND COALESCE(m.is_automated, 0) = 0 AND m.kind != 'SYSTEM' THEN m.timestamp_ms END) AS last_out
+        FROM conversations c
+        LEFT JOIN messages m ON m.account_id = c.account_id AND m.chat_id = c.chat_id
+        WHERE c.account_id = ?
+        GROUP BY c.account_id, c.chat_id`
+      )
+      .all(accountId) as Array<Record<string, unknown>>;
+
+    const counts: ConversationCounts = { all: 0, private: 0, group: 0, unread: 0, unreplied: 0 };
+    for (const cr of countRows) {
+      counts.all += 1;
+      const ct = String(cr.chat_type);
+      if (ct === 'PRIVATE' || ct === 'UNSAVED') counts.private += 1;
+      if (ct === 'GROUP') counts.group += 1;
+      if (Number(cr.unread_cnt ?? 0) > 0) counts.unread += 1;
+      const li = cr.last_in !== null && cr.last_in !== undefined ? Number(cr.last_in) : null;
+      const lo = cr.last_out !== null && cr.last_out !== undefined ? Number(cr.last_out) : null;
+      if (li !== null && (lo === null || li > lo)) counts.unreplied += 1;
+    }
+
+    const filterWhere = [...baseWhere];
+    let havingClause = '';
     if (opts?.filter === 'PRIVATE') {
-      where.push("c.chat_type IN ('PRIVATE', 'UNSAVED')");
+      filterWhere.push("c.chat_type IN ('PRIVATE', 'UNSAVED')");
     } else if (opts?.filter === 'GROUP') {
-      where.push("c.chat_type = 'GROUP'");
+      filterWhere.push("c.chat_type = 'GROUP'");
+    } else if (opts?.filter === 'UNREAD') {
+      havingClause = 'HAVING unread_in_inbox_count > 0';
+    } else if (opts?.filter === 'UNREPLIED') {
+      havingClause = 'HAVING last_incoming_at IS NOT NULL AND (last_outgoing_reply_at IS NULL OR last_incoming_at > last_outgoing_reply_at)';
     }
 
-    const having =
-      opts?.filter === 'UNREAD' ? 'HAVING unread_in_inbox_count > 0' : '';
-
-    const sql = `
+    const filteredAggSql = `
       SELECT
         c.account_id,
         c.chat_id,
@@ -809,46 +1086,80 @@ export class VortexDatabase {
         c.last_message_at,
         COUNT(m.id) AS message_count,
         SUM(CASE WHEN m.from_me = 0 AND m.viewed_in_inbox_at IS NULL THEN 1 ELSE 0 END) AS unread_in_inbox_count,
-        SUM(CASE WHEN m.from_me = 0 AND m.receipt_sent_at IS NULL THEN 1 ELSE 0 END) AS pending_receipt_count
+        SUM(CASE WHEN m.from_me = 0 AND m.receipt_sent_at IS NULL THEN 1 ELSE 0 END) AS pending_receipt_count,
+        MAX(CASE WHEN m.from_me = 0 AND m.kind != 'SYSTEM' THEN m.timestamp_ms END) AS last_incoming_at,
+        MAX(CASE WHEN m.from_me = 1 AND COALESCE(m.is_automated, 0) = 0 AND m.kind != 'SYSTEM' THEN m.timestamp_ms END) AS last_outgoing_reply_at
       FROM conversations c
       LEFT JOIN messages m ON m.account_id = c.account_id AND m.chat_id = c.chat_id
-      WHERE ${where.join(' AND ')}
+      WHERE ${filterWhere.join(' AND ')}
       GROUP BY c.account_id, c.chat_id
-      ${having}
+      ${havingClause}
       ORDER BY c.last_message_at DESC
       LIMIT ? OFFSET ?
     `;
 
-    const rows = this.db.prepare(sql).all(...params, limit, offset) as Array<Record<string, unknown>>;
-    const countSql =
-      opts?.filter === 'UNREAD'
-        ? `SELECT COUNT(*) AS cnt FROM (
-            SELECT c.chat_id,
-              SUM(CASE WHEN m.from_me = 0 AND m.viewed_in_inbox_at IS NULL THEN 1 ELSE 0 END) AS unread_in_inbox_count
-            FROM conversations c
-            LEFT JOIN messages m ON m.account_id = c.account_id AND m.chat_id = c.chat_id
-            WHERE ${where.join(' AND ')}
-            GROUP BY c.account_id, c.chat_id
-            HAVING unread_in_inbox_count > 0
-          )`
-        : `SELECT COUNT(*) AS cnt FROM conversations c WHERE ${where.join(' AND ')}`;
-    const countRow = this.db.prepare(countSql).get(...params) as { cnt: number };
+    const totalSql = `
+      SELECT COUNT(*) AS cnt FROM (
+        SELECT
+          c.chat_id,
+          SUM(CASE WHEN m.from_me = 0 AND m.viewed_in_inbox_at IS NULL THEN 1 ELSE 0 END) AS unread_in_inbox_count,
+          MAX(CASE WHEN m.from_me = 0 AND m.kind != 'SYSTEM' THEN m.timestamp_ms END) AS last_incoming_at,
+          MAX(CASE WHEN m.from_me = 1 AND COALESCE(m.is_automated, 0) = 0 AND m.kind != 'SYSTEM' THEN m.timestamp_ms END) AS last_outgoing_reply_at
+        FROM conversations c
+        LEFT JOIN messages m ON m.account_id = c.account_id AND m.chat_id = c.chat_id
+        WHERE ${filterWhere.join(' AND ')}
+        GROUP BY c.account_id, c.chat_id
+        ${havingClause}
+      )
+    `;
+
+    const rows = this.db.prepare(filteredAggSql).all(...baseParams, limit, offset) as Array<Record<string, unknown>>;
+    const countRow = this.db.prepare(totalSql).get(...baseParams) as { cnt: number };
+    const contactsIdx = this.loadContactsIndex(accountId);
+    const avatarIdx = this.loadAvatarIndex(accountId);
 
     return {
       total: Number(countRow.cnt),
-      items: rows.map((r) => ({
-        accountId: String(r.account_id),
-        chatId: String(r.chat_id),
-        chatType: String(r.chat_type) as ConversationSummary['chatType'],
-        displayName: String(r.display_name),
-        lastMessageText: String(r.last_message_text),
-        lastMessageKind: String(r.last_message_kind) as MessageKind,
-        lastMessageFromMe: Number(r.last_message_from_me) === 1,
-        lastMessageAt: Number(r.last_message_at),
-        messageCount: Number(r.message_count),
-        unreadInInboxCount: Number(r.unread_in_inbox_count ?? 0),
-        pendingReceiptCount: Number(r.pending_receipt_count ?? 0),
-      })),
+      counts,
+      items: rows.map((r) => {
+        const chatId = String(r.chat_id);
+        const chatType = String(r.chat_type) as ConversationSummary['chatType'];
+        const isGroup = chatType === 'GROUP' || chatId.endsWith('@g.us');
+        const ident = this.resolveIdentityFromIndex(contactsIdx, chatId, String(r.display_name), isGroup);
+        const av = avatarIdx.get(this.normalizeLookupJid(chatId));
+        const lastIn = r.last_incoming_at !== null && r.last_incoming_at !== undefined ? Number(r.last_incoming_at) : null;
+        const lastOut = r.last_outgoing_reply_at !== null && r.last_outgoing_reply_at !== undefined ? Number(r.last_outgoing_reply_at) : null;
+        const isUnreplied = lastIn !== null && (lastOut === null || lastIn > lastOut);
+
+        return {
+          accountId: String(r.account_id),
+          chatId,
+          chatType,
+          displayName:
+            String(r.display_name || '').trim() &&
+            !String(r.display_name).includes('@s.whatsapp.net') &&
+            !String(r.display_name).includes('@lid')
+              ? String(r.display_name).trim()
+              : ident.displayLabel,
+          phoneNumber: ident.phoneNumber,
+          contactName: ident.contactName,
+          profileName: ident.profileName,
+          isSavedContact: ident.isSavedContact,
+          avatarUrl: av?.url ?? null,
+          avatarStatus: av?.status ?? 'unknown',
+          displayLabel: ident.displayLabel,
+          lastMessageText: String(r.last_message_text),
+          lastMessageKind: String(r.last_message_kind) as MessageKind,
+          lastMessageFromMe: Number(r.last_message_from_me) === 1,
+          lastMessageAt: Number(r.last_message_at),
+          lastIncomingAt: lastIn,
+          lastOutgoingReplyAt: lastOut,
+          isUnreplied,
+          messageCount: Number(r.message_count),
+          unreadInInboxCount: Number(r.unread_in_inbox_count ?? 0),
+          pendingReceiptCount: Number(r.pending_receipt_count ?? 0),
+        };
+      }),
     };
   }
 
@@ -868,15 +1179,35 @@ export class VortexDatabase {
       .prepare(
         `SELECT * FROM messages
          WHERE account_id = ? AND chat_id = ?
-         ORDER BY timestamp_ms DESC
+         ORDER BY timestamp_ms DESC, rowid DESC
          LIMIT ? OFFSET ?`
       )
       .all(accountId, chatId, limit, offset) as Array<Record<string, unknown>>;
 
     const mediaMap = this.getMediaForMessageIds(rows.map((r) => String(r.id)));
+    const contactsIdx = this.loadContactsIndex(accountId);
+
     return {
       total: Number(countRow.cnt),
-      items: rows.reverse().map((r) => this.mapMessageRow(r, mediaMap.get(String(r.id)) ?? null)),
+      items: rows.reverse().map((r) => {
+        const msg = this.mapMessageRow(r, mediaMap.get(String(r.id)) ?? null);
+        if (!msg.fromMe) {
+          const senderKey = msg.isGroup && msg.participantJid ? msg.participantJid : msg.senderJid;
+          const ident = this.resolveIdentityFromIndex(contactsIdx, senderKey, msg.senderName, false);
+          msg.senderPhone = ident.phoneNumber;
+          msg.senderContactName = ident.contactName;
+          msg.senderProfileName = ident.profileName;
+          msg.senderIsSaved = ident.isSavedContact;
+          msg.senderDisplayLabel = ident.displayLabel;
+        } else {
+          msg.senderDisplayLabel = 'Anda';
+        }
+        if (msg.quoted?.senderJid) {
+          const qIdent = this.resolveIdentityFromIndex(contactsIdx, msg.quoted.senderJid, msg.quoted.senderName, false);
+          msg.quoted = { ...msg.quoted, senderName: qIdent.displayLabel };
+        }
+        return msg;
+      }),
     };
   }
 
@@ -1640,6 +1971,346 @@ export class VortexDatabase {
       .prepare('SELECT COUNT(*) AS cnt FROM contacts WHERE account_id = ?')
       .get(accountId) as { cnt?: number } | undefined;
     return Number(row?.cnt ?? 0);
+  }
+
+  listContactsPaginated(
+    accountId: string,
+    opts?: {
+      filter?: 'all' | 'saved' | 'unsaved' | 'recent';
+      search?: string;
+      limit?: number;
+      offset?: number;
+    }
+  ): { items: ContactListItem[]; total: number; counts: ContactListCounts } {
+    const limit = Math.max(1, Math.min(200, Number(opts?.limit ?? 48)));
+    const offset = Math.max(0, Number(opts?.offset ?? 0));
+    const filter = opts?.filter ?? 'all';
+
+    const countRow = this.db
+      .prepare(
+        `SELECT
+          COUNT(*) AS all_cnt,
+          SUM(CASE WHEN is_saved = 1 THEN 1 ELSE 0 END) AS saved_cnt,
+          SUM(CASE WHEN is_saved = 0 THEN 1 ELSE 0 END) AS unsaved_cnt
+         FROM contacts WHERE account_id = ?`
+      )
+      .get(accountId) as { all_cnt: number; saved_cnt: number; unsaved_cnt: number };
+
+    const recentCountRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM contacts ct
+         WHERE ct.account_id = ?
+           AND EXISTS (
+             SELECT 1 FROM conversations cv
+             WHERE cv.account_id = ct.account_id AND (cv.chat_id = ct.jid OR cv.chat_id = ct.lid) AND cv.last_message_at > 0
+           )`
+      )
+      .get(accountId) as { cnt: number };
+
+    const counts: ContactListCounts = {
+      all: Number(countRow.all_cnt ?? 0),
+      saved: Number(countRow.saved_cnt ?? 0),
+      unsaved: Number(countRow.unsaved_cnt ?? 0),
+      recent: Number(recentCountRow.cnt ?? 0),
+    };
+
+    const where: string[] = ['ct.account_id = ?'];
+    const params: Array<string | number> = [accountId];
+    if (filter === 'saved') {
+      where.push('ct.is_saved = 1');
+    } else if (filter === 'unsaved') {
+      where.push('ct.is_saved = 0');
+    } else if (filter === 'recent') {
+      where.push('cv.last_message_at IS NOT NULL AND cv.last_message_at > 0');
+    }
+    if (opts?.search?.trim()) {
+      const q = `%${opts.search.trim().toLowerCase()}%`;
+      where.push(
+        "(LOWER(COALESCE(ct.name, '')) LIKE ? OR LOWER(COALESCE(ct.notify, '')) LIKE ? OR LOWER(COALESCE(ct.verified_name, '')) LIKE ? OR LOWER(COALESCE(ct.phone_number, '')) LIKE ?)"
+      );
+      params.push(q, q, q, q);
+    }
+
+    const orderBy =
+      filter === 'recent'
+        ? 'COALESCE(cv.last_message_at, 0) DESC, ct.updated_at DESC'
+        : 'ct.is_saved DESC, COALESCE(ct.name, ct.notify, ct.phone_number, ct.jid) ASC';
+
+    const totalRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM contacts ct
+         LEFT JOIN conversations cv ON cv.account_id = ct.account_id AND cv.chat_id = ct.jid
+         WHERE ${where.join(' AND ')}`
+      )
+      .get(...params) as { cnt: number };
+
+    const rows = this.db
+      .prepare(
+        `SELECT
+          ct.*,
+          cv.last_message_at AS conv_last_msg_at,
+          av.url AS avatar_url,
+          av.status AS avatar_status
+         FROM contacts ct
+         LEFT JOIN conversations cv ON cv.account_id = ct.account_id AND cv.chat_id = ct.jid
+         LEFT JOIN avatar_cache av ON av.account_id = ct.account_id AND av.jid = LOWER(ct.jid)
+         WHERE ${where.join(' AND ')}
+         ORDER BY ${orderBy}
+         LIMIT ? OFFSET ?`
+      )
+      .all(...params, limit, offset) as Array<Record<string, unknown>>;
+
+    return {
+      total: Number(totalRow.cnt ?? 0),
+      counts,
+      items: rows.map((r) => {
+        const jid = String(r.jid);
+        const phone = canonicalizePhoneDigits(String(r.phone_number ?? '')) || canonicalizePhoneDigits(jid) || null;
+        const name = r.name ? String(r.name) : null;
+        const notify = r.notify ? String(r.notify) : null;
+        const verifiedName = r.verified_name ? String(r.verified_name) : null;
+        const isSaved = Number(r.is_saved) === 1;
+        const fmt = formatIdentityDisplayLabel({
+          phoneNumber: phone,
+          contactName: isSaved ? name : null,
+          profileName: notify || verifiedName || (!isSaved ? name : null),
+          isGroup: false,
+        });
+        return {
+          accountId: String(r.account_id),
+          jid,
+          lid: r.lid ? String(r.lid) : null,
+          phoneNumber: phone,
+          name,
+          notify,
+          verifiedName,
+          isSaved,
+          updatedAt: Number(r.updated_at),
+          displayLabel: fmt.displayLabel,
+          avatarUrl: r.avatar_url ? String(r.avatar_url) : null,
+          avatarStatus: (r.avatar_status ? String(r.avatar_status) : 'unknown') as AvatarStatus,
+          lastMessageAt: r.conv_last_msg_at ? Number(r.conv_last_msg_at) : null,
+        };
+      }),
+    };
+  }
+
+  listGroups(
+    accountId: string,
+    opts?: { search?: string; limit?: number; offset?: number }
+  ): { items: GroupListItem[]; total: number } {
+    const limit = Math.max(1, Math.min(200, Number(opts?.limit ?? 100)));
+    const offset = Math.max(0, Number(opts?.offset ?? 0));
+    const where: string[] = ["c.account_id = ?", "c.chat_type = 'GROUP'"];
+    const params: Array<string | number> = [accountId];
+    if (opts?.search?.trim()) {
+      const q = `%${opts.search.trim().toLowerCase()}%`;
+      where.push('LOWER(c.display_name) LIKE ?');
+      params.push(q);
+    }
+    const totalRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM conversations c WHERE ${where.join(' AND ')}`)
+      .get(...params) as { cnt: number };
+    const rows = this.db
+      .prepare(
+        `SELECT
+          c.account_id,
+          c.chat_id,
+          c.display_name,
+          c.last_message_at,
+          (SELECT COUNT(*) FROM messages m WHERE m.account_id = c.account_id AND m.chat_id = c.chat_id) AS msg_cnt,
+          av.url AS avatar_url,
+          av.status AS avatar_status
+         FROM conversations c
+         LEFT JOIN avatar_cache av ON av.account_id = c.account_id AND av.jid = LOWER(c.chat_id)
+         WHERE ${where.join(' AND ')}
+         ORDER BY c.last_message_at DESC, c.display_name ASC
+         LIMIT ? OFFSET ?`
+      )
+      .all(...params, limit, offset) as Array<Record<string, unknown>>;
+    return {
+      total: Number(totalRow.cnt ?? 0),
+      items: rows.map((r) => ({
+        accountId: String(r.account_id),
+        groupJid: String(r.chat_id),
+        displayName: String(r.display_name).includes('@g.us') ? 'Grup WhatsApp' : String(r.display_name),
+        messageCount: Number(r.msg_cnt ?? 0),
+        lastMessageAt: Number(r.last_message_at ?? 0),
+        avatarUrl: r.avatar_url ? String(r.avatar_url) : null,
+        avatarStatus: (r.avatar_status ? String(r.avatar_status) : 'unknown') as AvatarStatus,
+      })),
+    };
+  }
+
+  listMediaLibrary(
+    accountId: string,
+    opts?: {
+      category?: MediaLibraryCategory;
+      search?: string;
+      limit?: number;
+      offset?: number;
+    }
+  ): { items: MediaLibraryItem[]; total: number; counts: MediaLibraryCounts } {
+    const limit = Math.max(1, Math.min(120, Number(opts?.limit ?? 36)));
+    const offset = Math.max(0, Number(opts?.offset ?? 0));
+    const category: MediaLibraryCategory = opts?.category ?? 'all';
+    const q = opts?.search?.trim() ? `%${opts.search.trim().toLowerCase()}%` : null;
+
+    const msgCountsRow = this.db
+      .prepare(
+        `SELECT
+          COUNT(*) AS total_cnt,
+          SUM(CASE WHEN mi.kind = 'IMAGE' THEN 1 ELSE 0 END) AS img_cnt,
+          SUM(CASE WHEN mi.kind IN ('VIDEO', 'GIF') THEN 1 ELSE 0 END) AS vid_cnt,
+          SUM(CASE WHEN mi.kind IN ('AUDIO', 'VOICE_NOTE') THEN 1 ELSE 0 END) AS aud_cnt,
+          SUM(CASE WHEN mi.kind = 'DOCUMENT' THEN 1 ELSE 0 END) AS doc_cnt,
+          SUM(CASE WHEN c.chat_type IN ('PRIVATE', 'UNSAVED') THEN 1 ELSE 0 END) AS priv_cnt,
+          SUM(CASE WHEN c.chat_type = 'GROUP' THEN 1 ELSE 0 END) AS grp_cnt
+         FROM media_items mi
+         JOIN messages m ON m.id = mi.message_id
+         LEFT JOIN conversations c ON c.account_id = m.account_id AND c.chat_id = m.chat_id
+         WHERE mi.account_id = ?`
+      )
+      .get(accountId) as Record<string, unknown>;
+
+    const statusCountRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM status_items WHERE account_id = ? AND downloaded = 1')
+      .get(accountId) as { cnt: number };
+
+    const counts: MediaLibraryCounts = {
+      all: Number(msgCountsRow.total_cnt ?? 0) + Number(statusCountRow.cnt ?? 0),
+      image: Number(msgCountsRow.img_cnt ?? 0),
+      video: Number(msgCountsRow.vid_cnt ?? 0),
+      audio: Number(msgCountsRow.aud_cnt ?? 0),
+      document: Number(msgCountsRow.doc_cnt ?? 0),
+      private: Number(msgCountsRow.priv_cnt ?? 0),
+      group: Number(msgCountsRow.grp_cnt ?? 0),
+      status: Number(statusCountRow.cnt ?? 0),
+    };
+
+    const contactsIdx = this.loadContactsIndex(accountId);
+
+    if (category === 'status') {
+      const sWhere: string[] = ['account_id = ?', 'downloaded = 1'];
+      const sParams: Array<string | number> = [accountId];
+      if (q) {
+        sWhere.push("(LOWER(COALESCE(file_name, '')) LIKE ? OR LOWER(COALESCE(poster_name, '')) LIKE ? OR LOWER(COALESCE(caption, '')) LIKE ?)");
+        sParams.push(q, q, q);
+      }
+      const totalRow = this.db
+        .prepare(`SELECT COUNT(*) AS cnt FROM status_items WHERE ${sWhere.join(' AND ')}`)
+        .get(...sParams) as { cnt: number };
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM status_items
+           WHERE ${sWhere.join(' AND ')}
+           ORDER BY created_at DESC
+           LIMIT ? OFFSET ?`
+        )
+        .all(...sParams, limit, offset) as Array<Record<string, unknown>>;
+      return {
+        total: Number(totalRow.cnt ?? 0),
+        counts,
+        items: rows.map((r) => {
+          const ident = this.resolveIdentityFromIndex(contactsIdx, String(r.poster_jid), String(r.poster_name ?? ''), false);
+          return {
+            id: String(r.id),
+            source: 'status',
+            accountId,
+            messageId: null,
+            chatId: String(r.poster_jid),
+            chatType: 'STATUS',
+            sourceLabel: 'Status WhatsApp',
+            senderLabel: ident.displayLabel,
+            kind: String(r.kind) as MessageKind,
+            mimeType: String(r.mime_type ?? 'application/octet-stream'),
+            fileName: r.local_path ? path.basename(String(r.local_path)) : String(r.file_name ?? 'status-media'),
+            sizeBytes: Number(r.size_bytes ?? 0),
+            available: Boolean(r.downloaded) && Boolean(r.local_path),
+            caption: r.caption ? String(r.caption) : null,
+            createdAt: Number(r.created_at),
+          };
+        }),
+      };
+    }
+
+    const where: string[] = ['mi.account_id = ?'];
+    const params: Array<string | number> = [accountId];
+    if (category === 'image') where.push("mi.kind = 'IMAGE'");
+    else if (category === 'video') where.push("mi.kind IN ('VIDEO', 'GIF')");
+    else if (category === 'audio') where.push("mi.kind IN ('AUDIO', 'VOICE_NOTE')");
+    else if (category === 'document') where.push("mi.kind = 'DOCUMENT'");
+    else if (category === 'private') where.push("c.chat_type IN ('PRIVATE', 'UNSAVED')");
+    else if (category === 'group') where.push("c.chat_type = 'GROUP'");
+
+    if (q) {
+      where.push("(LOWER(mi.file_name) LIKE ? OR LOWER(COALESCE(c.display_name, '')) LIKE ? OR LOWER(COALESCE(m.caption, m.text, '')) LIKE ?)");
+      params.push(q, q, q);
+    }
+
+    const totalRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM media_items mi
+         JOIN messages m ON m.id = mi.message_id
+         LEFT JOIN conversations c ON c.account_id = m.account_id AND c.chat_id = m.chat_id
+         WHERE ${where.join(' AND ')}`
+      )
+      .get(...params) as { cnt: number };
+
+    const rows = this.db
+      .prepare(
+        `SELECT
+          mi.*,
+          m.chat_id AS msg_chat_id,
+          m.sender_jid AS msg_sender_jid,
+          m.participant_jid AS msg_participant_jid,
+          m.sender_name AS msg_sender_name,
+          m.from_me AS msg_from_me,
+          m.caption AS msg_caption,
+          m.is_group AS msg_is_group,
+          COALESCE(c.chat_type, 'PRIVATE') AS chat_type,
+          COALESCE(c.display_name, '') AS chat_display_name
+         FROM media_items mi
+         JOIN messages m ON m.id = mi.message_id
+         LEFT JOIN conversations c ON c.account_id = m.account_id AND c.chat_id = m.chat_id
+         WHERE ${where.join(' AND ')}
+         ORDER BY mi.created_at DESC
+         LIMIT ? OFFSET ?`
+      )
+      .all(...params, limit, offset) as Array<Record<string, unknown>>;
+
+    return {
+      total: Number(totalRow.cnt ?? 0),
+      counts,
+      items: rows.map((r) => {
+        const chatId = String(r.msg_chat_id);
+        const isGroup = Number(r.msg_is_group) === 1 || String(r.chat_type) === 'GROUP';
+        const srcIdent = this.resolveIdentityFromIndex(contactsIdx, chatId, String(r.chat_display_name), isGroup);
+        const senderKey = isGroup && r.msg_participant_jid ? String(r.msg_participant_jid) : String(r.msg_sender_jid);
+        const senderIdent = Number(r.msg_from_me) === 1
+          ? { displayLabel: 'Anda' }
+          : this.resolveIdentityFromIndex(contactsIdx, senderKey, String(r.msg_sender_name), false);
+        return {
+          id: String(r.id),
+          source: 'message',
+          accountId,
+          messageId: String(r.message_id),
+          chatId,
+          chatType: String(r.chat_type) as MediaLibraryItem['chatType'],
+          sourceLabel: srcIdent.displayLabel,
+          senderLabel: senderIdent.displayLabel,
+          kind: String(r.kind) as MessageKind,
+          mimeType: String(r.mime_type),
+          fileName: String(r.file_name),
+          sizeBytes: Number(r.size_bytes ?? 0),
+          available: Number(r.available) === 1,
+          caption: r.msg_caption ? String(r.msg_caption) : null,
+          createdAt: Number(r.created_at),
+        };
+      }),
+    };
   }
 
   // --- History Sync Status (Migration v3) ---
