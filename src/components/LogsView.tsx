@@ -59,7 +59,7 @@ export function LogsView({ language, logs, onClearLogs }: LogsViewProps) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'vortex-core-runtime.log';
+    a.download = 'wa-agent-runtime.log';
     a.click();
     URL.revokeObjectURL(url);
   };

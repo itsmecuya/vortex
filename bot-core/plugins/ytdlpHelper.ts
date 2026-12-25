@@ -61,7 +61,7 @@ export function classifyYtDlpError(
   ) {
     return {
       category: 'BOT_VERIFICATION',
-      userMessage: `YouTube blocked anonymous access with bot verification (LOGIN_REQUIRED). Vortex does not bypass authentication or CAPTCHA.${ytsHint} You can also try a public direct audio URL that does not require sign-in.`,
+      userMessage: `YouTube blocked anonymous access with bot verification (LOGIN_REQUIRED). WA AGENT does not bypass authentication or CAPTCHA.${ytsHint} You can also try a public direct audio URL that does not require sign-in.`,
     };
   }
 

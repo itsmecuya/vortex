@@ -122,3 +122,31 @@ export function GlassToggle({ id, label, description, checked, onChange }: Glass
     </div>
   );
 }
+
+export interface StatusPillProps {
+  tone?: 'success' | 'warning' | 'error' | 'info' | 'neutral';
+  children: React.ReactNode;
+  className?: string;
+}
+
+export function StatusPill({ tone = 'neutral', children, className = '' }: StatusPillProps) {
+  const toneCls =
+    tone === 'success'
+      ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/25'
+      : tone === 'warning'
+        ? 'bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/25'
+        : tone === 'error'
+          ? 'bg-rose-500/12 text-rose-700 dark:text-rose-300 border-rose-500/25'
+          : tone === 'info'
+            ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300 border-sky-500/25'
+            : 'bg-[var(--md-surface-container)] text-[var(--md-on-surface-variant)] border-[var(--lg-glass-border-strong)]';
+
+  return (
+    <span
+      className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border whitespace-nowrap ${toneCls} ${className}`}
+    >
+      {children}
+    </span>
+  );
+}
+

@@ -3,18 +3,28 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   DEFAULT_ACCOUNT_CONFIG,
+  type AccessListFeature,
+  type AccessListRuleRecord,
+  type AccessListType,
   type AccountConfig,
   type AccountRecord,
+  type AutoForwardLogRecord,
   type AutomationLog,
   type AutomationRule,
+  type ChannelFollowStateRecord,
+  type ContactRecord,
   type ConversationSummary,
   type GroupPolicyRecord,
+  type MediaFilterRuleRecord,
   type MessageKind,
   type QuotedRef,
   type ReminderRecord,
+  type StatusItemRecord,
   type StickerBindingRecord,
   type StoredMedia,
   type StoredMessage,
+  type StoryPublishRecord,
+  type SyncStatusRecord,
   type VaultItem,
 } from './types.ts';
 import { SecretVault, resolveSafeSubpath } from './security.ts';
@@ -252,6 +262,145 @@ export class VortexDatabase {
 
           CREATE INDEX IF NOT EXISTS idx_vault_items_account
             ON vault_items(account_id, category, updated_at DESC);
+        `,
+      },
+      {
+        version: 3,
+        sql: `
+          CREATE TABLE IF NOT EXISTS contacts (
+            account_id TEXT NOT NULL,
+            jid TEXT NOT NULL,
+            lid TEXT,
+            phone_number TEXT,
+            name TEXT,
+            notify TEXT,
+            verified_name TEXT,
+            is_saved INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (account_id, jid),
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_contacts_account_phone
+            ON contacts(account_id, phone_number);
+
+          CREATE TABLE IF NOT EXISTS sync_status (
+            account_id TEXT PRIMARY KEY,
+            state TEXT NOT NULL DEFAULT 'idle',
+            total_chats INTEGER NOT NULL DEFAULT 0,
+            total_contacts INTEGER NOT NULL DEFAULT 0,
+            total_groups INTEGER NOT NULL DEFAULT 0,
+            old_messages_recovered INTEGER NOT NULL DEFAULT 0,
+            new_messages INTEGER NOT NULL DEFAULT 0,
+            total_media INTEGER NOT NULL DEFAULT 0,
+            last_sync_at INTEGER,
+            last_error TEXT,
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE TABLE IF NOT EXISTS access_list_rules (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            feature TEXT NOT NULL DEFAULT 'global',
+            list_type TEXT NOT NULL,
+            target TEXT NOT NULL,
+            label TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            UNIQUE (account_id, feature, list_type, target),
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_access_list_account
+            ON access_list_rules(account_id, feature, list_type);
+
+          CREATE TABLE IF NOT EXISTS status_items (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            status_id TEXT NOT NULL,
+            poster_jid TEXT NOT NULL,
+            poster_name TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT 'TEXT',
+            mime_type TEXT,
+            file_name TEXT,
+            local_path TEXT,
+            size_bytes INTEGER NOT NULL DEFAULT 0,
+            caption TEXT,
+            liked INTEGER NOT NULL DEFAULT 0,
+            liked_emoji TEXT,
+            downloaded INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            UNIQUE (account_id, status_id),
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_status_items_account
+            ON status_items(account_id, created_at DESC);
+
+          CREATE TABLE IF NOT EXISTS auto_forward_logs (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            source_chat_id TEXT NOT NULL,
+            source_message_id TEXT NOT NULL,
+            sender_jid TEXT NOT NULL,
+            destination_jid TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'TEXT',
+            status TEXT NOT NULL,
+            error TEXT,
+            created_at INTEGER NOT NULL,
+            UNIQUE (account_id, source_message_id, destination_jid),
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_auto_forward_logs_account
+            ON auto_forward_logs(account_id, created_at DESC);
+
+          CREATE TABLE IF NOT EXISTS media_filter_rules (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            scope TEXT NOT NULL DEFAULT 'account',
+            target_jid TEXT NOT NULL DEFAULT '',
+            action TEXT NOT NULL DEFAULT 'allow',
+            media_kinds_json TEXT NOT NULL DEFAULT '[]',
+            mime_prefixes_json TEXT NOT NULL DEFAULT '[]',
+            extensions_json TEXT NOT NULL DEFAULT '[]',
+            min_size_bytes INTEGER,
+            max_size_bytes INTEGER,
+            min_duration_sec INTEGER,
+            max_duration_sec INTEGER,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL,
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE TABLE IF NOT EXISTS channel_follow_states (
+            account_id TEXT NOT NULL,
+            channel_jid TEXT NOT NULL,
+            channel_name TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_attempt_at INTEGER,
+            last_error TEXT,
+            PRIMARY KEY (account_id, channel_jid),
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE TABLE IF NOT EXISTS story_publish_history (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            caption TEXT NOT NULL DEFAULT '',
+            mime_type TEXT,
+            file_name TEXT,
+            size_bytes INTEGER NOT NULL DEFAULT 0,
+            wa_message_id TEXT,
+            status TEXT NOT NULL,
+            error TEXT,
+            created_at INTEGER NOT NULL,
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_story_publish_account
+            ON story_publish_history(account_id, created_at DESC);
         `,
       },
     ];
@@ -503,6 +652,36 @@ export class VortexDatabase {
     return { inserted, message: this.getMessageById(messageId)! };
   }
 
+  upsertConversationMetadata(input: {
+    accountId: string;
+    chatId: string;
+    chatType: ConversationSummary['chatType'];
+    displayName: string;
+    lastMessageAt?: number;
+  }): void {
+    const cleanName = input.displayName.trim();
+    if (!input.chatId || input.chatId === 'status@broadcast') return;
+    const now = Date.now();
+    const ts = input.lastMessageAt && Number.isFinite(input.lastMessageAt) ? input.lastMessageAt : 0;
+    this.db
+      .prepare(
+        `INSERT INTO conversations (
+          account_id, chat_id, chat_type, display_name, last_message_text,
+          last_message_kind, last_message_from_me, last_message_at, updated_at
+        ) VALUES (?, ?, ?, ?, '', 'SYSTEM', 0, ?, ?)
+        ON CONFLICT(account_id, chat_id) DO UPDATE SET
+          chat_type = excluded.chat_type,
+          display_name = CASE
+            WHEN excluded.display_name != '' AND excluded.display_name != excluded.chat_id
+            THEN excluded.display_name
+            ELSE conversations.display_name
+          END,
+          last_message_at = MAX(conversations.last_message_at, excluded.last_message_at),
+          updated_at = excluded.updated_at`
+      )
+      .run(input.accountId, input.chatId, input.chatType, cleanName || input.chatId, ts, now);
+  }
+
   private mapMessageRow(row: Record<string, unknown>, media?: StoredMedia | null): StoredMessage {
     return {
       id: String(row.id),
@@ -641,9 +820,19 @@ export class VortexDatabase {
     `;
 
     const rows = this.db.prepare(sql).all(...params, limit, offset) as Array<Record<string, unknown>>;
-    const countRow = this.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM conversations c WHERE ${where.join(' AND ')}`)
-      .get(...params) as { cnt: number };
+    const countSql =
+      opts?.filter === 'UNREAD'
+        ? `SELECT COUNT(*) AS cnt FROM (
+            SELECT c.chat_id,
+              SUM(CASE WHEN m.from_me = 0 AND m.viewed_in_inbox_at IS NULL THEN 1 ELSE 0 END) AS unread_in_inbox_count
+            FROM conversations c
+            LEFT JOIN messages m ON m.account_id = c.account_id AND m.chat_id = c.chat_id
+            WHERE ${where.join(' AND ')}
+            GROUP BY c.account_id, c.chat_id
+            HAVING unread_in_inbox_count > 0
+          )`
+        : `SELECT COUNT(*) AS cnt FROM conversations c WHERE ${where.join(' AND ')}`;
+    const countRow = this.db.prepare(countSql).get(...params) as { cnt: number };
 
     return {
       total: Number(countRow.cnt),
@@ -1385,5 +1574,563 @@ export class VortexDatabase {
       .prepare('DELETE FROM vault_items WHERE account_id = ? AND id = ?')
       .run(accountId, itemId);
     return Number(info.changes) > 0;
+  }
+
+  // --- Contacts (Migration v3) ---
+
+  upsertContact(input: Omit<ContactRecord, 'updatedAt'>): void {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO contacts (account_id, jid, lid, phone_number, name, notify, verified_name, is_saved, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(account_id, jid) DO UPDATE SET
+           lid = COALESCE(excluded.lid, contacts.lid),
+           phone_number = COALESCE(excluded.phone_number, contacts.phone_number),
+           name = COALESCE(excluded.name, contacts.name),
+           notify = COALESCE(excluded.notify, contacts.notify),
+           verified_name = COALESCE(excluded.verified_name, contacts.verified_name),
+           is_saved = CASE WHEN excluded.is_saved = 1 THEN 1 ELSE contacts.is_saved END,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        input.accountId,
+        input.jid,
+        input.lid,
+        input.phoneNumber,
+        input.name,
+        input.notify,
+        input.verifiedName,
+        input.isSaved ? 1 : 0,
+        now
+      );
+  }
+
+  listContacts(accountId: string, opts?: { search?: string; savedOnly?: boolean; limit?: number }): ContactRecord[] {
+    const clauses: string[] = ['account_id = ?'];
+    const params: unknown[] = [accountId];
+    if (opts?.savedOnly) {
+      clauses.push('is_saved = 1');
+    }
+    if (opts?.search?.trim()) {
+      const q = `%${opts.search.trim().toLowerCase()}%`;
+      clauses.push('(LOWER(COALESCE(name, \'\')) LIKE ? OR LOWER(COALESCE(notify, \'\')) LIKE ? OR LOWER(COALESCE(phone_number, \'\')) LIKE ? OR LOWER(jid) LIKE ?)');
+      params.push(q, q, q, q);
+    }
+    const limit = Math.max(1, Math.min(500, Number(opts?.limit ?? 200)));
+    params.push(limit);
+    const rows = this.db
+      .prepare(`SELECT * FROM contacts WHERE ${clauses.join(' AND ')} ORDER BY is_saved DESC, COALESCE(name, notify, phone_number, jid) ASC LIMIT ?`)
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      accountId: String(r.account_id),
+      jid: String(r.jid),
+      lid: r.lid ? String(r.lid) : null,
+      phoneNumber: r.phone_number ? String(r.phone_number) : null,
+      name: r.name ? String(r.name) : null,
+      notify: r.notify ? String(r.notify) : null,
+      verifiedName: r.verified_name ? String(r.verified_name) : null,
+      isSaved: Number(r.is_saved) === 1,
+      updatedAt: Number(r.updated_at),
+    }));
+  }
+
+  getContactCount(accountId: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM contacts WHERE account_id = ?')
+      .get(accountId) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  // --- History Sync Status (Migration v3) ---
+
+  getSyncStatus(accountId: string): SyncStatusRecord {
+    const row = this.db
+      .prepare('SELECT * FROM sync_status WHERE account_id = ?')
+      .get(accountId) as Record<string, unknown> | undefined;
+    const chatCounts = this.db
+      .prepare(
+        `SELECT COUNT(*) AS total_chats,
+                SUM(CASE WHEN chat_type = 'GROUP' THEN 1 ELSE 0 END) AS total_groups
+         FROM conversations WHERE account_id = ?`
+      )
+      .get(accountId) as { total_chats?: number; total_groups?: number } | undefined;
+    const mediaCountRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM media_items WHERE account_id = ?')
+      .get(accountId) as { cnt?: number } | undefined;
+    const contactCount = this.getContactCount(accountId);
+
+    if (!row) {
+      return {
+        accountId,
+        state: 'idle',
+        totalChats: Number(chatCounts?.total_chats ?? 0),
+        totalContacts: contactCount,
+        totalGroups: Number(chatCounts?.total_groups ?? 0),
+        oldMessagesRecovered: 0,
+        newMessages: 0,
+        totalMedia: Number(mediaCountRow?.cnt ?? 0),
+        lastSyncAt: null,
+        lastError: null,
+      };
+    }
+
+    return {
+      accountId,
+      state: String(row.state) as SyncStatusRecord['state'],
+      totalChats: Math.max(Number(row.total_chats ?? 0), Number(chatCounts?.total_chats ?? 0)),
+      totalContacts: Math.max(Number(row.total_contacts ?? 0), contactCount),
+      totalGroups: Math.max(Number(row.total_groups ?? 0), Number(chatCounts?.total_groups ?? 0)),
+      oldMessagesRecovered: Number(row.old_messages_recovered ?? 0),
+      newMessages: Number(row.new_messages ?? 0),
+      totalMedia: Number(mediaCountRow?.cnt ?? 0),
+      lastSyncAt: row.last_sync_at ? Number(row.last_sync_at) : null,
+      lastError: row.last_error ? String(row.last_error) : null,
+    };
+  }
+
+  updateSyncStatus(accountId: string, patch: Partial<Omit<SyncStatusRecord, 'accountId'>>): SyncStatusRecord {
+    const cur = this.getSyncStatus(accountId);
+    const next: SyncStatusRecord = {
+      accountId,
+      state: patch.state ?? cur.state,
+      totalChats: patch.totalChats ?? cur.totalChats,
+      totalContacts: patch.totalContacts ?? cur.totalContacts,
+      totalGroups: patch.totalGroups ?? cur.totalGroups,
+      oldMessagesRecovered: patch.oldMessagesRecovered ?? cur.oldMessagesRecovered,
+      newMessages: patch.newMessages ?? cur.newMessages,
+      totalMedia: patch.totalMedia ?? cur.totalMedia,
+      lastSyncAt: patch.lastSyncAt === undefined ? cur.lastSyncAt : patch.lastSyncAt,
+      lastError: patch.lastError === undefined ? cur.lastError : patch.lastError,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO sync_status (account_id, state, total_chats, total_contacts, total_groups, old_messages_recovered, new_messages, total_media, last_sync_at, last_error)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(account_id) DO UPDATE SET
+           state = excluded.state,
+           total_chats = excluded.total_chats,
+           total_contacts = excluded.total_contacts,
+           total_groups = excluded.total_groups,
+           old_messages_recovered = excluded.old_messages_recovered,
+           new_messages = excluded.new_messages,
+           total_media = excluded.total_media,
+           last_sync_at = excluded.last_sync_at,
+           last_error = excluded.last_error`
+      )
+      .run(
+        next.accountId,
+        next.state,
+        next.totalChats,
+        next.totalContacts,
+        next.totalGroups,
+        next.oldMessagesRecovered,
+        next.newMessages,
+        next.totalMedia,
+        next.lastSyncAt,
+        next.lastError
+      );
+    return next;
+  }
+
+  // --- Centralized Whitelist / Blacklist Rules (Migration v3) ---
+
+  listAccessRules(accountId: string, opts?: { feature?: AccessListFeature; listType?: AccessListType }): AccessListRuleRecord[] {
+    const clauses: string[] = ['account_id = ?'];
+    const params: unknown[] = [accountId];
+    if (opts?.feature) {
+      clauses.push('feature = ?');
+      params.push(opts.feature);
+    }
+    if (opts?.listType) {
+      clauses.push('list_type = ?');
+      params.push(opts.listType);
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM access_list_rules WHERE ${clauses.join(' AND ')} ORDER BY feature ASC, list_type ASC, created_at DESC`)
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      accountId: String(r.account_id),
+      feature: String(r.feature) as AccessListFeature,
+      listType: String(r.list_type) as AccessListType,
+      target: String(r.target),
+      label: String(r.label ?? ''),
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  getEffectiveAccessLists(accountId: string, feature: AccessListFeature): { whitelist: string[]; blacklist: string[] } {
+    const rows = this.db
+      .prepare(`SELECT feature, list_type, target FROM access_list_rules WHERE account_id = ? AND (feature = 'global' OR feature = ?)`)
+      .all(accountId, feature) as Array<{ feature: string; list_type: string; target: string }>;
+    const whitelist = new Set<string>();
+    const blacklist = new Set<string>();
+    for (const r of rows) {
+      if (r.list_type === 'whitelist') whitelist.add(r.target);
+      if (r.list_type === 'blacklist') blacklist.add(r.target);
+    }
+    return { whitelist: Array.from(whitelist), blacklist: Array.from(blacklist) };
+  }
+
+  addAccessRule(input: Omit<AccessListRuleRecord, 'createdAt'>): AccessListRuleRecord {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO access_list_rules (id, account_id, feature, list_type, target, label, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(account_id, feature, list_type, target) DO UPDATE SET label = excluded.label`
+      )
+      .run(input.id, input.accountId, input.feature, input.listType, input.target.trim(), input.label.trim(), now);
+    const row = this.db
+      .prepare('SELECT * FROM access_list_rules WHERE account_id = ? AND feature = ? AND list_type = ? AND target = ?')
+      .get(input.accountId, input.feature, input.listType, input.target.trim()) as Record<string, unknown>;
+    return {
+      id: String(row.id),
+      accountId: String(row.account_id),
+      feature: String(row.feature) as AccessListFeature,
+      listType: String(row.list_type) as AccessListType,
+      target: String(row.target),
+      label: String(row.label ?? ''),
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  deleteAccessRule(accountId: string, ruleId: string): boolean {
+    const info = this.db
+      .prepare('DELETE FROM access_list_rules WHERE account_id = ? AND id = ?')
+      .run(accountId, ruleId);
+    return Number(info.changes) > 0;
+  }
+
+  // --- Status Items (Auto Like & Auto Download History / Dedup) ---
+
+  getStatusItem(accountId: string, statusId: string): StatusItemRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM status_items WHERE account_id = ? AND status_id = ?')
+      .get(accountId, statusId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      accountId: String(row.account_id),
+      statusId: String(row.status_id),
+      posterJid: String(row.poster_jid),
+      posterName: String(row.poster_name ?? ''),
+      kind: String(row.kind) as MessageKind,
+      mimeType: row.mime_type ? String(row.mime_type) : null,
+      fileName: row.file_name ? String(row.file_name) : null,
+      localPath: row.local_path ? String(row.local_path) : null,
+      sizeBytes: Number(row.size_bytes ?? 0),
+      caption: row.caption ? String(row.caption) : null,
+      liked: Number(row.liked) === 1,
+      likedEmoji: row.liked_emoji ? String(row.liked_emoji) : null,
+      downloaded: Number(row.downloaded) === 1,
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  upsertStatusItem(input: Omit<StatusItemRecord, 'createdAt'>): StatusItemRecord {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO status_items (id, account_id, status_id, poster_jid, poster_name, kind, mime_type, file_name, local_path, size_bytes, caption, liked, liked_emoji, downloaded, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(account_id, status_id) DO UPDATE SET
+           poster_name = excluded.poster_name,
+           mime_type = COALESCE(excluded.mime_type, status_items.mime_type),
+           file_name = COALESCE(excluded.file_name, status_items.file_name),
+           local_path = COALESCE(excluded.local_path, status_items.local_path),
+           size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE status_items.size_bytes END,
+           caption = COALESCE(excluded.caption, status_items.caption),
+           liked = CASE WHEN excluded.liked = 1 THEN 1 ELSE status_items.liked END,
+           liked_emoji = COALESCE(excluded.liked_emoji, status_items.liked_emoji),
+           downloaded = CASE WHEN excluded.downloaded = 1 THEN 1 ELSE status_items.downloaded END`
+      )
+      .run(
+        input.id,
+        input.accountId,
+        input.statusId,
+        input.posterJid,
+        input.posterName,
+        input.kind,
+        input.mimeType,
+        input.fileName,
+        input.localPath,
+        input.sizeBytes,
+        input.caption,
+        input.liked ? 1 : 0,
+        input.likedEmoji,
+        input.downloaded ? 1 : 0,
+        now
+      );
+    return this.getStatusItem(input.accountId, input.statusId)!;
+  }
+
+  listStatusItems(accountId: string, limit = 100): StatusItemRecord[] {
+    const safeLimit = Math.max(1, Math.min(300, limit));
+    const rows = this.db
+      .prepare('SELECT * FROM status_items WHERE account_id = ? ORDER BY created_at DESC LIMIT ?')
+      .all(accountId, safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      accountId: String(row.account_id),
+      statusId: String(row.status_id),
+      posterJid: String(row.poster_jid),
+      posterName: String(row.poster_name ?? ''),
+      kind: String(row.kind) as MessageKind,
+      mimeType: row.mime_type ? String(row.mime_type) : null,
+      fileName: row.file_name ? String(row.file_name) : null,
+      localPath: row.local_path ? String(row.local_path) : null,
+      sizeBytes: Number(row.size_bytes ?? 0),
+      caption: row.caption ? String(row.caption) : null,
+      liked: Number(row.liked) === 1,
+      likedEmoji: row.liked_emoji ? String(row.liked_emoji) : null,
+      downloaded: Number(row.downloaded) === 1,
+      createdAt: Number(row.created_at),
+    }));
+  }
+
+  // --- Auto Forward Logs ---
+
+  hasAutoForwardSent(accountId: string, sourceMessageId: string, destinationJid: string): boolean {
+    const row = this.db
+      .prepare('SELECT id FROM auto_forward_logs WHERE account_id = ? AND source_message_id = ? AND destination_jid = ?')
+      .get(accountId, sourceMessageId, destinationJid);
+    return Boolean(row);
+  }
+
+  addAutoForwardLog(input: Omit<AutoForwardLogRecord, 'createdAt'>): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO auto_forward_logs (id, account_id, source_chat_id, source_message_id, sender_jid, destination_jid, kind, status, error, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.id,
+        input.accountId,
+        input.sourceChatId,
+        input.sourceMessageId,
+        input.senderJid,
+        input.destinationJid,
+        input.kind,
+        input.status,
+        input.error,
+        Date.now()
+      );
+  }
+
+  listAutoForwardLogs(accountId: string, limit = 100): AutoForwardLogRecord[] {
+    const safeLimit = Math.max(1, Math.min(300, limit));
+    const rows = this.db
+      .prepare('SELECT * FROM auto_forward_logs WHERE account_id = ? ORDER BY created_at DESC LIMIT ?')
+      .all(accountId, safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      accountId: String(r.account_id),
+      sourceChatId: String(r.source_chat_id),
+      sourceMessageId: String(r.source_message_id),
+      senderJid: String(r.sender_jid),
+      destinationJid: String(r.destination_jid),
+      kind: String(r.kind) as MessageKind,
+      status: String(r.status) as AutoForwardLogRecord['status'],
+      error: r.error ? String(r.error) : null,
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  // --- Media Filter Rules ---
+
+  listMediaFilterRules(accountId: string): MediaFilterRuleRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM media_filter_rules WHERE account_id = ? ORDER BY created_at DESC')
+      .all(accountId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      accountId: String(r.account_id),
+      scope: String(r.scope) as MediaFilterRuleRecord['scope'],
+      targetJid: String(r.target_jid ?? ''),
+      action: String(r.action) as MediaFilterRuleRecord['action'],
+      mediaKinds: JSON.parse(String(r.media_kinds_json || '[]')) as string[],
+      mimePrefixes: JSON.parse(String(r.mime_prefixes_json || '[]')) as string[],
+      extensions: JSON.parse(String(r.extensions_json || '[]')) as string[],
+      minSizeBytes: r.min_size_bytes === null || r.min_size_bytes === undefined ? null : Number(r.min_size_bytes),
+      maxSizeBytes: r.max_size_bytes === null || r.max_size_bytes === undefined ? null : Number(r.max_size_bytes),
+      minDurationSec: r.min_duration_sec === null || r.min_duration_sec === undefined ? null : Number(r.min_duration_sec),
+      maxDurationSec: r.max_duration_sec === null || r.max_duration_sec === undefined ? null : Number(r.max_duration_sec),
+      enabled: Number(r.enabled) === 1,
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  upsertMediaFilterRule(input: Omit<MediaFilterRuleRecord, 'createdAt'>): MediaFilterRuleRecord {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO media_filter_rules (id, account_id, scope, target_jid, action, media_kinds_json, mime_prefixes_json, extensions_json, min_size_bytes, max_size_bytes, min_duration_sec, max_duration_sec, enabled, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           scope = excluded.scope,
+           target_jid = excluded.target_jid,
+           action = excluded.action,
+           media_kinds_json = excluded.media_kinds_json,
+           mime_prefixes_json = excluded.mime_prefixes_json,
+           extensions_json = excluded.extensions_json,
+           min_size_bytes = excluded.min_size_bytes,
+           max_size_bytes = excluded.max_size_bytes,
+           min_duration_sec = excluded.min_duration_sec,
+           max_duration_sec = excluded.max_duration_sec,
+           enabled = excluded.enabled
+         WHERE media_filter_rules.account_id = excluded.account_id`
+      )
+      .run(
+        input.id,
+        input.accountId,
+        input.scope,
+        input.targetJid,
+        input.action,
+        JSON.stringify(input.mediaKinds),
+        JSON.stringify(input.mimePrefixes),
+        JSON.stringify(input.extensions),
+        input.minSizeBytes,
+        input.maxSizeBytes,
+        input.minDurationSec,
+        input.maxDurationSec,
+        input.enabled ? 1 : 0,
+        now
+      );
+    return { ...input, createdAt: now };
+  }
+
+  deleteMediaFilterRule(accountId: string, ruleId: string): boolean {
+    const info = this.db
+      .prepare('DELETE FROM media_filter_rules WHERE account_id = ? AND id = ?')
+      .run(accountId, ruleId);
+    return Number(info.changes) > 0;
+  }
+
+  // --- Channel Follow States ---
+
+  listChannelFollowStates(accountId: string): ChannelFollowStateRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM channel_follow_states WHERE account_id = ? ORDER BY channel_name ASC')
+      .all(accountId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      accountId: String(r.account_id),
+      channelJid: String(r.channel_jid),
+      channelName: String(r.channel_name ?? ''),
+      status: String(r.status) as ChannelFollowStateRecord['status'],
+      attempts: Number(r.attempts ?? 0),
+      lastAttemptAt: r.last_attempt_at ? Number(r.last_attempt_at) : null,
+      lastError: r.last_error ? String(r.last_error) : null,
+    }));
+  }
+
+  upsertChannelFollowState(input: ChannelFollowStateRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO channel_follow_states (account_id, channel_jid, channel_name, status, attempts, last_attempt_at, last_error)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(account_id, channel_jid) DO UPDATE SET
+           channel_name = excluded.channel_name,
+           status = excluded.status,
+           attempts = excluded.attempts,
+           last_attempt_at = excluded.last_attempt_at,
+           last_error = excluded.last_error`
+      )
+      .run(
+        input.accountId,
+        input.channelJid,
+        input.channelName,
+        input.status,
+        input.attempts,
+        input.lastAttemptAt,
+        input.lastError
+      );
+  }
+
+  // --- Story Publish History ---
+
+  addStoryPublishRecord(input: Omit<StoryPublishRecord, 'createdAt'>): StoryPublishRecord {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO story_publish_history (id, account_id, kind, caption, mime_type, file_name, size_bytes, wa_message_id, status, error, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.id,
+        input.accountId,
+        input.kind,
+        input.caption,
+        input.mimeType,
+        input.fileName,
+        input.sizeBytes,
+        input.waMessageId,
+        input.status,
+        input.error,
+        now
+      );
+    return { ...input, createdAt: now };
+  }
+
+  listStoryPublishHistory(accountId: string, limit = 50): StoryPublishRecord[] {
+    const safeLimit = Math.max(1, Math.min(200, limit));
+    const rows = this.db
+      .prepare('SELECT * FROM story_publish_history WHERE account_id = ? ORDER BY created_at DESC LIMIT ?')
+      .all(accountId, safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      accountId: String(r.account_id),
+      kind: String(r.kind) as StoryPublishRecord['kind'],
+      caption: String(r.caption ?? ''),
+      mimeType: r.mime_type ? String(r.mime_type) : null,
+      fileName: r.file_name ? String(r.file_name) : null,
+      sizeBytes: Number(r.size_bytes ?? 0),
+      waMessageId: r.wa_message_id ? String(r.wa_message_id) : null,
+      status: String(r.status) as StoryPublishRecord['status'],
+      error: r.error ? String(r.error) : null,
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  // --- Anti-Delete & Anti-Edit Recovered History ---
+
+  listRecoveredMessages(accountId: string, limit = 100): Array<{
+    id: string;
+    chatId: string;
+    waMessageId: string;
+    senderName: string;
+    senderJid: string;
+    kind: MessageKind;
+    text: string;
+    caption: string | null;
+    isDeleted: boolean;
+    editedFromText: string | null;
+    timestampMs: number;
+    recoveryType: 'deleted_copy' | 'edited_diff';
+  }> {
+    const safeLimit = Math.max(1, Math.min(300, limit));
+    const rows = this.db
+      .prepare(
+        `SELECT id, chat_id, wa_message_id, sender_name, sender_jid, kind, text, caption, is_deleted, edited_from_text, timestamp_ms
+         FROM messages
+         WHERE account_id = ? AND (is_deleted = 1 OR edited_from_text IS NOT NULL)
+         ORDER BY timestamp_ms DESC LIMIT ?`
+      )
+      .all(accountId, safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      chatId: String(r.chat_id),
+      waMessageId: String(r.wa_message_id),
+      senderName: String(r.sender_name),
+      senderJid: String(r.sender_jid),
+      kind: String(r.kind) as MessageKind,
+      text: String(r.text ?? ''),
+      caption: r.caption ? String(r.caption) : null,
+      isDeleted: Number(r.is_deleted) === 1,
+      editedFromText: r.edited_from_text ? String(r.edited_from_text) : null,
+      timestampMs: Number(r.timestamp_ms),
+      recoveryType: Number(r.is_deleted) === 1 ? 'deleted_copy' : 'edited_diff',
+    }));
   }
 }

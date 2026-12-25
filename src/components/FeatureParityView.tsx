@@ -37,8 +37,8 @@ const QUICK_COMMANDS = [
   '.ping',
   '.menu',
   '.calc (12+8)*3',
-  '.qr https://github.com/itsmecuya/vortex',
-  '.fancy bold Vortex Core',
+  '.qr https://github.com/itsmecuya/wa-agent',
+  '.fancy bold WA AGENT',
   '.dice 20',
   '.bal',
   '.daily',
@@ -326,7 +326,7 @@ export function FeatureParityView({ language, onLog }: FeatureParityViewProps) {
             </span>
             <span>passive/gov: {inventory.reconciliation.passiveRuntimeFeatures}</span>
             <span>
-              registered: {inventory.reconciliation.uniqueRegisteredCommands} / {inventory.reconciliation.registeredPlugins} plugins (+{inventory.reconciliation.extraVortexCommands.length} VORTEX-added)
+              registered: {inventory.reconciliation.uniqueRegisteredCommands} / {inventory.reconciliation.registeredPlugins} plugins (+{inventory.reconciliation.extraVortexCommands.length} WA AGENT-added)
             </span>
           </div>
           <p className="text-[11px] text-[var(--md-on-surface-muted)]">
@@ -396,7 +396,7 @@ export function FeatureParityView({ language, onLog }: FeatureParityViewProps) {
           className="flex flex-col sm:flex-row gap-2"
         >
           <label htmlFor="preview-cmd-input" className="sr-only">
-            {isId ? 'Perintah Vortex' : 'Vortex command'}
+            {isId ? 'Perintah WA AGENT' : 'WA AGENT command'}
           </label>
           <input
             id="preview-cmd-input"

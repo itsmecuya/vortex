@@ -105,7 +105,7 @@ class BotForegroundService : Service() {
     }
 
     companion object {
-        const val CHANNEL_ID = "vortex_runtime_channel"
+        const val CHANNEL_ID = "wa_agent_runtime_channel"
         const val NOTIFICATION_ID = 4822
         const val ACTION_STOP = "wa.agent.cuya.ACTION_STOP"
     }

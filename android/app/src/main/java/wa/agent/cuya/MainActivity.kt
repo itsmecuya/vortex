@@ -18,7 +18,7 @@ import androidx.core.content.ContextCompat
 import wa.agent.cuya.service.BotForegroundService
 
 /**
- * Origin-locked WebView dashboard loading the local Vortex server on 127.0.0.1:4822.
+ * Origin-locked WebView dashboard loading the local WA AGENT server on 127.0.0.1:4822.
  */
 class MainActivity : ComponentActivity() {
     private lateinit var webView: WebView

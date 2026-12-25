@@ -63,9 +63,26 @@ export interface AccountConfigDto {
   businessHoursDays: number[];
   businessHoursAwayMessage: string;
   antiDeleteMode: 'off' | 'private' | 'chat';
+  antiDeleteWhitelistEnabled?: boolean;
+  antiDeleteBlacklistEnabled?: boolean;
   antiEditEnabled: boolean;
+  antiEditWhitelistEnabled?: boolean;
+  antiEditBlacklistEnabled?: boolean;
   autoReadStatus: boolean;
   autoLikeStatus: boolean;
+  autoLikeEmoji?: string;
+  autoLikeWhitelistEnabled?: boolean;
+  autoLikeBlacklistEnabled?: boolean;
+  autoDownloadStatus?: boolean;
+  autoDownloadStatusPhoto?: boolean;
+  autoDownloadStatusVideo?: boolean;
+  autoDownloadStatusWhitelistEnabled?: boolean;
+  autoDownloadStatusBlacklistEnabled?: boolean;
+  autoForwardEnabled?: boolean;
+  autoForwardDestinationJid?: string;
+  autoForwardMediaFilter?: string[];
+  autoForwardTextFilter?: string;
+  unlimitedMedia?: boolean;
   antiCallEnabled: boolean;
   reactionCommands: boolean;
   readReceiptPolicy: ReadReceiptPolicy;
@@ -827,5 +844,247 @@ export const vortexApi = {
     requestJson<{ ok: boolean; imported: number }>(
       `/api/accounts/${encodeURIComponent(accountId)}/vault/import`,
       { method: 'POST', body: JSON.stringify({ items }) }
+    ),
+
+  // --- WA AGENT v1.0.0 Extended Operational Endpoints ---
+
+  getSyncStatus: (accountId: string) =>
+    requestJson<{
+      sync: {
+        accountId: string;
+        state: 'idle' | 'syncing' | 'complete' | 'partial' | 'unavailable';
+        totalChats: number;
+        totalContacts: number;
+        totalGroups: number;
+        oldMessagesRecovered: number;
+        newMessages: number;
+        totalMedia: number;
+        lastSyncAt: number | null;
+        lastError: string | null;
+      };
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/sync-status`),
+
+  listContacts: (accountId: string, opts?: { search?: string; savedOnly?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (opts?.search) qs.set('search', opts.search);
+    if (opts?.savedOnly) qs.set('savedOnly', 'true');
+    return requestJson<{
+      contacts: Array<{
+        accountId: string;
+        jid: string;
+        lid: string | null;
+        phoneNumber: string | null;
+        name: string | null;
+        notify: string | null;
+        verifiedName: string | null;
+        isSaved: boolean;
+        updatedAt: number;
+      }>;
+      totalCount: number;
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/contacts?${qs.toString()}`);
+  },
+
+  listAccessRules: (accountId: string, opts?: { feature?: string; listType?: string }) => {
+    const qs = new URLSearchParams();
+    if (opts?.feature && opts.feature !== 'all') qs.set('feature', opts.feature);
+    if (opts?.listType && opts.listType !== 'all') qs.set('listType', opts.listType);
+    return requestJson<{
+      rules: Array<{
+        id: string;
+        accountId: string;
+        feature: string;
+        listType: 'whitelist' | 'blacklist';
+        target: string;
+        label: string;
+        createdAt: number;
+      }>;
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/access-rules?${qs.toString()}`);
+  },
+
+  addAccessRule: (
+    accountId: string,
+    payload: { feature: string; listType: 'whitelist' | 'blacklist'; target: string; label?: string }
+  ) =>
+    requestJson<{
+      rule: {
+        id: string;
+        accountId: string;
+        feature: string;
+        listType: 'whitelist' | 'blacklist';
+        target: string;
+        label: string;
+        createdAt: number;
+      };
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/access-rules`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteAccessRule: (accountId: string, ruleId: string) =>
+    requestJson<{ ok: boolean }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/access-rules/${encodeURIComponent(ruleId)}`,
+      { method: 'DELETE' }
+    ),
+
+  exportAccessRules: (accountId: string) =>
+    requestJson<{
+      appName: string;
+      packageId: string;
+      exportedAt: string;
+      accountId: string;
+      rules: Array<{ feature: string; listType: 'whitelist' | 'blacklist'; target: string; label: string }>;
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/access-rules/export`),
+
+  importAccessRules: (
+    accountId: string,
+    rules: Array<{ feature: string; listType: 'whitelist' | 'blacklist'; target: string; label?: string }>
+  ) =>
+    requestJson<{ ok: boolean; imported: number }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/access-rules/import`,
+      { method: 'POST', body: JSON.stringify({ rules }) }
+    ),
+
+  listStatusItems: (accountId: string, limit = 100) =>
+    requestJson<{
+      items: Array<{
+        id: string;
+        statusId: string;
+        posterJid: string;
+        posterName: string;
+        kind: string;
+        mimeType: string | null;
+        fileName: string | null;
+        sizeBytes: number;
+        caption: string | null;
+        liked: boolean;
+        likedEmoji: string | null;
+        downloaded: boolean;
+        createdAt: number;
+      }>;
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/status-items?limit=${limit}`),
+
+  listAutoForwardLogs: (accountId: string, limit = 100) =>
+    requestJson<{
+      logs: Array<{
+        id: string;
+        sourceChatId: string;
+        sourceMessageId: string;
+        senderJid: string;
+        destinationJid: string;
+        kind: string;
+        status: string;
+        error: string | null;
+        createdAt: number;
+      }>;
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/auto-forward-logs?limit=${limit}`),
+
+  listRecoveredMessages: (accountId: string, limit = 100) =>
+    requestJson<{
+      items: Array<{
+        id: string;
+        chatId: string;
+        waMessageId: string;
+        senderName: string;
+        senderJid: string;
+        kind: string;
+        text: string;
+        caption: string | null;
+        isDeleted: boolean;
+        editedFromText: string | null;
+        timestampMs: number;
+        recoveryType: 'deleted_copy' | 'edited_diff';
+      }>;
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/recovered-messages?limit=${limit}`),
+
+  listMediaFilters: (accountId: string) =>
+    requestJson<{
+      rules: Array<{
+        id: string;
+        accountId: string;
+        scope: 'account' | 'contact' | 'chat';
+        targetJid: string;
+        action: 'allow' | 'block';
+        mediaKinds: string[];
+        mimePrefixes: string[];
+        extensions: string[];
+        enabled: boolean;
+        createdAt: number;
+      }>;
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/media-filters`),
+
+  saveMediaFilter: (
+    accountId: string,
+    payload: {
+      scope: 'account' | 'contact' | 'chat';
+      targetJid?: string;
+      action: 'allow' | 'block';
+      mediaKinds: string[];
+      mimePrefixes?: string[];
+      extensions?: string[];
+      enabled?: boolean;
+    }
+  ) =>
+    requestJson<{ rule: { id: string } }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/media-filters`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  deleteMediaFilter: (accountId: string, ruleId: string) =>
+    requestJson<{ ok: boolean }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/media-filters/${encodeURIComponent(ruleId)}`,
+      { method: 'DELETE' }
+    ),
+
+  getAccountChannels: (accountId: string) =>
+    requestJson<{
+      policy: {
+        lockedEnabled: boolean;
+        uiToggleAllowed: boolean;
+        expectedChannelCount: number;
+        verifiedChannelCount: number;
+        sourceStatus: string;
+        sourceNote: string;
+        manualUnfollowCaveat: string;
+      };
+      channels: Array<{ id: string; name: string; jid: string; source: string }>;
+      states: Array<{
+        channelJid: string;
+        channelName: string;
+        status: string;
+        attempts: number;
+        lastAttemptAt: number | null;
+        lastError: string | null;
+      }>;
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/channels`),
+
+  listStories: (accountId: string) =>
+    requestJson<{
+      history: Array<{
+        id: string;
+        kind: 'image' | 'video' | 'text';
+        caption: string;
+        fileName: string | null;
+        sizeBytes: number;
+        waMessageId: string | null;
+        status: 'PUBLISHED' | 'FAILED';
+        error: string | null;
+        createdAt: number;
+      }>;
+      note: string;
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/stories`),
+
+  publishStory: (
+    accountId: string,
+    payload: {
+      kind: 'image' | 'video' | 'text';
+      caption?: string;
+      mimeType?: string;
+      fileName?: string;
+      mediaBase64?: string;
+    }
+  ) =>
+    requestJson<{ ok: boolean; waMessageId: string | null; error: string | null }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/stories`,
+      { method: 'POST', body: JSON.stringify(payload) }
     ),
 };

@@ -10,12 +10,16 @@ import { z } from 'zod';
 import {
   buildParityInventory,
   DEFAULT_ACCOUNT_CONFIG,
+  getChannelFollowPolicy,
   MultiAccountManager,
   parseCommandText,
   resolveSafeSubpath,
   sanitizeAccountId,
   sanitizeErrorMessage,
   timingSafeTokenEqual,
+  VERIFIED_CUYARA_CHANNELS,
+  type AccessListFeature,
+  type AccessListType,
   type LogLevel,
   type MessageKind,
   type PluginCommandContext,
@@ -61,15 +65,35 @@ const accountConfigPatchSchema = z
     businessHoursDays: z.array(z.number().int().min(0).max(6)).max(7).optional(),
     businessHoursAwayMessage: z.string().max(1000).optional(),
     antiDeleteMode: z.enum(['off', 'private', 'chat']).optional(),
+    antiDeleteWhitelistEnabled: z.boolean().optional(),
+    antiDeleteBlacklistEnabled: z.boolean().optional(),
     antiEditEnabled: z.boolean().optional(),
+    antiEditWhitelistEnabled: z.boolean().optional(),
+    antiEditBlacklistEnabled: z.boolean().optional(),
     autoReadStatus: z.boolean().optional(),
     autoLikeStatus: z.boolean().optional(),
+    autoLikeEmoji: z.string().trim().min(1).max(16).optional(),
+    autoLikeWhitelistEnabled: z.boolean().optional(),
+    autoLikeBlacklistEnabled: z.boolean().optional(),
+    autoDownloadStatus: z.boolean().optional(),
+    autoDownloadStatusPhoto: z.boolean().optional(),
+    autoDownloadStatusVideo: z.boolean().optional(),
+    autoDownloadStatusWhitelistEnabled: z.boolean().optional(),
+    autoDownloadStatusBlacklistEnabled: z.boolean().optional(),
+    autoForwardEnabled: z.boolean().optional(),
+    autoForwardDestinationJid: z.string().max(100).optional(),
+    autoForwardMediaFilter: z
+      .array(z.enum(['TEXT', 'IMAGE', 'VIDEO', 'GIF', 'AUDIO', 'VOICE_NOTE', 'STICKER', 'DOCUMENT', 'LOCATION', 'CONTACT', 'SYSTEM']))
+      .max(11)
+      .optional(),
+    autoForwardTextFilter: z.string().max(200).optional(),
+    unlimitedMedia: z.boolean().optional(),
     antiCallEnabled: z.boolean().optional(),
     reactionCommands: z.boolean().optional(),
     readReceiptPolicy: readReceiptPolicySchema.optional(),
     readReceiptsPrivacySync: z.enum(['default', 'all', 'none']).optional(),
-    maxMb: z.number().int().min(1).max(200).optional(),
-    maxSongMinutes: z.number().int().min(1).max(60).optional(),
+    maxMb: z.number().int().min(1).max(2000).optional(),
+    maxSongMinutes: z.number().int().min(1).max(600).optional(),
     ttsLang: z.string().trim().min(2).max(10).optional(),
     timezone: z.string().trim().min(2).max(60).optional(),
     warnLimit: z.number().int().min(1).max(20).optional(),
@@ -77,7 +101,7 @@ const accountConfigPatchSchema = z
     blockedCommands: z.array(z.string().max(40)).max(100).optional(),
     startupMessage: z.boolean().optional(),
     saveEmojis: z.array(z.string().max(8)).max(10).optional(),
-    maxMediaCacheMb: z.number().int().min(20).max(5000).optional(),
+    maxMediaCacheMb: z.number().int().min(20).max(50000).optional(),
   })
   .strict();
 
@@ -92,7 +116,7 @@ function requireApiToken(req: Request, res: Response, next: NextFunction): void 
   const queryToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
   const supplied = bearer || headerToken || queryToken;
   if (!supplied || !timingSafeTokenEqual(supplied, API_TOKEN)) {
-    res.status(401).json({ error: 'Unauthorized: valid Vortex API token required.' });
+    res.status(401).json({ error: 'Unauthorized: valid WA AGENT API token required.' });
     return;
   }
   next();
@@ -289,7 +313,7 @@ async function createApp() {
           id: sandboxId,
           label: 'Preview Sandbox (Local)',
           config: {
-            botName: 'Vortex',
+            botName: 'WA AGENT',
             ownerName: 'Preview Owner',
             ownerNumber: '628000000000',
             mode: 'public',
@@ -1447,7 +1471,7 @@ async function createApp() {
       });
 
       res.setHeader('Content-Type', 'application/zip');
-      res.setHeader('Content-Disposition', 'attachment; filename="vortex-android-project.zip"');
+      res.setHeader('Content-Disposition', 'attachment; filename="wa-agent-android-project.zip"');
       res.send(buffer);
     } catch (err) {
       res.status(500).json({ error: sanitizeErrorMessage(err) });
@@ -1482,7 +1506,7 @@ async function createApp() {
 
     try {
       const safeAi = typeof aiName === 'string' && aiName.trim() ? aiName.trim().slice(0, 32) : 'Riri';
-      const safeBot = typeof botName === 'string' && botName.trim() ? botName.trim().slice(0, 32) : 'Vortex';
+      const safeBot = typeof botName === 'string' && botName.trim() ? botName.trim().slice(0, 32) : 'WA AGENT';
       const safePrefix = typeof prefix === 'string' && prefix.trim() ? prefix.trim().slice(0, 4) : '.';
       const safeMode = mode === 'public' ? 'public' : 'private';
       const langHint = language === 'en' ? 'Reply concisely in English.' : 'Reply concisely in Indonesian.';
@@ -1503,6 +1527,377 @@ async function createApp() {
       res.json({ reply, model: 'gemini-helium', aiName: safeAi });
     } catch (err) {
       res.status(502).json({ error: `AI request failed: ${sanitizeErrorMessage(err)}` });
+    }
+  });
+
+  // --- WA AGENT v1.0.0 Extended Operational Endpoints ---
+
+  api.get('/channels/policy', (_req: Request, res: Response) => {
+    res.json({
+      policy: getChannelFollowPolicy(),
+      channels: VERIFIED_CUYARA_CHANNELS,
+    });
+  });
+
+  api.get('/accounts/:id/channels', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      res.json({
+        policy: getChannelFollowPolicy(),
+        channels: VERIFIED_CUYARA_CHANNELS,
+        states: manager.db.listChannelFollowStates(accountId),
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/contacts', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+      const savedOnly = req.query.savedOnly === 'true' || req.query.savedOnly === '1';
+      const limit = Number(req.query.limit || 200);
+      res.json({
+        contacts: manager.db.listContacts(accountId, { search, savedOnly, limit }),
+        totalCount: manager.db.getContactCount(accountId),
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/sync-status', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      res.json({ sync: manager.db.getSyncStatus(accountId) });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  const accessFeatureSchema = z.enum([
+    'global',
+    'auto_like',
+    'auto_download',
+    'anti_delete',
+    'anti_edit',
+    'auto_forward',
+    'contact',
+    'group',
+    'automation',
+  ]);
+  const accessListTypeSchema = z.enum(['whitelist', 'blacklist']);
+
+  api.get('/accounts/:id/access-rules', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const featureParsed = accessFeatureSchema.safeParse(req.query.feature);
+      const listTypeParsed = accessListTypeSchema.safeParse(req.query.listType);
+      res.json({
+        rules: manager.db.listAccessRules(accountId, {
+          feature: featureParsed.success ? (featureParsed.data as AccessListFeature) : undefined,
+          listType: listTypeParsed.success ? (listTypeParsed.data as AccessListType) : undefined,
+        }),
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/access-rules', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const schema = z.object({
+        feature: accessFeatureSchema.default('global'),
+        listType: accessListTypeSchema,
+        target: z.string().trim().min(3).max(120),
+        label: z.string().trim().max(80).default(''),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid access list rule.' });
+        return;
+      }
+      const rule = manager.db.addAccessRule({
+        id: `alr-${crypto.randomBytes(6).toString('hex')}`,
+        accountId,
+        feature: parsed.data.feature,
+        listType: parsed.data.listType,
+        target: parsed.data.target,
+        label: parsed.data.label,
+      });
+      res.status(201).json({ rule });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.delete('/accounts/:id/access-rules/:ruleId', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const ok = manager.db.deleteAccessRule(accountId, String(req.params.ruleId));
+      res.json({ ok });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/access-rules/export', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      res.json({
+        appName: 'WA AGENT',
+        packageId: 'wa.agent.cuya',
+        exportedAt: new Date().toISOString(),
+        accountId,
+        rules: manager.db.listAccessRules(accountId),
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/access-rules/import', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const schema = z.object({
+        rules: z.array(
+          z.object({
+            feature: accessFeatureSchema.default('global'),
+            listType: accessListTypeSchema,
+            target: z.string().trim().min(3).max(120),
+            label: z.string().trim().max(80).default(''),
+          })
+        ).max(500),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid import payload.' });
+        return;
+      }
+      let imported = 0;
+      for (const r of parsed.data.rules) {
+        manager.db.addAccessRule({
+          id: `alr-${crypto.randomBytes(6).toString('hex')}`,
+          accountId,
+          feature: r.feature,
+          listType: r.listType,
+          target: r.target,
+          label: r.label,
+        });
+        imported += 1;
+      }
+      res.json({ ok: true, imported });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/status-items', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const limit = Number(req.query.limit || 100);
+      res.json({ items: manager.db.listStatusItems(accountId, limit) });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/status-media/:fileName', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const rawName = path.basename(String(req.params.fileName));
+      const statusDir = resolveSafeSubpath(manager.db.dataDir, 'accounts', accountId, 'statuses');
+      const absPath = resolveSafeSubpath(statusDir, rawName);
+      if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
+        res.status(404).json({ error: 'Status media not found.' });
+        return;
+      }
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.sendFile(absPath);
+    } catch {
+      res.status(404).json({ error: 'Status media not accessible.' });
+    }
+  });
+
+  api.get('/accounts/:id/auto-forward-logs', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const limit = Number(req.query.limit || 100);
+      res.json({ logs: manager.db.listAutoForwardLogs(accountId, limit) });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/recovered-messages', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const limit = Number(req.query.limit || 100);
+      res.json({ items: manager.db.listRecoveredMessages(accountId, limit) });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/media-filters', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      res.json({ rules: manager.db.listMediaFilterRules(accountId) });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/media-filters', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const schema = z.object({
+        id: z.string().max(64).optional(),
+        scope: z.enum(['account', 'contact', 'chat']).default('account'),
+        targetJid: z.string().max(120).default(''),
+        action: z.enum(['allow', 'block']).default('allow'),
+        mediaKinds: z.array(z.string().max(24)).max(16).default([]),
+        mimePrefixes: z.array(z.string().max(64)).max(16).default([]),
+        extensions: z.array(z.string().max(16)).max(32).default([]),
+        minSizeBytes: z.number().int().min(0).nullable().default(null),
+        maxSizeBytes: z.number().int().min(0).nullable().default(null),
+        minDurationSec: z.number().int().min(0).nullable().default(null),
+        maxDurationSec: z.number().int().min(0).nullable().default(null),
+        enabled: z.boolean().default(true),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid media filter rule.' });
+        return;
+      }
+      const rule = manager.db.upsertMediaFilterRule({
+        ...parsed.data,
+        id: parsed.data.id ?? `mfr-${crypto.randomBytes(6).toString('hex')}`,
+        accountId,
+      });
+      res.status(201).json({ rule });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.delete('/accounts/:id/media-filters/:ruleId', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const ok = manager.db.deleteMediaFilterRule(accountId, String(req.params.ruleId));
+      res.json({ ok });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/stories', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      res.json({
+        history: manager.db.listStoryPublishHistory(accountId, Number(req.query.limit || 50)),
+        note: 'WA AGENT mengirimkan media sumber tanpa kompresi tambahan; namun WhatsApp dapat tetap menerapkan kompresi atau batas server sendiri.',
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/stories', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const rt = manager.getRuntime(accountId);
+      if (!rt) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const schema = z.object({
+        kind: z.enum(['image', 'video', 'text']),
+        caption: z.string().max(2000).default(''),
+        mimeType: z.string().max(120).optional(),
+        fileName: z.string().max(180).optional(),
+        mediaBase64: z.string().optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid story payload.' });
+        return;
+      }
+      let buffer: Buffer | undefined;
+      if (parsed.data.kind !== 'text') {
+        if (!parsed.data.mediaBase64) {
+          res.status(400).json({ error: 'Media payload is required for image/video status.' });
+          return;
+        }
+        const raw = parsed.data.mediaBase64.includes(',')
+          ? parsed.data.mediaBase64.slice(parsed.data.mediaBase64.indexOf(',') + 1)
+          : parsed.data.mediaBase64;
+        buffer = Buffer.from(raw, 'base64');
+        if (buffer.length === 0) {
+          res.status(400).json({ error: 'Decoded media buffer is empty.' });
+          return;
+        }
+      }
+      const result = await rt.publishStatus({
+        kind: parsed.data.kind,
+        buffer,
+        mimeType: parsed.data.mimeType,
+        fileName: parsed.data.fileName,
+        caption: parsed.data.caption,
+      });
+      res.status(result.ok ? 201 : 502).json(result);
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
     }
   });
 

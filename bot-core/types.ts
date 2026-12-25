@@ -115,9 +115,26 @@ export interface AccountConfig {
   businessHoursDays: number[];
   businessHoursAwayMessage: string;
   antiDeleteMode: 'off' | 'private' | 'chat';
+  antiDeleteWhitelistEnabled: boolean;
+  antiDeleteBlacklistEnabled: boolean;
   antiEditEnabled: boolean;
+  antiEditWhitelistEnabled: boolean;
+  antiEditBlacklistEnabled: boolean;
   autoReadStatus: boolean;
   autoLikeStatus: boolean;
+  autoLikeEmoji: string;
+  autoLikeWhitelistEnabled: boolean;
+  autoLikeBlacklistEnabled: boolean;
+  autoDownloadStatus: boolean;
+  autoDownloadStatusPhoto: boolean;
+  autoDownloadStatusVideo: boolean;
+  autoDownloadStatusWhitelistEnabled: boolean;
+  autoDownloadStatusBlacklistEnabled: boolean;
+  autoForwardEnabled: boolean;
+  autoForwardDestinationJid: string;
+  autoForwardMediaFilter: MessageKind[];
+  autoForwardTextFilter: string;
+  unlimitedMedia: boolean;
   antiCallEnabled: boolean;
   reactionCommands: boolean;
   readReceiptPolicy: ReadReceiptPolicy;
@@ -143,7 +160,7 @@ export const DEFAULT_ACCOUNT_CONFIG: AccountConfig = {
   aiName: 'Riri',
   aiGroupMode: 'private',
   stickerPack: 'WA AGENT',
-  stickerAuthor: 'WA AGENT',
+  stickerAuthor: '@ITSME.CUYA - SURYA ALFARIZKY',
   autoSaveViewOnce: true,
   viewOnceAutoReaction: true,
   viewOnceReactionAnyEmoji: true,
@@ -159,9 +176,26 @@ export const DEFAULT_ACCOUNT_CONFIG: AccountConfig = {
   businessHoursDays: [1, 2, 3, 4, 5],
   businessHoursAwayMessage: 'Halo, saat ini di luar jam operasional (09:00–17:00 WIB). Kami akan membalas pada jam kerja berikutnya.',
   antiDeleteMode: 'private',
+  antiDeleteWhitelistEnabled: false,
+  antiDeleteBlacklistEnabled: false,
   antiEditEnabled: true,
+  antiEditWhitelistEnabled: false,
+  antiEditBlacklistEnabled: false,
   autoReadStatus: false,
-  autoLikeStatus: false,
+  autoLikeStatus: true,
+  autoLikeEmoji: '❤️',
+  autoLikeWhitelistEnabled: false,
+  autoLikeBlacklistEnabled: false,
+  autoDownloadStatus: false,
+  autoDownloadStatusPhoto: true,
+  autoDownloadStatusVideo: true,
+  autoDownloadStatusWhitelistEnabled: false,
+  autoDownloadStatusBlacklistEnabled: false,
+  autoForwardEnabled: false,
+  autoForwardDestinationJid: '',
+  autoForwardMediaFilter: [],
+  autoForwardTextFilter: '',
+  unlimitedMedia: true,
   antiCallEnabled: false,
   reactionCommands: true,
   readReceiptPolicy: 'never',
@@ -528,3 +562,131 @@ export interface GroupPolicyRecord {
   pdm: boolean;
   updatedAt: number;
 }
+
+export type AccessListFeature =
+  | 'global'
+  | 'auto_like'
+  | 'auto_download'
+  | 'anti_delete'
+  | 'anti_edit'
+  | 'auto_forward'
+  | 'contact'
+  | 'group'
+  | 'automation';
+
+export type AccessListType = 'whitelist' | 'blacklist';
+
+export interface AccessListRuleRecord {
+  id: string;
+  accountId: string;
+  feature: AccessListFeature;
+  listType: AccessListType;
+  target: string;
+  label: string;
+  createdAt: number;
+}
+
+export interface ContactRecord {
+  accountId: string;
+  jid: string;
+  lid: string | null;
+  phoneNumber: string | null;
+  name: string | null;
+  notify: string | null;
+  verifiedName: string | null;
+  isSaved: boolean;
+  updatedAt: number;
+}
+
+export interface SyncStatusRecord {
+  accountId: string;
+  state: 'idle' | 'syncing' | 'complete' | 'partial' | 'unavailable';
+  totalChats: number;
+  totalContacts: number;
+  totalGroups: number;
+  oldMessagesRecovered: number;
+  newMessages: number;
+  totalMedia: number;
+  lastSyncAt: number | null;
+  lastError: string | null;
+}
+
+export interface StatusItemRecord {
+  id: string;
+  accountId: string;
+  statusId: string;
+  posterJid: string;
+  posterName: string;
+  kind: MessageKind;
+  mimeType: string | null;
+  fileName: string | null;
+  localPath: string | null;
+  sizeBytes: number;
+  caption: string | null;
+  liked: boolean;
+  likedEmoji: string | null;
+  downloaded: boolean;
+  createdAt: number;
+}
+
+export interface AutoForwardLogRecord {
+  id: string;
+  accountId: string;
+  sourceChatId: string;
+  sourceMessageId: string;
+  senderJid: string;
+  destinationJid: string;
+  kind: MessageKind;
+  status: 'SENT' | 'FAILED' | 'SKIPPED_DUPLICATE';
+  error: string | null;
+  createdAt: number;
+}
+
+export interface ChannelFollowConfig {
+  id: string;
+  name: string;
+  jid: string;
+  source: 'CUYARA-Core';
+}
+
+export interface ChannelFollowStateRecord {
+  accountId: string;
+  channelJid: string;
+  channelName: string;
+  status: 'followed' | 'pending' | 'failed' | 'unverified_source';
+  attempts: number;
+  lastAttemptAt: number | null;
+  lastError: string | null;
+}
+
+export interface StoryPublishRecord {
+  id: string;
+  accountId: string;
+  kind: 'image' | 'video' | 'text';
+  caption: string;
+  mimeType: string | null;
+  fileName: string | null;
+  sizeBytes: number;
+  waMessageId: string | null;
+  status: 'PUBLISHED' | 'FAILED';
+  error: string | null;
+  createdAt: number;
+}
+
+export interface MediaFilterRuleRecord {
+  id: string;
+  accountId: string;
+  scope: 'account' | 'contact' | 'chat';
+  targetJid: string;
+  action: 'allow' | 'block';
+  mediaKinds: string[];
+  mimePrefixes: string[];
+  extensions: string[];
+  minSizeBytes: number | null;
+  maxSizeBytes: number | null;
+  minDurationSec: number | null;
+  maxDurationSec: number | null;
+  enabled: boolean;
+  createdAt: number;
+}
+

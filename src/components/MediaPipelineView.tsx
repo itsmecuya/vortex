@@ -163,7 +163,7 @@ export function MediaPipelineView({
 
   const handleDownloadSticker = () => {
     if (!webpUrl) return;
-    const baseName = sourceName.replace(/\.[^.]+$/, '') || 'vortex_sticker';
+    const baseName = sourceName.replace(/\.[^.]+$/, '') || 'wa_agent_sticker';
     const a = document.createElement('a');
     a.href = webpUrl;
     a.download = `${baseName}-512.webp`;

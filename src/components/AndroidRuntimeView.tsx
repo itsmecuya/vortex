@@ -279,8 +279,8 @@ export function AndroidRuntimeView({
 
             <p className="text-xs text-[var(--md-on-surface-muted)] leading-relaxed pt-2 border-t border-[var(--md-outline-variant)]">
               {isId
-                ? 'Bundel ZIP menyertakan workflow GitHub Actions (.github/workflows/build-apk.yml), Kotlin ForegroundService (dataSync), RuntimeAssetExtractor, AndroidNativeMediaBridge, dan konfigurasi Vortex terbaru Anda. File biner statis arm64-v8a (libnode.so, ffmpeg, ffprobe, magick) ditempatkan sesuai panduan bin/README.md sebelum build APK.'
-                : 'The exported ZIP includes a GitHub Actions APK workflow, Kotlin dataSync ForegroundService, RuntimeAssetExtractor, AndroidNativeMediaBridge, and your active Vortex config. Static arm64-v8a binaries (libnode.so, ffmpeg, ffprobe, magick) are dropped in per bin/README.md before assembling the APK.'}
+                ? 'Bundel ZIP menyertakan workflow GitHub Actions (.github/workflows/build-apk.yml), Kotlin ForegroundService (dataSync), RuntimeAssetExtractor, JavetNodeRuntime, dan konfigurasi WA AGENT terbaru Anda.'
+                : 'The exported ZIP includes a GitHub Actions APK workflow, Kotlin dataSync ForegroundService, RuntimeAssetExtractor, JavetNodeRuntime, and your active WA AGENT config.'}
             </p>
           </div>
         </div>

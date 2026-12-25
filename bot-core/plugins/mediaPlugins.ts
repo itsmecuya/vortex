@@ -482,6 +482,8 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
           let songFile: string | null = null;
           let cacheHit = false;
           try {
+            const effectiveMaxMb = ctx.config.unlimitedMedia !== false ? 0 : ctx.config.maxMb;
+            const effectiveMaxMinutes = ctx.config.unlimitedMedia !== false ? 0 : maxSongMinutes;
             const result = await withDecryptedCookiesFile(db, ctx.accountId, async (cookiesPath) => {
               if (isDirectUrl) {
                 return downloadDirectLinkAudio({
@@ -489,8 +491,8 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
                   cookiesPath,
                   cache: songCache,
                   url: ctx.rawArgs.trim(),
-                  maxMb: ctx.config.maxMb,
-                  maxSongMinutes,
+                  maxMb: effectiveMaxMb,
+                  maxSongMinutes: effectiveMaxMinutes,
                 });
               }
 
@@ -506,8 +508,8 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
                 query: ctx.rawArgs,
                 track,
                 alternates: hits.slice(1),
-                maxMb: ctx.config.maxMb,
-                maxSongMinutes,
+                maxMb: effectiveMaxMb,
+                maxSongMinutes: effectiveMaxMinutes,
                 prefix: ctx.prefix,
               });
             });
@@ -583,50 +585,66 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
           }
           const check = validateExternalHttpUrl(ctx.rawArgs);
           if (!check.ok) {
-            await ctx.reply(check.error);
+            await ctx.reply(`[RESOLVER] ${check.error}`);
             return;
           }
           if (!ctx.capabilities.ytDlp) {
             await ctx.reply(
-              'Downloader requires the "yt-dlp" binary, which is not installed in this runtime. No fake download was simulated.'
+              '[RESOLVER] Downloader requires the "yt-dlp" binary, which is not installed in this runtime. No fake download was simulated.'
             );
             return;
           }
-          const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vortex-dl-'));
+          const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-agent-dl-'));
           try {
+            const dlArgs = [
+              '-f',
+              'bv*[ext=mp4]+ba[ext=m4a]/mp4/best',
+              '--merge-output-format',
+              'mp4',
+              '--continue',
+              '--part',
+              ...(ctx.config.unlimitedMedia !== false ? [] : ['--max-filesize', `${ctx.config.maxMb}M`]),
+              '-o',
+              path.join(outDir, 'video.%(ext)s'),
+              check.url.toString(),
+            ];
             try {
               await withDecryptedCookiesFile(db, ctx.accountId, async (cookiesPath) => {
                 await runYtDlpWithFallback(
                   ctx.capabilities,
-                  [
-                    '-f',
-                    'mp4/best',
-                    '--max-filesize',
-                    `${ctx.config.maxMb}M`,
-                    '-o',
-                    path.join(outDir, 'video.%(ext)s'),
-                    check.url.toString(),
-                  ],
+                  dlArgs,
                   cookiesPath,
-                  { rungTimeoutMs: 120_000 }
+                  { rungTimeoutMs: 240_000 }
                 );
               });
             } catch (err) {
               const classified = classifyYtDlpError(err);
-              await ctx.reply(`[${classified.category}] ${classified.userMessage}`);
+              const stage =
+                /unsupported|not a valid|unavailable|private|removed|404/i.test(classified.userMessage)
+                  ? 'RESOLVER'
+                  : 'DOWNLOAD';
+              await ctx.reply(`[${stage}:${classified.category}] ${classified.userMessage}`);
               return;
             }
-            const file = fs.readdirSync(outDir)[0];
+            const files = fs.readdirSync(outDir).filter((f) => !f.endsWith('.part') && !f.endsWith('.ytdl'));
+            const file = files[0];
             if (!file) {
-              await ctx.reply('yt-dlp completed without producing a downloaded file.');
+              await ctx.reply('[VALIDATION] yt-dlp completed without producing a finalized media file.');
               return;
             }
-            const buffer = fs.readFileSync(path.join(outDir, file));
-            if (buffer.length === 0) {
-              await ctx.reply('Downloaded video file is empty.');
+            const filePath = path.join(outDir, file);
+            const stat = fs.statSync(filePath);
+            if (!stat.isFile() || stat.size === 0) {
+              await ctx.reply('[VALIDATION] Downloaded video file is empty or invalid (0 bytes).');
               return;
             }
-            await ctx.sendMedia({ kind: 'video', buffer, mimeType: 'video/mp4', fileName: file });
+            try {
+              const buffer = fs.readFileSync(filePath);
+              await ctx.sendMedia({ kind: 'video', buffer, mimeType: 'video/mp4', fileName: file });
+            } catch (sendErr) {
+              const msg = sendErr instanceof Error ? sendErr.message : String(sendErr);
+              await ctx.reply(`[SEND] Media downloaded (${Math.round(stat.size / 1024)} KB) but failed to deliver: ${msg}`);
+            }
           } finally {
             fs.rmSync(outDir, { recursive: true, force: true });
           }

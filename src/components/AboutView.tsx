@@ -50,6 +50,10 @@ export const AboutView: React.FC<AboutViewProps> = ({ language }) => {
               <dt className="text-[var(--md-on-surface-muted)]">Version Code</dt>
               <dd className="font-mono tabular-nums text-[var(--md-on-surface)]">{APP_IDENTITY.versionCode}</dd>
             </div>
+            <div className="flex justify-between gap-2">
+              <dt className="text-[var(--md-on-surface-muted)]">{isId ? 'Pengembang' : 'Developer'}</dt>
+              <dd className="font-semibold text-[var(--md-on-surface)]">{APP_IDENTITY.developer}</dd>
+            </div>
           </dl>
         </GlassCard>
 

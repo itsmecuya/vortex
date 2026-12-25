@@ -113,7 +113,7 @@ export class MediaEngine {
       const img = new ImageCtor();
       await img.load(webpBuffer);
       const json = JSON.stringify({
-        'sticker-pack-id': `com.vortex.core.${crypto.randomBytes(4).toString('hex')}`,
+        'sticker-pack-id': `wa.agent.cuya.${crypto.randomBytes(4).toString('hex')}`,
         'sticker-pack-name': packName.slice(0, 64),
         'sticker-pack-publisher': authorName.slice(0, 64),
         emojis: ['✨'],

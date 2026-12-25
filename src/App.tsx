@@ -77,6 +77,7 @@ import { LogsView, type LogEntry, type LogLevel } from './components/LogsView';
 import { SettingsView } from './components/SettingsView';
 import { FeatureParityView } from './components/FeatureParityView';
 import { AutomationStudioView } from './components/AutomationStudioView';
+import { AutomationCenterView } from './components/AutomationCenterView';
 import { PersonalVaultView } from './components/PersonalVaultView';
 import { AboutView } from './components/AboutView';
 import { WaAgentLogo } from './components/WaAgentLogo';
@@ -450,6 +451,7 @@ export default function App() {
         items: [
           { id: 'inbox', labelId: 'Studio Inbox', labelEn: 'Studio Inbox', icon: <Inbox className="h-4 w-4" /> },
           { id: 'automations', labelId: 'Automation Studio', labelEn: 'Automation Studio', icon: <Workflow className="h-4 w-4" /> },
+          { id: 'protection', labelId: 'Status, List & Kontak', labelEn: 'Status, Lists & Contacts', icon: <ShieldCheck className="h-4 w-4" /> },
           { id: 'vault', labelId: 'Personal Vault', labelEn: 'Personal Vault', icon: <Vault className="h-4 w-4" /> },
           { id: 'commands', labelId: 'Command Center', labelEn: 'Command Center', icon: <Terminal className="h-4 w-4" /> },
           { id: 'plugins', labelId: 'Plugin & Paritas', labelEn: 'Plugins & Parity', icon: <Puzzle className="h-4 w-4" /> },
@@ -688,6 +690,11 @@ export default function App() {
               ? `v${APP_IDENTITY.versionName}`
               : `v${APP_IDENTITY.versionName} · ${accounts.length} ${isId ? 'akun' : 'acc'}`}
           </p>
+          {!collapsed && (
+            <p className="text-[10px] font-semibold tracking-wide text-[var(--md-on-surface-muted)] truncate">
+              {APP_IDENTITY.developer}
+            </p>
+          )}
         </div>
       </aside>
 
@@ -874,6 +881,16 @@ export default function App() {
               experienceMode={state.experienceMode}
               activeAccount={selectedAccount}
               onRefreshAccounts={() => void refreshBackendState()}
+            />
+          )}
+
+          {route === 'protection' && (
+            <AutomationCenterView
+              language={state.language}
+              accounts={accounts}
+              selectedAccountId={selectedAccountId}
+              onSelectAccount={setSelectedAccountId}
+              onRefreshAccounts={refreshBackendState}
             />
           )}
 

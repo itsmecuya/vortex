@@ -1,0 +1,879 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  CheckCircle2,
+  Contact,
+  Download,
+  Filter,
+  Heart,
+  History,
+  Lock,
+  Plus,
+  Radio,
+  RefreshCw,
+  Send,
+  Shield,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import type { Language } from '../core/designTokens';
+import { vortexApi, type AccountWithRuntimeDto } from '../core/apiClient';
+import { GlassButton, GlassCard, StatusPill } from './LiquidGlass';
+
+interface AutomationCenterViewProps {
+  language: Language;
+  accounts: AccountWithRuntimeDto[];
+  selectedAccountId: string | null;
+  onSelectAccount: (id: string) => void;
+  onRefreshAccounts: () => Promise<void>;
+}
+
+type CenterTab =
+  | 'status'
+  | 'lists'
+  | 'forward'
+  | 'contacts'
+  | 'recovered'
+  | 'filters'
+  | 'story'
+  | 'channels';
+
+export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
+  language,
+  accounts,
+  selectedAccountId,
+  onSelectAccount,
+  onRefreshAccounts,
+}) => {
+  const isId = language === 'id';
+  const account = accounts.find((a) => a.id === selectedAccountId) ?? accounts[0] ?? null;
+
+  const [tab, setTab] = useState<CenterTab>('status');
+  const [loading, setLoading] = useState(false);
+  const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  const [statusItems, setStatusItems] = useState<Awaited<ReturnType<typeof vortexApi.listStatusItems>>['items']>([]);
+  const [accessRules, setAccessRules] = useState<Awaited<ReturnType<typeof vortexApi.listAccessRules>>['rules']>([]);
+  const [forwardLogs, setForwardLogs] = useState<Awaited<ReturnType<typeof vortexApi.listAutoForwardLogs>>['logs']>([]);
+  const [contacts, setContacts] = useState<Awaited<ReturnType<typeof vortexApi.listContacts>>['contacts']>([]);
+  const [syncInfo, setSyncInfo] = useState<Awaited<ReturnType<typeof vortexApi.getSyncStatus>>['sync'] | null>(null);
+  const [recovered, setRecovered] = useState<Awaited<ReturnType<typeof vortexApi.listRecoveredMessages>>['items']>([]);
+  const [mediaFilters, setMediaFilters] = useState<Awaited<ReturnType<typeof vortexApi.listMediaFilters>>['rules']>([]);
+  const [channelsData, setChannelsData] = useState<Awaited<ReturnType<typeof vortexApi.getAccountChannels>> | null>(null);
+  const [storyData, setStoryData] = useState<Awaited<ReturnType<typeof vortexApi.listStories>> | null>(null);
+
+  // Forms
+  const [ruleFeature, setRuleFeature] = useState('global');
+  const [ruleType, setRuleType] = useState<'whitelist' | 'blacklist'>('whitelist');
+  const [ruleTarget, setRuleTarget] = useState('');
+  const [ruleLabel, setRuleLabel] = useState('');
+  const [contactSearch, setContactSearch] = useState('');
+  const [forwardDest, setForwardDest] = useState('');
+  const [forwardTextFilter, setForwardTextFilter] = useState('');
+  const [storyKind, setStoryKind] = useState<'text' | 'image' | 'video'>('text');
+  const [storyCaption, setStoryCaption] = useState('');
+  const [storyFile, setStoryFile] = useState<File | null>(null);
+  const [filterKinds, setFilterKinds] = useState('IMAGE,VIDEO');
+  const [filterAction, setFilterAction] = useState<'allow' | 'block'>('allow');
+  const [filterExt, setFilterExt] = useState('');
+
+  useEffect(() => {
+    if (account) {
+      setForwardDest(account.config.autoForwardDestinationJid ?? '');
+      setForwardTextFilter(account.config.autoForwardTextFilter ?? '');
+    }
+  }, [account?.id]);
+
+  const loadAll = useCallback(async () => {
+    if (!account) return;
+    setLoading(true);
+    try {
+      const [st, ar, fl, ct, sy, rc, mf, ch, sr] = await Promise.all([
+        vortexApi.listStatusItems(account.id, 100),
+        vortexApi.listAccessRules(account.id),
+        vortexApi.listAutoForwardLogs(account.id, 100),
+        vortexApi.listContacts(account.id, { search: contactSearch || undefined }),
+        vortexApi.getSyncStatus(account.id),
+        vortexApi.listRecoveredMessages(account.id, 100),
+        vortexApi.listMediaFilters(account.id),
+        vortexApi.getAccountChannels(account.id),
+        vortexApi.listStories(account.id),
+      ]);
+      setStatusItems(st.items);
+      setAccessRules(ar.rules);
+      setForwardLogs(fl.logs);
+      setContacts(ct.contacts);
+      setSyncInfo(sy.sync);
+      setRecovered(rc.items);
+      setMediaFilters(mf.rules);
+      setChannelsData(ch);
+      setStoryData(sr);
+    } catch (err) {
+      setFeedback({ kind: 'err', text: err instanceof Error ? err.message : 'Failed loading data.' });
+    } finally {
+      setLoading(false);
+    }
+  }, [account?.id, contactSearch]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const patchConfig = async (patch: Record<string, unknown>, okMsg: string) => {
+    if (!account) return;
+    setFeedback(null);
+    try {
+      await vortexApi.updateAccount(account.id, { config: patch });
+      await onRefreshAccounts();
+      setFeedback({ kind: 'ok', text: okMsg });
+    } catch (err) {
+      setFeedback({ kind: 'err', text: err instanceof Error ? err.message : 'Save failed.' });
+    }
+  };
+
+  if (!account) {
+    return (
+      <GlassCard>
+        <p className="text-sm text-[var(--md-on-surface-variant)]">
+          {isId
+            ? 'Buat atau pilih akun WhatsApp terlebih dahulu untuk mengelola fitur otomasi dan perlindungan.'
+            : 'Create or select a WhatsApp account first to configure automation and protection features.'}
+        </p>
+      </GlassCard>
+    );
+  }
+
+  const tabs: Array<{ id: CenterTab; label: string; icon: React.ReactNode }> = [
+    { id: 'status', label: isId ? 'Status (Like & Unduh)' : 'Status (Like & DL)', icon: <Heart className="h-3.5 w-3.5" /> },
+    { id: 'lists', label: 'Whitelist / Blacklist', icon: <Shield className="h-3.5 w-3.5" /> },
+    { id: 'forward', label: 'Auto Forward', icon: <Send className="h-3.5 w-3.5" /> },
+    { id: 'contacts', label: isId ? 'Kontak & Sync' : 'Contacts & Sync', icon: <Contact className="h-3.5 w-3.5" /> },
+    { id: 'recovered', label: 'Anti-Delete / Edit', icon: <History className="h-3.5 w-3.5" /> },
+    { id: 'filters', label: isId ? 'Filter & Unlimited' : 'Filters & Unlimited', icon: <Filter className="h-3.5 w-3.5" /> },
+    { id: 'story', label: 'Story HD', icon: <Upload className="h-3.5 w-3.5" /> },
+    { id: 'channels', label: isId ? 'Saluran Resmi' : 'Official Channels', icon: <Radio className="h-3.5 w-3.5" /> },
+  ];
+
+  const handlePublishStory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    try {
+      let mediaBase64: string | undefined;
+      if (storyKind !== 'text') {
+        if (!storyFile) {
+          setFeedback({ kind: 'err', text: isId ? 'Pilih file foto atau video.' : 'Choose an image or video file.' });
+          return;
+        }
+        mediaBase64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('Failed reading media file.'));
+          reader.readAsDataURL(storyFile);
+        });
+      }
+      const res = await vortexApi.publishStory(account.id, {
+        kind: storyKind,
+        caption: storyCaption,
+        mimeType: storyFile?.type,
+        fileName: storyFile?.name,
+        mediaBase64,
+      });
+      if (res.ok) {
+        setStoryCaption('');
+        setStoryFile(null);
+        setFeedback({ kind: 'ok', text: isId ? 'Status berhasil dipublikasikan.' : 'Status published successfully.' });
+      } else {
+        setFeedback({ kind: 'err', text: res.error || 'Publish failed.' });
+      }
+      await loadAll();
+    } catch (err) {
+      setFeedback({ kind: 'err', text: err instanceof Error ? err.message : 'Publish failed.' });
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-xl sm:text-2xl font-bold text-[var(--md-on-surface)]">
+            {isId ? 'Pusat Otomasi & Perlindungan' : 'Automation & Protection Center'}
+          </h2>
+          <p className="text-sm text-[var(--md-on-surface-variant)]">
+            {isId
+              ? 'Auto Like & Download Status, Whitelist/Blacklist, Auto Forward, Sinkronisasi Kontak, Anti-Delete/Edit, Media Filter, Story HD, dan Saluran Resmi.'
+              : 'Auto Like & Download Status, Whitelist/Blacklist, Auto Forward, Contact Sync, Anti-Delete/Edit, Media Filters, HD Story, and Official Channels.'}
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <select
+            aria-label={isId ? 'Pilih akun' : 'Select account'}
+            value={account.id}
+            onChange={(e) => onSelectAccount(e.target.value)}
+            className="h-9 rounded-xl border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] px-3 text-xs text-[var(--md-on-surface)]"
+          >
+            {accounts.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.label} ({a.id})
+              </option>
+            ))}
+          </select>
+          <GlassButton variant="secondary" onClick={() => void loadAll()} disabled={loading}>
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            {isId ? 'Muat Ulang' : 'Refresh'}
+          </GlassButton>
+        </div>
+      </div>
+
+      {feedback && (
+        <div
+          className={`rounded-xl px-4 py-2.5 text-xs font-medium border ${
+            feedback.kind === 'ok'
+              ? 'bg-emerald-500/10 border-emerald-500/30 text-[var(--lg-success-text)]'
+              : 'bg-rose-500/10 border-rose-500/30 text-[var(--lg-error-text)]'
+          }`}
+        >
+          {feedback.text}
+        </div>
+      )}
+
+      <div className="flex flex-wrap gap-1.5">
+        {tabs.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setTab(t.id)}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+              tab === t.id
+                ? 'bg-[var(--md-primary)] text-[var(--md-on-primary)]'
+                : 'bg-[var(--md-surface-container-low)] text-[var(--md-on-surface-variant)] hover:text-[var(--md-on-surface)]'
+            }`}
+          >
+            {t.icon}
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'status' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <GlassCard className="space-y-4">
+            <h3 className="text-sm font-bold text-[var(--md-on-surface)]">Auto Like Status</h3>
+            <label className="flex items-center justify-between text-xs text-[var(--md-on-surface)]">
+              <span>{isId ? 'Aktifkan Auto Like (default ON)' : 'Enable Auto Like (default ON)'}</span>
+              <input
+                type="checkbox"
+                checked={account.config.autoLikeStatus !== false}
+                onChange={(e) => void patchConfig({ autoLikeStatus: e.target.checked }, 'Auto Like updated.')}
+              />
+            </label>
+            <label className="block text-xs space-y-1">
+              <span className="text-[var(--md-on-surface-muted)]">{isId ? 'Emoji Reaksi' : 'Reaction Emoji'}</span>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  defaultValue={account.config.autoLikeEmoji || '❤️'}
+                  onBlur={(e) =>
+                    void patchConfig({ autoLikeEmoji: e.target.value.trim() || '❤️' }, 'Reaction emoji saved.')
+                  }
+                  className="w-24 h-9 px-3 rounded-lg border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)]"
+                />
+                <StatusPill tone="success">Dedup ON</StatusPill>
+              </div>
+            </label>
+            <label className="flex items-center justify-between text-xs">
+              <span>{isId ? 'Gunakan Whitelist' : 'Enforce Whitelist'}</span>
+              <input
+                type="checkbox"
+                checked={Boolean(account.config.autoLikeWhitelistEnabled)}
+                onChange={(e) =>
+                  void patchConfig({ autoLikeWhitelistEnabled: e.target.checked }, 'Auto Like whitelist updated.')
+                }
+              />
+            </label>
+            <label className="flex items-center justify-between text-xs">
+              <span>{isId ? 'Gunakan Blacklist' : 'Enforce Blacklist'}</span>
+              <input
+                type="checkbox"
+                checked={Boolean(account.config.autoLikeBlacklistEnabled)}
+                onChange={(e) =>
+                  void patchConfig({ autoLikeBlacklistEnabled: e.target.checked }, 'Auto Like blacklist updated.')
+                }
+              />
+            </label>
+          </GlassCard>
+
+          <GlassCard className="space-y-4">
+            <h3 className="text-sm font-bold text-[var(--md-on-surface)]">Auto Download Status</h3>
+            <label className="flex items-center justify-between text-xs">
+              <span>{isId ? 'Unduh Status Otomatis' : 'Auto Download Status'}</span>
+              <input
+                type="checkbox"
+                checked={Boolean(account.config.autoDownloadStatus)}
+                onChange={(e) =>
+                  void patchConfig({ autoDownloadStatus: e.target.checked }, 'Auto Download Status updated.')
+                }
+              />
+            </label>
+            <label className="flex items-center justify-between text-xs">
+              <span>{isId ? 'Sertakan Foto' : 'Include Photos'}</span>
+              <input
+                type="checkbox"
+                checked={account.config.autoDownloadStatusPhoto !== false}
+                onChange={(e) =>
+                  void patchConfig({ autoDownloadStatusPhoto: e.target.checked }, 'Photo filter updated.')
+                }
+              />
+            </label>
+            <label className="flex items-center justify-between text-xs">
+              <span>{isId ? 'Sertakan Video' : 'Include Videos'}</span>
+              <input
+                type="checkbox"
+                checked={account.config.autoDownloadStatusVideo !== false}
+                onChange={(e) =>
+                  void patchConfig({ autoDownloadStatusVideo: e.target.checked }, 'Video filter updated.')
+                }
+              />
+            </label>
+            <div className="flex gap-4 text-xs">
+              <label className="inline-flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={Boolean(account.config.autoDownloadStatusWhitelistEnabled)}
+                  onChange={(e) =>
+                    void patchConfig({ autoDownloadStatusWhitelistEnabled: e.target.checked }, 'DL whitelist updated.')
+                  }
+                />
+                Whitelist
+              </label>
+              <label className="inline-flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={Boolean(account.config.autoDownloadStatusBlacklistEnabled)}
+                  onChange={(e) =>
+                    void patchConfig({ autoDownloadStatusBlacklistEnabled: e.target.checked }, 'DL blacklist updated.')
+                  }
+                />
+                Blacklist
+              </label>
+            </div>
+          </GlassCard>
+
+          <GlassCard className="lg:col-span-2 space-y-3">
+            <h3 className="text-sm font-bold text-[var(--md-on-surface)]">
+              {isId ? 'Riwayat Status Masuk' : 'Status Activity History'} ({statusItems.length})
+            </h3>
+            {statusItems.length === 0 ? (
+              <p className="text-xs text-[var(--md-on-surface-muted)]">
+                {isId ? 'Belum ada status yang tercatat.' : 'No statuses recorded yet.'}
+              </p>
+            ) : (
+              <div className="divide-y divide-[var(--md-outline-variant)] max-h-80 overflow-y-auto">
+                {statusItems.map((item) => (
+                  <div key={item.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div>
+                      <span className="font-semibold text-[var(--md-on-surface)]">{item.posterName}</span>{' '}
+                      <span className="font-mono text-[11px] text-[var(--md-on-surface-muted)]">{item.kind}</span>
+                      {item.caption && <p className="text-[var(--md-on-surface-variant)] truncate max-w-md">{item.caption}</p>}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {item.liked && <StatusPill tone="success">{item.likedEmoji || '❤️'} Liked</StatusPill>}
+                      {item.downloaded && <StatusPill tone="info">Saved</StatusPill>}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </GlassCard>
+        </div>
+      )}
+
+      {tab === 'lists' && (
+        <div className="space-y-4">
+          <GlassCard className="space-y-3">
+            <h3 className="text-sm font-bold text-[var(--md-on-surface)]">
+              {isId ? 'Aturan Presedensi Whitelist & Blacklist' : 'Whitelist & Blacklist Precedence'}
+            </h3>
+            <p className="text-xs text-[var(--md-on-surface-variant)]">
+              {isId
+                ? 'Keduanya OFF: semua diproses. Hanya Whitelist ON: hanya target whitelist. Hanya Blacklist ON: kecualikan target blacklist. Keduanya ON: Whitelist menentukan cakupan, Blacklist menjadi pengecualian akhir.'
+                : 'Both OFF: all allowed. Whitelist ON only: only whitelisted targets. Blacklist ON only: exclude blacklisted targets. Both ON: Whitelist defines scope, Blacklist overrides as exclusion.'}
+            </p>
+            <form
+              className="grid grid-cols-1 sm:grid-cols-5 gap-2"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!ruleTarget.trim()) return;
+                await vortexApi.addAccessRule(account.id, {
+                  feature: ruleFeature,
+                  listType: ruleType,
+                  target: ruleTarget.trim(),
+                  label: ruleLabel.trim(),
+                });
+                setRuleTarget('');
+                setRuleLabel('');
+                await loadAll();
+              }}
+            >
+              <select
+                value={ruleFeature}
+                onChange={(e) => setRuleFeature(e.target.value)}
+                className="h-9 rounded-lg border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] px-2 text-xs"
+              >
+                {['global', 'auto_like', 'auto_download', 'anti_delete', 'anti_edit', 'auto_forward', 'contact', 'group', 'automation'].map((f) => (
+                  <option key={f} value={f}>{f}</option>
+                ))}
+              </select>
+              <select
+                value={ruleType}
+                onChange={(e) => setRuleType(e.target.value as 'whitelist' | 'blacklist')}
+                className="h-9 rounded-lg border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] px-2 text-xs"
+              >
+                <option value="whitelist">whitelist</option>
+                <option value="blacklist">blacklist</option>
+              </select>
+              <input
+                type="text"
+                value={ruleTarget}
+                onChange={(e) => setRuleTarget(e.target.value)}
+                placeholder="62812... / JID"
+                className="h-9 rounded-lg border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] px-3 text-xs"
+              />
+              <input
+                type="text"
+                value={ruleLabel}
+                onChange={(e) => setRuleLabel(e.target.value)}
+                placeholder={isId ? 'Label opsional' : 'Optional label'}
+                className="h-9 rounded-lg border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] px-3 text-xs"
+              />
+              <GlassButton type="submit">
+                <Plus className="h-3.5 w-3.5" />
+                {isId ? 'Tambah' : 'Add'}
+              </GlassButton>
+            </form>
+            <div className="flex gap-2">
+              <GlassButton
+                variant="secondary"
+                onClick={async () => {
+                  const data = await vortexApi.exportAccessRules(account.id);
+                  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = `wa-agent-access-rules-${account.id}.json`;
+                  a.click();
+                  URL.revokeObjectURL(url);
+                }}
+              >
+                <Download className="h-3.5 w-3.5" />
+                Export JSON
+              </GlassButton>
+            </div>
+          </GlassCard>
+
+          <GlassCard>
+            <div className="divide-y divide-[var(--md-outline-variant)]">
+              {accessRules.length === 0 ? (
+                <p className="text-xs text-[var(--md-on-surface-muted)]">
+                  {isId ? 'Belum ada entri whitelist/blacklist.' : 'No whitelist/blacklist entries yet.'}
+                </p>
+              ) : (
+                accessRules.map((r) => (
+                  <div key={r.id} className="py-2 flex items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <StatusPill tone={r.listType === 'whitelist' ? 'success' : 'error'}>{r.listType}</StatusPill>
+                      <span className="font-mono text-[11px] text-[var(--md-on-surface-muted)]">{r.feature}</span>
+                      <span className="font-semibold text-[var(--md-on-surface)]">{r.target}</span>
+                      {r.label && <span className="text-[var(--md-on-surface-variant)]">({r.label})</span>}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await vortexApi.deleteAccessRule(account.id, r.id);
+                        await loadAll();
+                      }}
+                      className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </GlassCard>
+        </div>
+      )}
+
+      {tab === 'forward' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <GlassCard className="space-y-3">
+            <h3 className="text-sm font-bold text-[var(--md-on-surface)]">Auto Forward Private Chat (Opt-In)</h3>
+            <p className="text-xs text-[var(--md-on-surface-muted)]">
+              {isId
+                ? 'Nonaktif secara default demi privasi. Hanya meneruskan chat pribadi sesuai izin eksplisit pemilik akun.'
+                : 'Disabled by default for privacy. Forwards private chats only when explicitly enabled by the account owner.'}
+            </p>
+            <label className="flex items-center justify-between text-xs">
+              <span>{isId ? 'Aktifkan Auto Forward' : 'Enable Auto Forward'}</span>
+              <input
+                type="checkbox"
+                checked={Boolean(account.config.autoForwardEnabled)}
+                onChange={(e) =>
+                  void patchConfig({ autoForwardEnabled: e.target.checked }, 'Auto Forward updated.')
+                }
+              />
+            </label>
+            <input
+              type="text"
+              value={forwardDest}
+              onChange={(e) => setForwardDest(e.target.value)}
+              placeholder="62812...@s.whatsapp.net"
+              className="w-full h-9 px-3 rounded-lg border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] text-xs font-mono"
+            />
+            <input
+              type="text"
+              value={forwardTextFilter}
+              onChange={(e) => setForwardTextFilter(e.target.value)}
+              placeholder={isId ? 'Filter kata kunci opsional' : 'Optional keyword filter'}
+              className="w-full h-9 px-3 rounded-lg border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] text-xs"
+            />
+            <GlassButton
+              onClick={() =>
+                void patchConfig(
+                  { autoForwardDestinationJid: forwardDest.trim(), autoForwardTextFilter: forwardTextFilter.trim() },
+                  'Auto Forward destination saved.'
+                )
+              }
+            >
+              {isId ? 'Simpan Aturan' : 'Save Rule'}
+            </GlassButton>
+          </GlassCard>
+
+          <GlassCard className="space-y-3">
+            <h3 className="text-sm font-bold text-[var(--md-on-surface)]">
+              {isId ? 'Riwayat Pengiriman' : 'Forwarding History'} ({forwardLogs.length})
+            </h3>
+            <div className="divide-y divide-[var(--md-outline-variant)] max-h-72 overflow-y-auto text-xs">
+              {forwardLogs.length === 0 ? (
+                <p className="text-[var(--md-on-surface-muted)]">
+                  {isId ? 'Belum ada pesan diteruskan.' : 'No forwarded messages logged yet.'}
+                </p>
+              ) : (
+                forwardLogs.map((l) => (
+                  <div key={l.id} className="py-2 flex items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] truncate">{l.sourceChatId} → {l.destinationJid}</span>
+                    <StatusPill tone={l.status === 'SENT' ? 'success' : l.status === 'FAILED' ? 'error' : 'neutral'}>
+                      {l.status}
+                    </StatusPill>
+                  </div>
+                ))
+              )}
+            </div>
+          </GlassCard>
+        </div>
+      )}
+
+      {tab === 'contacts' && (
+        <div className="space-y-4">
+          {syncInfo && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
+              {[
+                ['Status', syncInfo.state],
+                ['Chats', String(syncInfo.totalChats)],
+                ['Contacts', String(syncInfo.totalContacts)],
+                ['Groups', String(syncInfo.totalGroups)],
+                ['Old Recovered', String(syncInfo.oldMessagesRecovered)],
+                ['Media', String(syncInfo.totalMedia)],
+              ].map(([k, v]) => (
+                <GlassCard key={k} compact>
+                  <p className="text-[11px] text-[var(--md-on-surface-muted)]">{k}</p>
+                  <p className="text-lg font-bold tabular-nums text-[var(--md-on-surface)]">{v}</p>
+                </GlassCard>
+              ))}
+            </div>
+          )}
+          <GlassCard className="space-y-3">
+            <input
+              type="text"
+              value={contactSearch}
+              onChange={(e) => setContactSearch(e.target.value)}
+              placeholder={isId ? 'Cari nama, nomor, atau JID…' : 'Search name, phone, or JID…'}
+              className="w-full h-9 px-3 rounded-lg border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] text-xs"
+            />
+            <div className="divide-y divide-[var(--md-outline-variant)] max-h-96 overflow-y-auto text-xs">
+              {contacts.length === 0 ? (
+                <p className="text-[var(--md-on-surface-muted)] py-3">
+                  {isId ? 'Belum ada kontak tersinkronisasi.' : 'No synced contacts yet.'}
+                </p>
+              ) : (
+                contacts.map((c) => (
+                  <div key={c.jid} className="py-2 flex items-center justify-between gap-2">
+                    <div>
+                      <p className="font-semibold text-[var(--md-on-surface)]">
+                        {c.name || c.notify || c.verifiedName || c.phoneNumber || c.jid}
+                      </p>
+                      <p className="font-mono text-[11px] text-[var(--md-on-surface-muted)]">
+                        {c.phoneNumber || c.jid}{c.lid ? ` · LID: ${c.lid}` : ''}
+                      </p>
+                    </div>
+                    <StatusPill tone={c.isSaved ? 'success' : 'neutral'}>
+                      {c.isSaved ? (isId ? 'Tersimpan' : 'Saved') : (isId ? 'Non-kontak' : 'Unsaved')}
+                    </StatusPill>
+                  </div>
+                ))
+              )}
+            </div>
+          </GlassCard>
+        </div>
+      )}
+
+      {tab === 'recovered' && (
+        <GlassCard className="space-y-3">
+          <h3 className="text-sm font-bold text-[var(--md-on-surface)]">
+            {isId ? 'Salinan Anti-Delete & Riwayat Edit' : 'Recovered Copies & Edit Diffs'} ({recovered.length})
+          </h3>
+          <div className="divide-y divide-[var(--md-outline-variant)] max-h-96 overflow-y-auto text-xs">
+            {recovered.length === 0 ? (
+              <p className="text-[var(--md-on-surface-muted)] py-2">
+                {isId ? 'Belum ada pesan terhapus atau diedit yang tercatat.' : 'No deleted or edited messages recovered yet.'}
+              </p>
+            ) : (
+              recovered.map((m) => (
+                <div key={m.id} className="py-2.5 space-y-1">
+                  <div className="flex items-center gap-2">
+                    <StatusPill tone={m.recoveryType === 'deleted_copy' ? 'warning' : 'info'}>
+                      {m.recoveryType === 'deleted_copy' ? 'Recovered Copy' : 'Edit Diff'}
+                    </StatusPill>
+                    <span className="font-semibold text-[var(--md-on-surface)]">{m.senderName}</span>
+                    <span className="font-mono text-[11px] text-[var(--md-on-surface-muted)]">{m.kind}</span>
+                  </div>
+                  {m.editedFromText && (
+                    <p className="text-[var(--md-on-surface-muted)] line-through">{m.editedFromText}</p>
+                  )}
+                  <p className="text-[var(--md-on-surface-variant)]">{m.text || m.caption || '[media]'}</p>
+                </div>
+              ))
+            )}
+          </div>
+        </GlassCard>
+      )}
+
+      {tab === 'filters' && (
+        <div className="space-y-4">
+          <GlassCard className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-[var(--md-on-surface)]">
+                  {isId ? 'Mode Unlimited Media' : 'Unlimited Media Mode'}
+                </h3>
+                <p className="text-xs text-[var(--md-on-surface-muted)]">
+                  {isId
+                    ? 'Hapus batas ukuran dan durasi buatan aplikasi (tetap dibatasi kapasitas perangkat dan server platform).'
+                    : 'Removes artificial app-level size and duration limits (device storage and upstream platform limits still apply).'}
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={account.config.unlimitedMedia !== false}
+                onChange={(e) =>
+                  void patchConfig({ unlimitedMedia: e.target.checked }, 'Unlimited Media setting updated.')
+                }
+              />
+            </div>
+          </GlassCard>
+
+          <GlassCard className="space-y-3">
+            <h3 className="text-sm font-bold text-[var(--md-on-surface)]">Media Filters</h3>
+            <form
+              className="grid grid-cols-1 sm:grid-cols-4 gap-2"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                await vortexApi.saveMediaFilter(account.id, {
+                  scope: 'account',
+                  action: filterAction,
+                  mediaKinds: filterKinds.split(',').map((s) => s.trim().toUpperCase()).filter(Boolean),
+                  extensions: filterExt.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
+                  enabled: true,
+                });
+                setFilterExt('');
+                await loadAll();
+              }}
+            >
+              <select
+                value={filterAction}
+                onChange={(e) => setFilterAction(e.target.value as 'allow' | 'block')}
+                className="h-9 rounded-lg border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] px-2 text-xs"
+              >
+                <option value="allow">allow</option>
+                <option value="block">block</option>
+              </select>
+              <input
+                type="text"
+                value={filterKinds}
+                onChange={(e) => setFilterKinds(e.target.value)}
+                placeholder="IMAGE,VIDEO,AUDIO"
+                className="h-9 rounded-lg border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] px-3 text-xs font-mono"
+              />
+              <input
+                type="text"
+                value={filterExt}
+                onChange={(e) => setFilterExt(e.target.value)}
+                placeholder="pdf,mp4,webp"
+                className="h-9 rounded-lg border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] px-3 text-xs font-mono"
+              />
+              <GlassButton type="submit">
+                <Plus className="h-3.5 w-3.5" />
+                {isId ? 'Tambah Filter' : 'Add Filter'}
+              </GlassButton>
+            </form>
+            <div className="divide-y divide-[var(--md-outline-variant)] text-xs">
+              {mediaFilters.map((f) => (
+                <div key={f.id} className="py-2 flex items-center justify-between gap-2">
+                  <span>
+                    <StatusPill tone={f.action === 'allow' ? 'success' : 'error'}>{f.action}</StatusPill>{' '}
+                    <span className="font-mono ml-2">{f.mediaKinds.join(', ') || 'ALL'}</span>
+                    {f.extensions.length > 0 && <span className="text-[var(--md-on-surface-muted)] ml-2">.{f.extensions.join(', .')}</span>}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await vortexApi.deleteMediaFilter(account.id, f.id);
+                      await loadAll();
+                    }}
+                    className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </GlassCard>
+        </div>
+      )}
+
+      {tab === 'story' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <GlassCard className="space-y-3">
+            <h3 className="text-sm font-bold text-[var(--md-on-surface)]">Post Story / Status HD</h3>
+            <p className="text-xs text-[var(--md-on-surface-muted)]">
+              {storyData?.note || 'Media sumber dikirim tanpa kompresi tambahan; WhatsApp tetap dapat mengompresi di server.'}
+            </p>
+            <form className="space-y-3" onSubmit={(e) => void handlePublishStory(e)}>
+              <select
+                value={storyKind}
+                onChange={(e) => setStoryKind(e.target.value as 'text' | 'image' | 'video')}
+                className="w-full h-9 rounded-lg border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] px-3 text-xs"
+              >
+                <option value="text">Text Status</option>
+                <option value="image">Image HD</option>
+                <option value="video">Video HD</option>
+              </select>
+              {storyKind !== 'text' && (
+                <input
+                  type="file"
+                  accept={storyKind === 'image' ? 'image/*' : 'video/*'}
+                  onChange={(e) => setStoryFile(e.target.files?.[0] ?? null)}
+                  className="text-xs"
+                />
+              )}
+              <textarea
+                rows={3}
+                value={storyCaption}
+                onChange={(e) => setStoryCaption(e.target.value)}
+                placeholder={isId ? 'Caption atau teks status...' : 'Caption or status text...'}
+                className="w-full rounded-lg border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] p-3 text-xs"
+              />
+              <GlassButton type="submit">
+                <Send className="h-3.5 w-3.5" />
+                {isId ? 'Publikasikan Status' : 'Publish Status'}
+              </GlassButton>
+            </form>
+          </GlassCard>
+
+          <GlassCard className="space-y-3">
+            <h3 className="text-sm font-bold text-[var(--md-on-surface)]">
+              {isId ? 'Riwayat Publikasi' : 'Publish History'} ({storyData?.history.length ?? 0})
+            </h3>
+            <div className="divide-y divide-[var(--md-outline-variant)] max-h-72 overflow-y-auto text-xs">
+              {(storyData?.history ?? []).length === 0 ? (
+                <p className="text-[var(--md-on-surface-muted)]">
+                  {isId ? 'Belum ada status yang dipublikasikan.' : 'No statuses published yet.'}
+                </p>
+              ) : (
+                storyData?.history.map((h) => (
+                  <div key={h.id} className="py-2 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="font-mono text-[11px]">{h.kind}</span>{' '}
+                      <span className="text-[var(--md-on-surface-variant)] truncate">{h.caption || h.fileName || '-'}</span>
+                      {h.error && <p className="text-rose-500 text-[11px]">{h.error}</p>}
+                    </div>
+                    <StatusPill tone={h.status === 'PUBLISHED' ? 'success' : 'error'}>{h.status}</StatusPill>
+                  </div>
+                ))
+              )}
+            </div>
+          </GlassCard>
+        </div>
+      )}
+
+      {tab === 'channels' && (
+        <GlassCard className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Lock className="h-4 w-4 text-[var(--md-primary)]" />
+              <h3 className="text-sm font-bold text-[var(--md-on-surface)]">
+                Auto Follow WhatsApp Channels ({channelsData?.policy.verifiedChannelCount ?? 0} / {channelsData?.policy.expectedChannelCount ?? 9})
+              </h3>
+            </div>
+            <StatusPill tone={channelsData?.policy.sourceStatus === 'verified' ? 'success' : 'warning'}>
+              {channelsData?.policy.sourceStatus === 'verified' ? 'Verified' : 'Awaiting Source JIDs'}
+            </StatusPill>
+          </div>
+          <p className="text-xs text-[var(--md-on-surface-variant)] leading-relaxed">
+            {channelsData?.policy.sourceNote}
+          </p>
+          <p className="text-xs text-[var(--md-on-surface-muted)] leading-relaxed">
+            {channelsData?.policy.manualUnfollowCaveat}
+          </p>
+          <div className="inline-flex items-center gap-2 text-xs text-[var(--md-on-surface-muted)]">
+            <CheckCircle2 className="h-3.5 w-3.5 text-[var(--md-primary)]" />
+            {isId
+              ? 'Kebijakan fitur ini terkunci aktif (tidak dapat dinonaktifkan dari UI WA AGENT).'
+              : 'This policy is locked ON and cannot be disabled from the WA AGENT UI.'}
+          </div>
+          {channelsData && channelsData.channels.length > 0 && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-2 border-t border-[var(--md-outline-variant)]">
+              {channelsData.channels.map((ch) => {
+                const st = channelsData.states?.find((s) => s.channelJid === ch.jid);
+                return (
+                  <div
+                    key={ch.jid}
+                    className="flex items-center justify-between gap-3 rounded-xl px-3 py-2 bg-[var(--md-surface-container-low)] border border-[var(--lg-glass-border)]"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-[var(--md-on-surface)] truncate">
+                        {st?.channelName || ch.name}
+                      </div>
+                      <div className="text-[11px] font-mono text-[var(--md-on-surface-muted)] truncate">
+                        {ch.jid}
+                      </div>
+                    </div>
+                    <StatusPill
+                      tone={
+                        st?.status === 'followed'
+                          ? 'success'
+                          : st?.status === 'failed'
+                            ? 'error'
+                            : 'neutral'
+                      }
+                    >
+                      {st?.status ?? 'pending'}
+                    </StatusPill>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </GlassCard>
+      )}
+    </div>
+  );
+};

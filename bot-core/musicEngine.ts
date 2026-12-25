@@ -110,11 +110,15 @@ function isInstagramArg(args: string[]): boolean {
   return args.some((a) => /instagram\.com/i.test(String(a)));
 }
 
+function isTikTokArg(args: string[]): boolean {
+  return args.some((a) => /tiktok\.com|vm\.tiktok\.com|vt\.tiktok\.com/i.test(String(a)));
+}
+
 /**
  * Builds the multi-attempt yt-dlp fallback chain:
  * - YouTube: plain/cookies -> youtube:tv -> youtube:mweb -> (cookies+youtube:tv -> no-cookies)
  * - Drops dead rungs (`android_vr` 403 without PO token, `ios` SABR-only)
- * - Instagram: adds mobile Safari user-agent rung
+ * - Instagram & TikTok: adds mobile Safari user-agent rung
  */
 export function buildYtDlpAttempts(args: string[], cookiesPath: string | null): YtDlpAttempt[] {
   const makeClient = (client: string, withCookies = false): YtDlpAttempt => ({
@@ -148,6 +152,18 @@ export function buildYtDlpAttempts(args: string[], cookiesPath: string | null): 
       extra: [
         '--user-agent',
         'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+      ],
+    });
+  }
+
+  if (isTikTokArg(args)) {
+    list.push({
+      label: 'tiktok:mobile-ua',
+      extra: [
+        '--user-agent',
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1',
+        '--referer',
+        'https://www.tiktok.com/',
       ],
     });
   }
@@ -289,7 +305,7 @@ export class SongCache {
     try {
       if (!fs.existsSync(mp3) || fs.statSync(mp3).size === 0) return null;
       const info = JSON.parse(fs.readFileSync(meta, 'utf8')) as { title?: string; uploader?: string };
-      const tmpCopy = path.join(os.tmpdir(), `vortex-song-${crypto.randomBytes(6).toString('hex')}.mp3`);
+      const tmpCopy = path.join(os.tmpdir(), `wa-agent-song-${crypto.randomBytes(6).toString('hex')}.mp3`);
       fs.copyFileSync(mp3, tmpCopy);
       const now = new Date();
       fs.utimesSync(mp3, now, now);
@@ -354,7 +370,7 @@ export async function verifyAndCompressAudio(
     if (step.bitrate) {
       if (fs.statSync(current).size <= WHATSAPP_SAFE_AUDIO_BYTES) break;
       if (!caps.ffmpeg) break;
-      const out = path.join(os.tmpdir(), `vortex-aud-${crypto.randomBytes(6).toString('hex')}.mp3`);
+      const out = path.join(os.tmpdir(), `wa-agent-aud-${crypto.randomBytes(6).toString('hex')}.mp3`);
       await execFileAsync(
         caps.ffmpeg,
         [
@@ -476,7 +492,7 @@ export async function searchYouTubeTracks(
     });
 }
 
-export async function fetchLyricsLrclib(query: string, botName = 'Vortex'): Promise<{
+export async function fetchLyricsLrclib(query: string, botName = 'WA AGENT'): Promise<{
   trackName: string;
   artistName: string;
   albumName?: string;
@@ -526,7 +542,14 @@ async function downloadAudioSource(
     }
   }
 
-  const outBase = path.join(os.tmpdir(), `vortex-dl-${crypto.randomBytes(6).toString('hex')}`);
+  const outBase = path.join(os.tmpdir(), `wa-agent-dl-${crypto.randomBytes(6).toString('hex')}`);
+  const limitArgs: string[] = [];
+  if (maxMb > 0) {
+    limitArgs.push('--max-filesize', `${maxMb}M`);
+  }
+  if (maxSongMinutes > 0) {
+    limitArgs.push('--match-filter', `duration <= ${maxSongMinutes * 60}`);
+  }
   const { stdout } = await runYtDlpWithFallback(
     caps,
     [
@@ -538,10 +561,7 @@ async function downloadAudioSource(
       'mp3',
       '--audio-quality',
       '128K',
-      '--max-filesize',
-      `${maxMb}M`,
-      '--match-filter',
-      `duration <= ${maxSongMinutes * 60}`,
+      ...limitArgs,
       '--embed-metadata',
       ...extraArgs,
       '--print',
@@ -550,16 +570,27 @@ async function downloadAudioSource(
       `${outBase}.%(ext)s`,
     ],
     cookiesPath,
-    { rungTimeoutMs: 90_000 }
+    { rungTimeoutMs: 180_000 }
   );
 
   const lastLine = stdout.trim().split('\n').filter(Boolean).pop() ?? '';
   const [rawTitle = '', rawUploader = '', filePath = ''] = lastLine.split(SEP);
   if (!filePath || !fs.existsSync(filePath)) {
-    throw new Error('Nothing was downloaded.');
+    throw new Error('[VALIDATION] Download finished without producing an output file.');
+  }
+  const fileSize = fs.statSync(filePath).size;
+  if (fileSize === 0) {
+    fs.promises.unlink(filePath).catch(() => undefined);
+    throw new Error('[VALIDATION] Downloaded audio file is empty (0 bytes).');
   }
 
-  const verifiedFile = await verifyAndCompressAudio(caps, filePath, expectedSeconds);
+  let verifiedFile: string;
+  try {
+    verifiedFile = await verifyAndCompressAudio(caps, filePath, expectedSeconds);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(msg.startsWith('[VALIDATION]') ? msg : `[VALIDATION] ${msg}`);
+  }
   const song = {
     title: rawTitle,
     uploader: rawUploader === 'NA' ? '' : rawUploader,

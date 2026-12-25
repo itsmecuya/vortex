@@ -1,5 +1,5 @@
 /**
- * Vortex Android embedded runtime entrypoint.
+ * WA AGENT Android embedded runtime entrypoint.
  *
  * Executed inside Javet Node Android from app noBackupFilesDir/bot-runtime/.
  * During APK CI builds, scripts/fetch-android-binaries.sh bundles the shared
@@ -20,6 +20,6 @@ async function boot() {
 }
 
 boot().catch((err) => {
-  console.error('[vortex-android-entry] Fatal boot error:', err?.message || err);
+  console.error('[wa-agent-android-entry] Fatal boot error:', err?.message || err);
   process.exit(1);
 });

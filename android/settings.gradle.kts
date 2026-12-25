@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "VortexCore"
+rootProject.name = "WAAGENT"
 include(":app")

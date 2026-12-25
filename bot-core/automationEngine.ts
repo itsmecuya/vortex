@@ -251,3 +251,194 @@ export function evaluateAutomationRules(
 
   return { match: null, skippedReason: null };
 }
+
+export interface AccessListEvaluationResult {
+  allowed: boolean;
+  reason:
+    | 'lists_disabled'
+    | 'whitelist_match'
+    | 'whitelist_miss'
+    | 'blacklist_match'
+    | 'blacklist_miss'
+    | 'whitelist_and_blacklist_excluded';
+  matchedRule?: string;
+}
+
+export function normalizeAccessIdentity(value: string | null | undefined): string {
+  if (!value || typeof value !== 'string') return '';
+  const trimmed = value.trim().toLowerCase();
+  if (!trimmed) return '';
+  if (trimmed.includes('@g.us') || trimmed.includes('@newsletter') || trimmed.includes('@lid')) {
+    return trimmed;
+  }
+  const userPart = trimmed.includes('@') ? trimmed.split('@')[0].split(':')[0] : trimmed;
+  const digits = normalizeDigits(userPart);
+  return digits || trimmed;
+}
+
+/**
+ * Centralized Whitelist & Blacklist rule precedence:
+ * - Both OFF: allowed
+ * - Whitelist ON, Blacklist OFF: allowed ONLY if matched in whitelist
+ * - Whitelist OFF, Blacklist ON: allowed UNLESS matched in blacklist
+ * - Both ON: whitelist defines scope, blacklist excludes from scope
+ */
+export function evaluateAccessList(params: {
+  target: string;
+  whitelist: string[];
+  blacklist: string[];
+  whitelistEnabled: boolean;
+  blacklistEnabled: boolean;
+}): AccessListEvaluationResult {
+  const { whitelistEnabled, blacklistEnabled } = params;
+  if (!whitelistEnabled && !blacklistEnabled) {
+    return { allowed: true, reason: 'lists_disabled' };
+  }
+  const needle = normalizeAccessIdentity(params.target);
+  const inList = (entries: string[]) =>
+    entries.find((e) => {
+      const norm = normalizeAccessIdentity(e);
+      return Boolean(norm) && norm === needle;
+    });
+
+  const whiteMatch = whitelistEnabled ? inList(params.whitelist) : undefined;
+  const blackMatch = blacklistEnabled ? inList(params.blacklist) : undefined;
+
+  if (whitelistEnabled && blacklistEnabled) {
+    if (!whiteMatch) {
+      return { allowed: false, reason: 'whitelist_miss' };
+    }
+    if (blackMatch) {
+      return {
+        allowed: false,
+        reason: 'whitelist_and_blacklist_excluded',
+        matchedRule: blackMatch,
+      };
+    }
+    return { allowed: true, reason: 'whitelist_match', matchedRule: whiteMatch };
+  }
+
+  if (whitelistEnabled) {
+    return whiteMatch
+      ? { allowed: true, reason: 'whitelist_match', matchedRule: whiteMatch }
+      : { allowed: false, reason: 'whitelist_miss' };
+  }
+
+  return blackMatch
+    ? { allowed: false, reason: 'blacklist_match', matchedRule: blackMatch }
+    : { allowed: true, reason: 'blacklist_miss' };
+}
+
+export interface MediaFilterCandidate {
+  kind: string;
+  mimeType?: string | null;
+  fileName?: string | null;
+  sizeBytes?: number | null;
+  durationSec?: number | null;
+  senderJid?: string | null;
+  chatId?: string | null;
+}
+
+export interface MediaFilterCriteria {
+  action: 'allow' | 'block';
+  mediaKinds?: string[];
+  mimePrefixes?: string[];
+  extensions?: string[];
+  minSizeBytes?: number | null;
+  maxSizeBytes?: number | null;
+  minDurationSec?: number | null;
+  maxDurationSec?: number | null;
+}
+
+export function evaluateMediaFilter(
+  criteria: MediaFilterCriteria,
+  candidate: MediaFilterCandidate
+): { matched: boolean; allowed: boolean } {
+  let matched = true;
+
+  if (criteria.mediaKinds && criteria.mediaKinds.length > 0) {
+    const upper = candidate.kind.toUpperCase();
+    if (!criteria.mediaKinds.some((k) => k.toUpperCase() === upper)) {
+      matched = false;
+    }
+  }
+  if (matched && criteria.mimePrefixes && criteria.mimePrefixes.length > 0) {
+    const mime = (candidate.mimeType || '').toLowerCase();
+    if (!criteria.mimePrefixes.some((p) => mime.startsWith(p.toLowerCase()))) {
+      matched = false;
+    }
+  }
+  if (matched && criteria.extensions && criteria.extensions.length > 0) {
+    const ext = (candidate.fileName || '').split('.').pop()?.toLowerCase() ?? '';
+    if (!ext || !criteria.extensions.some((e) => e.replace(/^\./, '').toLowerCase() === ext)) {
+      matched = false;
+    }
+  }
+  if (matched && typeof criteria.minSizeBytes === 'number' && criteria.minSizeBytes >= 0) {
+    if ((candidate.sizeBytes ?? 0) < criteria.minSizeBytes) matched = false;
+  }
+  if (matched && typeof criteria.maxSizeBytes === 'number' && criteria.maxSizeBytes > 0) {
+    if ((candidate.sizeBytes ?? 0) > criteria.maxSizeBytes) matched = false;
+  }
+  if (matched && typeof criteria.minDurationSec === 'number' && criteria.minDurationSec >= 0) {
+    if ((candidate.durationSec ?? 0) < criteria.minDurationSec) matched = false;
+  }
+  if (matched && typeof criteria.maxDurationSec === 'number' && criteria.maxDurationSec > 0) {
+    if ((candidate.durationSec ?? 0) > criteria.maxDurationSec) matched = false;
+  }
+
+  if (!matched) {
+    return { matched: false, allowed: criteria.action === 'block' };
+  }
+  return { matched: true, allowed: criteria.action === 'allow' };
+}
+
+export function shouldAutoForwardMessage(params: {
+  enabled: boolean;
+  fromMe: boolean;
+  isGroup: boolean;
+  destinationJid: string | null;
+  chatId: string;
+  senderJid: string;
+  kind: string;
+  text: string;
+  mediaFilter: string[];
+  textFilter: string;
+  whitelist: string[];
+  blacklist: string[];
+  whitelistEnabled: boolean;
+  blacklistEnabled: boolean;
+}): { forward: boolean; reason: string; destinationJid: string | null } {
+  if (!params.enabled) return { forward: false, reason: 'disabled', destinationJid: null };
+  if (params.fromMe) return { forward: false, reason: 'from_me', destinationJid: null };
+  if (params.isGroup) return { forward: false, reason: 'group_ignored', destinationJid: null };
+
+  const dest = normalizeBareJid(params.destinationJid);
+  if (!dest) return { forward: false, reason: 'invalid_destination', destinationJid: null };
+  if (normalizeAccessIdentity(dest) === normalizeAccessIdentity(params.chatId)) {
+    return { forward: false, reason: 'self_loop_prevented', destinationJid: null };
+  }
+
+  const listCheck = evaluateAccessList({
+    target: params.senderJid || params.chatId,
+    whitelist: params.whitelist,
+    blacklist: params.blacklist,
+    whitelistEnabled: params.whitelistEnabled,
+    blacklistEnabled: params.blacklistEnabled,
+  });
+  if (!listCheck.allowed) {
+    return { forward: false, reason: listCheck.reason, destinationJid: null };
+  }
+
+  if (params.mediaFilter.length > 0 && !params.mediaFilter.some((k) => k.toUpperCase() === params.kind.toUpperCase())) {
+    return { forward: false, reason: 'media_kind_filtered', destinationJid: null };
+  }
+
+  const tf = params.textFilter.trim().toLowerCase();
+  if (tf && !params.text.toLowerCase().includes(tf)) {
+    return { forward: false, reason: 'text_filter_miss', destinationJid: null };
+  }
+
+  return { forward: true, reason: 'matched', destinationJid: dest };
+}
+

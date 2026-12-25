@@ -16,7 +16,7 @@ const execFileAsync = promisify(execFile);
 async function fetchJsonSafe<T>(url: string, timeoutMs = 10_000): Promise<T> {
   const res = await fetch(url, {
     signal: AbortSignal.timeout(timeoutMs),
-    headers: { 'User-Agent': 'VortexCoreBot/2.0', Accept: 'application/json' },
+    headers: { 'User-Agent': 'WA-AGENT/1.0.0', Accept: 'application/json' },
   });
   if (!res.ok) {
     throw new Error(`Upstream service returned HTTP ${res.status}.`);
@@ -617,7 +617,7 @@ export function createToolsExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
             await ctx.reply(`Track found: *${query}*. Install yt-dlp to download audio.`);
             return;
           }
-          const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vortex-sp-'));
+          const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-agent-sp-'));
           try {
             try {
               await withDecryptedCookiesFile(db, ctx.accountId, async (cookiesPath) => {
@@ -628,13 +628,12 @@ export function createToolsExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
                     '-x',
                     '--audio-format',
                     'mp3',
-                    '--max-filesize',
-                    `${ctx.config.maxMb}M`,
+                    ...(ctx.config.unlimitedMedia !== false ? [] : ['--max-filesize', `${ctx.config.maxMb}M`]),
                     '-o',
                     path.join(outDir, 'track.%(ext)s'),
                     `ytsearch1:${query}`,
                   ],
-                  { timeout: 90_000 }
+                  { timeout: 180_000 }
                 );
               });
             } catch (err) {

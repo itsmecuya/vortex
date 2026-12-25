@@ -5,7 +5,7 @@ import type { VortexDatabase } from '../database.ts';
 async function getJson<T>(url: string, timeoutMs = 10_000): Promise<T> {
   const res = await fetch(url, {
     signal: AbortSignal.timeout(timeoutMs),
-    headers: { 'User-Agent': 'VortexCoreBot/2.0', Accept: 'application/json' },
+    headers: { 'User-Agent': 'WA-AGENT/1.0.0', Accept: 'application/json' },
   });
   if (!res.ok) throw new Error(`API returned HTTP ${res.status}.`);
   return (await res.json()) as T;
@@ -461,7 +461,7 @@ export function createFunAndGamesExpandedPlugins(db: VortexDatabase): VortexPlug
         handler: async (ctx) => {
           const res = await fetch('https://icanhazdadjoke.com/', {
             signal: AbortSignal.timeout(10_000),
-            headers: { Accept: 'application/json', 'User-Agent': 'VortexCoreBot/2.0' },
+            headers: { Accept: 'application/json', 'User-Agent': 'WA-AGENT/1.0.0' },
           });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const data = (await res.json()) as { joke?: string };

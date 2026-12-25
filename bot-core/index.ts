@@ -16,3 +16,5 @@ export * from './multiAccountManager.ts';
 export * from './plugins/index.ts';
 export * from './parityCatalog.ts';
 export * from './dependencyHealth.ts';
+export * from './channelsConfig.ts';
+export * from './automationEngine.ts';

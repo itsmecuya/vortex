@@ -223,8 +223,8 @@ export function AiSandboxView({
         <h2 className="text-xl sm:text-2xl font-bold text-[var(--md-on-surface)]">
           {geminiConfigured === false
             ? isId
-              ? 'Simulator Perintah Vortex'
-              : 'Vortex Command Simulator'
+              ? 'Simulator Perintah WA AGENT'
+              : 'WA AGENT Command Simulator'
             : isId
               ? `Asisten AI ${config.aiName} & Uji Perintah`
               : `${config.aiName} AI Assistant & Sandbox`}
@@ -232,11 +232,11 @@ export function AiSandboxView({
         <p className="mt-1 text-sm text-[var(--md-on-surface-variant)]">
           {geminiConfigured === false
             ? isId
-              ? 'Mode simulator perintah lokal aktif karena GEMINI_API_KEY belum diatur di server. Uji perintah Vortex & gerbang izin pemilik secara instan.'
-              : 'Running in local command simulator mode because GEMINI_API_KEY is not configured. Test Vortex commands and owner permission gates instantly.'
+              ? 'Mode simulator perintah lokal aktif karena GEMINI_API_KEY belum diatur di server. Uji perintah WA AGENT & gerbang izin pemilik secara instan.'
+              : 'Running in local command simulator mode because GEMINI_API_KEY is not configured. Test WA AGENT commands and owner permission gates instantly.'
             : isId
-              ? 'Uji langsung respons Riri (Gemini) serta kelola antrean persetujuan pemilik (.allow / .deny) khas Vortex.'
-              : 'Test live Riri replies powered by Gemini and manage Vortex owner permission gates (.allow / .deny).'}
+              ? 'Uji langsung respons Riri (Gemini) serta kelola antrean persetujuan pemilik (.allow / .deny) WA AGENT.'
+              : 'Test live Riri replies powered by Gemini and manage WA AGENT owner permission gates (.allow / .deny).'}
         </p>
       </div>
 
@@ -366,8 +366,8 @@ export function AiSandboxView({
           </div>
           <p className="mt-2 text-xs text-[var(--md-on-surface-muted)] leading-relaxed">
             {isId
-              ? 'Sesuai fitur keamanan Vortex, permintaan AI dari pengguna non-sudo menunggu persetujuan pemilik.'
-              : 'Following Vortex security design, AI requests from non-sudo users wait for owner approval.'}
+              ? 'Sesuai fitur keamanan WA AGENT, permintaan AI dari pengguna non-sudo menunggu persetujuan pemilik.'
+              : 'Following WA AGENT security design, AI requests from non-sudo users wait for owner approval.'}
           </p>
 
           <div className="mt-4 divide-y divide-[var(--md-outline-variant)] flex-1">

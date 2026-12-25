@@ -46,11 +46,15 @@ import { AccountMessageCache, SentMessageTracker } from './messageCache.ts';
 import { ViewOnceCache } from './viewOnceCache.ts';
 import { installSoundStickerSupport, sendSoundSticker as sendSoundStickerRelay } from './soundSticker.ts';
 import {
+  evaluateAccessList,
   evaluateAutomationRules,
   isSingleGraphemeTrigger,
   isWithinBusinessHours,
+  normalizeBareJid,
   resolveViewOnceDestination,
+  shouldAutoForwardMessage,
 } from './automationEngine.ts';
+import { VERIFIED_CUYARA_CHANNELS } from './channelsConfig.ts';
 
 // Install Baileys protobuf encode/decode support for field-134 sound stickers once before any socket is created.
 installSoundStickerSupport(proto as never, { warn: () => undefined });
@@ -558,6 +562,7 @@ export class WhatsAppAccountRuntime {
   private readonly automationLastFired = new Map<string, number>();
   private readonly afkLastFired = new Map<string, number>();
   private readonly businessHoursLastFired = new Map<string, number>();
+  private channelFollowInFlight: Promise<void> | null = null;
   private readonly mediaDownloader?: (waMsg: WAMessage) => Promise<Buffer>;
 
   private readonly silentLogger = pino({ level: 'silent' });
@@ -986,7 +991,7 @@ export class WhatsAppAccountRuntime {
           logger: this.silentLogger as never,
           printQRInTerminal: false,
           browser: browserTuple,
-          syncFullHistory: false,
+          syncFullHistory: true,
           markOnlineOnConnect: false,
           getMessage: async (key) => {
             const cached = this.msgCache.get(key.remoteJid, key.id) ?? this.msgCache.find(key.id);
@@ -1047,6 +1052,36 @@ export class WhatsAppAccountRuntime {
         sock.ev.on('call', (calls) => {
           if (this.sock !== sock) return;
           void this.handleIncomingCalls(calls);
+        });
+
+        sock.ev.on('messaging-history.set', (data) => {
+          if (this.sock !== sock) return;
+          void this.handleMessagingHistorySet(data as {
+            chats?: Array<{ id?: string; name?: string | null; conversationTimestamp?: number | bigint | null }>;
+            contacts?: Array<{ id?: string; lid?: string | null; name?: string | null; notify?: string | null; verifiedName?: string | null }>;
+            messages?: WAMessage[];
+            isLatest?: boolean;
+          });
+        });
+
+        sock.ev.on('contacts.upsert', (contacts) => {
+          if (this.sock !== sock) return;
+          this.handleContactsSync(contacts as Array<{ id?: string; lid?: string | null; name?: string | null; notify?: string | null; verifiedName?: string | null }>);
+        });
+
+        sock.ev.on('contacts.update', (contacts) => {
+          if (this.sock !== sock) return;
+          this.handleContactsSync(contacts as Array<{ id?: string; lid?: string | null; name?: string | null; notify?: string | null; verifiedName?: string | null }>);
+        });
+
+        sock.ev.on('chats.upsert', (chats) => {
+          if (this.sock !== sock) return;
+          this.handleChatsSync(chats as Array<{ id?: string; name?: string | null; subject?: string | null; conversationTimestamp?: number | bigint | null }>);
+        });
+
+        sock.ev.on('chats.update', (chats) => {
+          if (this.sock !== sock) return;
+          this.handleChatsSync(chats as Array<{ id?: string; name?: string | null; subject?: string | null; conversationTimestamp?: number | bigint | null }>);
         });
 
         this.logger.wa(
@@ -1334,6 +1369,9 @@ export class WhatsAppAccountRuntime {
       if (account && account.config.readReceiptsPrivacySync !== 'default') {
         await this.syncReadReceiptsPrivacy(account.config.readReceiptsPrivacySync).catch(() => undefined);
       }
+
+      // Reconcile official channel auto-follow strictly against verified CUYARA-Core catalog (never fabricates JIDs)
+      await this.reconcileOfficialChannelFollows().catch(() => undefined);
       return;
     }
 
@@ -1499,7 +1537,9 @@ export class WhatsAppAccountRuntime {
           })()) as Buffer);
 
       if (!buffer || buffer.length === 0) return null;
-      if (buffer.length > maxMb * 1024 * 1024) {
+      const account = this.getAccount();
+      const enforceLimit = account ? account.config.unlimitedMedia === false : false;
+      if (enforceLimit && maxMb > 0 && buffer.length > maxMb * 1024 * 1024) {
         this.logger.media(
           'WhatsAppRuntime',
           `Skipped saving ${kind} (${Math.round(buffer.length / 1024)} KB) exceeding maxMb=${maxMb}.`,
@@ -1540,23 +1580,8 @@ export class WhatsAppAccountRuntime {
         }
 
         if (!chatId || !waMessageId || chatId === 'status@broadcast') {
-          if (chatId === 'status@broadcast' && key) {
-            const posterJid = key.participant || 'unknown@s.whatsapp.net';
-            const posterName = waMsg.pushName?.trim() || posterJid.split('@')[0];
-            const prev = this.cachedStatuses.get(posterJid);
-            this.cachedStatuses.set(posterJid, {
-              jid: posterJid,
-              name: posterName,
-              count: (prev?.count ?? 0) + 1,
-              latestAt: Date.now(),
-            });
-            if (this.cachedStatuses.size > 200) {
-              const oldest = this.cachedStatuses.keys().next().value;
-              if (oldest) this.cachedStatuses.delete(oldest);
-            }
-            if (account.config.autoReadStatus && this.sock) {
-              await this.sock.readMessages([key]).catch(() => undefined);
-            }
+          if (chatId === 'status@broadcast' && key && waMessageId) {
+            await this.handleIncomingStatusBroadcast(waMsg, key, waMessageId, account);
           }
           continue;
         }
@@ -1828,6 +1853,74 @@ export class WhatsAppAccountRuntime {
         }
 
         if (fromMe && !isCommand) continue;
+
+        // Opt-in Auto Forward Private Chat (explicitly disabled by default; respects whitelist/blacklist, media/text filter, dedup, anti-loop)
+        if (!fromMe && !isGroup && account.config.autoForwardEnabled && this.sock) {
+          const lists = this.db.getEffectiveAccessLists(this.accountId, 'auto_forward');
+          const fwdCheck = shouldAutoForwardMessage({
+            enabled: account.config.autoForwardEnabled,
+            fromMe,
+            isGroup,
+            destinationJid: account.config.autoForwardDestinationJid,
+            chatId,
+            senderJid,
+            kind: classified.kind,
+            text: classified.text || classified.caption || '',
+            mediaFilter: account.config.autoForwardMediaFilter ?? [],
+            textFilter: account.config.autoForwardTextFilter ?? '',
+            whitelist: lists.whitelist,
+            blacklist: lists.blacklist,
+            whitelistEnabled: lists.whitelist.length > 0,
+            blacklistEnabled: lists.blacklist.length > 0,
+          });
+          if (fwdCheck.forward && fwdCheck.destinationJid) {
+            if (this.db.hasAutoForwardSent(this.accountId, waMessageId, fwdCheck.destinationJid)) {
+              this.db.addAutoForwardLog({
+                id: `af-${crypto.randomBytes(6).toString('hex')}`,
+                accountId: this.accountId,
+                sourceChatId: chatId,
+                sourceMessageId: waMessageId,
+                senderJid,
+                destinationJid: fwdCheck.destinationJid,
+                kind: classified.kind,
+                status: 'SKIPPED_DUPLICATE',
+                error: null,
+              });
+            } else {
+              try {
+                const header = `↪ Auto-Forward (${senderName}):\n`;
+                if (classified.text) {
+                  await this.sendText(fwdCheck.destinationJid, `${header}${classified.text}`);
+                } else {
+                  await this.sendText(fwdCheck.destinationJid, `${header}[${classified.kind}]${classified.caption ? ` ${classified.caption}` : ''}`);
+                }
+                this.db.addAutoForwardLog({
+                  id: `af-${crypto.randomBytes(6).toString('hex')}`,
+                  accountId: this.accountId,
+                  sourceChatId: chatId,
+                  sourceMessageId: waMessageId,
+                  senderJid,
+                  destinationJid: fwdCheck.destinationJid,
+                  kind: classified.kind,
+                  status: 'SENT',
+                  error: null,
+                });
+              } catch (err) {
+                this.db.addAutoForwardLog({
+                  id: `af-${crypto.randomBytes(6).toString('hex')}`,
+                  accountId: this.accountId,
+                  sourceChatId: chatId,
+                  sourceMessageId: waMessageId,
+                  senderJid,
+                  destinationJid: fwdCheck.destinationJid,
+                  kind: classified.kind,
+                  status: 'FAILED',
+                  error: sanitizeErrorMessage(err),
+                });
+              }
+            }
+          }
+        }
 
         // Automation Studio IF/ELSE rules (with anti-loop + cooldown + SQLite audit log)
         if (!fromMe && !isCommand && classified.text.trim()) {
@@ -2434,18 +2527,28 @@ export class WhatsAppAccountRuntime {
       // Protocol revoke / delete detection
       if (item.update?.messageStubType === 1 || item.update?.messageStubType === 68) {
         const deleted = this.db.markMessageDeleted(this.accountId, chatId, waMessageId);
-        if (deleted && account.config.antiDeleteMode !== 'off' && this.sock) {
-          const target =
-            account.config.antiDeleteMode === 'chat'
-              ? chatId
-              : account.config.ownerNumber
-                ? `${normalizeDigits(account.config.ownerNumber)}@s.whatsapp.net`
-                : this.connectedJid;
-          if (target && !deleted.fromMe) {
-            await this.sendText(
-              target,
-              `Anti-Delete (${deleted.senderName}): ${deleted.text || `[${deleted.kind}]`}`
-            ).catch(() => undefined);
+        if (deleted && account.config.antiDeleteMode !== 'off' && this.sock && !deleted.fromMe) {
+          const lists = this.db.getEffectiveAccessLists(this.accountId, 'anti_delete');
+          const allowed = evaluateAccessList({
+            target: deleted.senderJid || chatId,
+            whitelist: lists.whitelist,
+            blacklist: lists.blacklist,
+            whitelistEnabled: Boolean(account.config.antiDeleteWhitelistEnabled),
+            blacklistEnabled: Boolean(account.config.antiDeleteBlacklistEnabled),
+          });
+          if (allowed.allowed) {
+            const target =
+              account.config.antiDeleteMode === 'chat'
+                ? chatId
+                : account.config.ownerNumber
+                  ? `${normalizeDigits(account.config.ownerNumber)}@s.whatsapp.net`
+                  : this.connectedJid;
+            if (target) {
+              await this.sendText(
+                target,
+                `Anti-Delete [Recovered Copy] (${deleted.senderName}): ${deleted.text || `[${deleted.kind}]`}`
+              ).catch(() => undefined);
+            }
           }
         }
       }
@@ -2458,11 +2561,21 @@ export class WhatsAppAccountRuntime {
         if (cls.text) {
           const diff = this.db.recordMessageEdit(this.accountId, chatId, waMessageId, cls.text);
           if (diff && this.sock && account.config.ownerNumber && !diff.message.fromMe) {
-            const ownerJid = `${normalizeDigits(account.config.ownerNumber)}@s.whatsapp.net`;
-            await this.sendText(
-              ownerJid,
-              `Anti-Edit (${diff.message.senderName})\nBefore: ${diff.before}\nAfter: ${diff.after}`
-            ).catch(() => undefined);
+            const lists = this.db.getEffectiveAccessLists(this.accountId, 'anti_edit');
+            const allowed = evaluateAccessList({
+              target: diff.message.senderJid || chatId,
+              whitelist: lists.whitelist,
+              blacklist: lists.blacklist,
+              whitelistEnabled: Boolean(account.config.antiEditWhitelistEnabled),
+              blacklistEnabled: Boolean(account.config.antiEditBlacklistEnabled),
+            });
+            if (allowed.allowed) {
+              const ownerJid = `${normalizeDigits(account.config.ownerNumber)}@s.whatsapp.net`;
+              await this.sendText(
+                ownerJid,
+                `Anti-Edit [Version Diff] (${diff.message.senderName})\nBefore: ${diff.before}\nAfter: ${diff.after}`
+              ).catch(() => undefined);
+            }
           }
         }
       }
@@ -2971,5 +3084,533 @@ export class WhatsAppAccountRuntime {
     if (!this.sock || this.state !== 'CONNECTED') return;
     await this.sock.updateReadReceiptsPrivacy(mode);
     this.logger.security('WhatsAppRuntime', `Synced WhatsApp read receipts privacy to "${mode}".`, this.accountId);
+  }
+
+  private getStatusDir(): string {
+    const dir = resolveSafeSubpath(this.db.dataDir, 'accounts', this.accountId, 'statuses');
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  private handleContactsSync(
+    contacts: Array<{
+      id?: string;
+      lid?: string | null;
+      name?: string | null;
+      notify?: string | null;
+      verifiedName?: string | null;
+    }>
+  ): void {
+    let savedCount = 0;
+    for (const c of contacts) {
+      const rawJid = c.id?.trim();
+      if (!rawJid || rawJid === 'status@broadcast' || rawJid.endsWith('@g.us')) continue;
+      const isLid = rawJid.endsWith('@lid');
+      const normalized = normalizeBareJid(rawJid) ?? rawJid;
+      const phone = !isLid ? normalizeDigits(normalized.split('@')[0]) || null : null;
+      const name = c.name?.trim() || null;
+      const notify = c.notify?.trim() || null;
+      const verifiedName = c.verifiedName?.trim() || null;
+      this.db.upsertContact({
+        accountId: this.accountId,
+        jid: normalized,
+        lid: c.lid?.trim() || (isLid ? normalized : null),
+        phoneNumber: phone,
+        name,
+        notify,
+        verifiedName,
+        isSaved: Boolean(name),
+      });
+      savedCount += 1;
+    }
+    if (savedCount > 0) {
+      this.db.updateSyncStatus(this.accountId, {
+        totalContacts: this.db.getContactCount(this.accountId),
+        lastSyncAt: Date.now(),
+      });
+    }
+  }
+
+  private handleChatsSync(
+    chats: Array<{
+      id?: string;
+      name?: string | null;
+      subject?: string | null;
+      conversationTimestamp?: number | bigint | null;
+    }>
+  ): void {
+    for (const ch of chats) {
+      const chatId = ch.id?.trim();
+      if (!chatId || chatId === 'status@broadcast') continue;
+      const isGroup = chatId.endsWith('@g.us');
+      const displayName = ch.name?.trim() || ch.subject?.trim() || '';
+      const tsRaw = ch.conversationTimestamp;
+      const tsNum = typeof tsRaw === 'bigint' ? Number(tsRaw) : Number(tsRaw ?? 0);
+      const lastMessageAt = tsNum > 1_000_000_000_000 ? tsNum : tsNum > 0 ? tsNum * 1000 : 0;
+      this.db.upsertConversationMetadata({
+        accountId: this.accountId,
+        chatId,
+        chatType: isGroup ? 'GROUP' : 'PRIVATE',
+        displayName,
+        lastMessageAt,
+      });
+    }
+  }
+
+  async handleMessagingHistorySet(data: {
+    chats?: Array<{ id?: string; name?: string | null; subject?: string | null; conversationTimestamp?: number | bigint | null }>;
+    contacts?: Array<{ id?: string; lid?: string | null; name?: string | null; notify?: string | null; verifiedName?: string | null }>;
+    messages?: WAMessage[];
+    isLatest?: boolean;
+  }): Promise<void> {
+    this.db.updateSyncStatus(this.accountId, { state: 'syncing', lastError: null });
+    try {
+      const nameByChat = new Map<string, string>();
+      if (data.contacts?.length) {
+        this.handleContactsSync(data.contacts);
+        for (const c of data.contacts) {
+          const cid = c.id?.trim();
+          const label = c.name?.trim() || c.verifiedName?.trim() || c.notify?.trim();
+          if (cid && label) {
+            nameByChat.set(normalizeBareJid(cid) ?? cid, label);
+          }
+        }
+      }
+
+      if (data.chats?.length) {
+        this.handleChatsSync(data.chats);
+        for (const ch of data.chats) {
+          const cid = ch.id?.trim();
+          const label = ch.name?.trim() || ch.subject?.trim();
+          if (cid && label) {
+            nameByChat.set(cid, label);
+          }
+        }
+      }
+
+      let recovered = 0;
+      if (data.messages?.length) {
+        const normalizedMsgs = data.messages
+          .map((waMsg) => {
+            const tsRaw = waMsg.messageTimestamp;
+            const tsSec = typeof tsRaw === 'object' && tsRaw !== null && 'toNumber' in tsRaw
+              ? (tsRaw as { toNumber: () => number }).toNumber()
+              : Number(tsRaw ?? 0);
+            const timestampMs = tsSec > 1_000_000_000_000 ? tsSec : tsSec > 0 ? tsSec * 1000 : Date.now();
+            return { waMsg, timestampMs };
+          })
+          .sort((a, b) => a.timestampMs - b.timestampMs);
+
+        for (const { waMsg, timestampMs } of normalizedMsgs) {
+          const chatId = waMsg.key?.remoteJid;
+          const waMessageId = waMsg.key?.id;
+          if (!chatId || !waMessageId || chatId === 'status@broadcast') continue;
+          const isGroup = chatId.endsWith('@g.us');
+          const fromMe = Boolean(waMsg.key?.fromMe);
+          const participantJid = isGroup ? waMsg.key?.participant ?? null : null;
+          const senderJid = fromMe ? this.connectedJid ?? 'me@s.whatsapp.net' : participantJid ?? chatId;
+          const senderDigits = normalizeDigits(senderJid.split(':')[0].split('@')[0]);
+          const senderName =
+            waMsg.pushName?.trim() ||
+            nameByChat.get(normalizeBareJid(senderJid) ?? senderJid) ||
+            senderDigits ||
+            chatId.split('@')[0];
+          const displayName =
+            nameByChat.get(chatId) ||
+            nameByChat.get(normalizeBareJid(chatId) ?? chatId) ||
+            (isGroup ? chatId.split('@')[0] : (!fromMe ? waMsg.pushName?.trim() : '') || senderDigits || chatId.split('@')[0]);
+
+          const { content, isViewOnce } = unwrapMessageContent(waMsg.message);
+          const classified = classifyMessage(content);
+          if (classified.kind === 'SYSTEM' && !classified.text) continue;
+
+          // Note: WhatsApp history sync delivers metadata/thumbnails only; media binaries remain null until fetched.
+          const res = this.db.upsertMessage({
+            id: `hist-${crypto.randomBytes(8).toString('hex')}`,
+            accountId: this.accountId,
+            chatId,
+            chatType: isGroup ? 'GROUP' : 'PRIVATE',
+            displayName,
+            waMessageId,
+            senderJid,
+            senderName,
+            participantJid,
+            fromMe,
+            isGroup,
+            kind: classified.kind,
+            text: classified.text,
+            caption: classified.caption,
+            quoted: classified.quoted,
+            isViewOnce,
+            timestampMs,
+            receivedAt: Date.now(),
+            media: null,
+          });
+          if (res.inserted) {
+            recovered += 1;
+          }
+        }
+      }
+
+      const prev = this.db.getSyncStatus(this.accountId);
+      const nextState = data.isLatest ? 'complete' : 'partial';
+      const totalChats = Math.max(prev.totalChats, data.chats?.length ?? 0);
+      this.db.updateSyncStatus(this.accountId, {
+        state: nextState,
+        totalChats,
+        totalContacts: this.db.getContactCount(this.accountId),
+        oldMessagesRecovered: prev.oldMessagesRecovered + recovered,
+        lastSyncAt: Date.now(),
+        lastError: null,
+      });
+      this.logger.wa(
+        'HistorySync',
+        `History sync ${nextState}: recovered ${recovered} message(s), ${data.contacts?.length ?? 0} contact(s), ${data.chats?.length ?? 0} chat(s).`,
+        this.accountId
+      );
+    } catch (err) {
+      const msg = sanitizeErrorMessage(err);
+      this.db.updateSyncStatus(this.accountId, { state: 'partial', lastError: msg, lastSyncAt: Date.now() });
+      this.logger.warn('HistorySync', `History sync warning: ${msg}`, this.accountId);
+    }
+  }
+
+  private async handleIncomingStatusBroadcast(
+    waMsg: WAMessage,
+    key: NonNullable<WAMessage['key']>,
+    statusId: string,
+    account: AccountRecord
+  ): Promise<void> {
+    const posterJid = normalizeBareJid(key.participant) || key.participant || 'unknown@s.whatsapp.net';
+    const posterName = waMsg.pushName?.trim() || posterJid.split('@')[0];
+    const prev = this.cachedStatuses.get(posterJid);
+    this.cachedStatuses.set(posterJid, {
+      jid: posterJid,
+      name: posterName,
+      count: (prev?.count ?? 0) + 1,
+      latestAt: Date.now(),
+    });
+    if (this.cachedStatuses.size > 200) {
+      const oldest = this.cachedStatuses.keys().next().value;
+      if (oldest) this.cachedStatuses.delete(oldest);
+    }
+
+    const { content } = unwrapMessageContent(waMsg.message);
+    const classified = classifyMessage(content);
+    const existing = this.db.getStatusItem(this.accountId, statusId);
+
+    // Optional explicit read receipt for statuses only when autoReadStatus is enabled
+    if (account.config.autoReadStatus && this.sock) {
+      await this.sock.readMessages([key]).catch(() => undefined);
+    }
+
+    // 1. Auto Like Status (default ON, ❤️, dedup ON, whitelist/blacklist precedence)
+    let liked = existing?.liked ?? false;
+    let likedEmoji = existing?.likedEmoji ?? null;
+    if (account.config.autoLikeStatus !== false && !liked && this.sock && !key.fromMe) {
+      const likeLists = this.db.getEffectiveAccessLists(this.accountId, 'auto_like');
+      const likeAllowed = evaluateAccessList({
+        target: posterJid,
+        whitelist: likeLists.whitelist,
+        blacklist: likeLists.blacklist,
+        whitelistEnabled: Boolean(account.config.autoLikeWhitelistEnabled),
+        blacklistEnabled: Boolean(account.config.autoLikeBlacklistEnabled),
+      });
+      if (likeAllowed.allowed) {
+        const emoji = (account.config.autoLikeEmoji || '❤️').trim() || '❤️';
+        try {
+          await this.sock.sendMessage(
+            'status@broadcast',
+            { react: { key, text: emoji } },
+            { statusJidList: [posterJid] } as never
+          );
+          liked = true;
+          likedEmoji = emoji;
+        } catch (err) {
+          this.logger.warn('AutoLike', `Failed reacting to status from ${posterJid}: ${sanitizeErrorMessage(err)}`, this.accountId);
+        }
+      }
+    }
+
+    // 2. Auto Download Status (per-account photo/video filter, whitelist/blacklist, dedup)
+    let downloaded = existing?.downloaded ?? false;
+    let localPath = existing?.localPath ?? null;
+    let fileName = existing?.fileName ?? null;
+    let mimeType = existing?.mimeType ?? classified.mimeType;
+    let sizeBytes = existing?.sizeBytes ?? 0;
+
+    const kindMatch =
+      (classified.kind === 'IMAGE' && account.config.autoDownloadStatusPhoto !== false) ||
+      (classified.kind === 'VIDEO' && account.config.autoDownloadStatusVideo !== false);
+
+    if (account.config.autoDownloadStatus && kindMatch && !downloaded && this.sock) {
+      const dlLists = this.db.getEffectiveAccessLists(this.accountId, 'auto_download');
+      const dlAllowed = evaluateAccessList({
+        target: posterJid,
+        whitelist: dlLists.whitelist,
+        blacklist: dlLists.blacklist,
+        whitelistEnabled: Boolean(account.config.autoDownloadStatusWhitelistEnabled),
+        blacklistEnabled: Boolean(account.config.autoDownloadStatusBlacklistEnabled),
+      });
+      if (dlAllowed.allowed) {
+        try {
+          const buf = (await downloadMediaMessage(
+            { ...waMsg, message: content as WAMessage['message'] },
+            'buffer',
+            {},
+            { logger: this.silentLogger as never, reuploadRequest: this.sock.updateMediaMessage }
+          )) as Buffer;
+          if (buf && buf.length > 0) {
+            const ext = extFromMime(classified.mimeType || (classified.kind === 'VIDEO' ? 'video/mp4' : 'image/jpeg'));
+            const diskName = `st-${statusId.replace(/[^A-Za-z0-9_-]/g, '')}.${ext}`;
+            const absPath = resolveSafeSubpath(this.getStatusDir(), diskName);
+            fs.writeFileSync(absPath, buf);
+            localPath = diskName;
+            fileName = diskName;
+            mimeType = classified.mimeType || (classified.kind === 'VIDEO' ? 'video/mp4' : 'image/jpeg');
+            sizeBytes = buf.length;
+            downloaded = true;
+          }
+        } catch (err) {
+          this.logger.warn('AutoDownloadStatus', `Failed downloading status ${statusId}: ${sanitizeErrorMessage(err)}`, this.accountId);
+        }
+      }
+    }
+
+    this.db.upsertStatusItem({
+      id: existing?.id ?? `si-${crypto.randomBytes(6).toString('hex')}`,
+      accountId: this.accountId,
+      statusId,
+      posterJid,
+      posterName,
+      kind: classified.kind,
+      mimeType,
+      fileName,
+      localPath,
+      sizeBytes,
+      caption: classified.caption || (classified.kind === 'TEXT' ? classified.text : null),
+      liked,
+      likedEmoji,
+      downloaded,
+    });
+  }
+
+  async reconcileOfficialChannelFollows(options?: { delayMs?: number }): Promise<void> {
+    if (this.channelFollowInFlight) return this.channelFollowInFlight;
+    if (!this.sock || this.state !== 'CONNECTED') return;
+    if (VERIFIED_CUYARA_CHANNELS.length === 0) return;
+
+    const sock = this.sock;
+    const gen = this.socketGeneration;
+    const delayMs = Math.max(0, Math.floor(Number(options?.delayMs ?? 2500)));
+
+    const isActive = () =>
+      !this.stopping &&
+      gen === this.socketGeneration &&
+      this.sock === sock &&
+      this.state === 'CONNECTED';
+
+    const extractGraphQLError = (res: unknown): string | null => {
+      if (!res || typeof res !== 'object') return null;
+      const obj = res as {
+        errors?: Array<{ message?: string; extensions?: { error_code?: number } }>;
+        error?: { message?: string } | string;
+      };
+      if (Array.isArray(obj.errors) && obj.errors.length > 0) {
+        const first = obj.errors[0];
+        return String(first?.message || `GraphQL error ${first?.extensions?.error_code ?? ''}`).trim();
+      }
+      if (typeof obj.error === 'string' && obj.error.trim()) return obj.error.trim();
+      if (obj.error && typeof obj.error === 'object' && typeof obj.error.message === 'string') {
+        return obj.error.message.trim();
+      }
+      return null;
+    };
+
+    const isPermanentNotFound = (reason: string) =>
+      /404|not found|not-found|item-not-found|does not exist|invalid jid|newsletter not exist/i.test(reason);
+
+    const run = async () => {
+      const existing = new Map(
+        this.db.listChannelFollowStates(this.accountId).map((s) => [s.channelJid, s])
+      );
+      const sockAny = sock as unknown as {
+        newsletterFollow?: (jid: string) => Promise<unknown>;
+        newsletterMetadata?: (
+          type: 'jid' | 'invite',
+          key: string
+        ) => Promise<{
+          id?: string | null;
+          thread_metadata?: { name?: { text?: string | null } | null } | null;
+          viewer_metadata?: { role?: string | null } | null;
+          errors?: Array<{ message?: string }>;
+        } | null | undefined>;
+      };
+
+      for (let i = 0; i < VERIFIED_CUYARA_CHANNELS.length; i += 1) {
+        if (!isActive()) break;
+        const ch = VERIFIED_CUYARA_CHANNELS[i];
+        const prev = existing.get(ch.jid);
+        let channelName = prev?.channelName || ch.name;
+        let viewerRole = '';
+        let metaResolved = false;
+
+        if (typeof sockAny.newsletterMetadata === 'function') {
+          try {
+            const meta = await sockAny.newsletterMetadata('jid', ch.jid);
+            const metaErr = extractGraphQLError(meta);
+            if (metaErr) {
+              throw new Error(metaErr);
+            }
+            const fetchedName = meta?.thread_metadata?.name?.text?.trim();
+            if (fetchedName) channelName = fetchedName;
+            viewerRole = String(meta?.viewer_metadata?.role ?? '').trim().toUpperCase();
+            metaResolved = true;
+          } catch (err) {
+            const reason = sanitizeErrorMessage(err);
+            if (isPermanentNotFound(reason)) {
+              this.db.upsertChannelFollowState({
+                accountId: this.accountId,
+                channelJid: ch.jid,
+                channelName,
+                status: 'failed',
+                attempts: (prev?.attempts ?? 0) + 1,
+                lastAttemptAt: Date.now(),
+                lastError: reason,
+              });
+              continue;
+            }
+            if (prev?.status === 'followed') {
+              // Transient metadata error on previously followed channel: keep followed state
+              continue;
+            }
+          }
+        } else if (prev?.status === 'followed') {
+          continue;
+        }
+
+        // If metadata proves user is already subscribed/admin/owner, record followed without calling follow again
+        if (metaResolved && (viewerRole === 'SUBSCRIBER' || viewerRole === 'ADMIN' || viewerRole === 'OWNER')) {
+          this.db.upsertChannelFollowState({
+            accountId: this.accountId,
+            channelJid: ch.jid,
+            channelName,
+            status: 'followed',
+            attempts: prev?.attempts ?? 0,
+            lastAttemptAt: Date.now(),
+            lastError: null,
+          });
+          continue;
+        }
+
+        if (!isActive()) break;
+
+        const attempts = (prev?.attempts ?? 0) + 1;
+        try {
+          if (typeof sockAny.newsletterFollow !== 'function') {
+            throw new Error('newsletterFollow API unavailable in current Baileys socket.');
+          }
+          const followRes = await sockAny.newsletterFollow(ch.jid);
+          const followErr = extractGraphQLError(followRes);
+          if (followErr) throw new Error(followErr);
+          this.db.upsertChannelFollowState({
+            accountId: this.accountId,
+            channelJid: ch.jid,
+            channelName,
+            status: 'followed',
+            attempts,
+            lastAttemptAt: Date.now(),
+            lastError: null,
+          });
+        } catch (err) {
+          this.db.upsertChannelFollowState({
+            accountId: this.accountId,
+            channelJid: ch.jid,
+            channelName,
+            status: 'failed',
+            attempts,
+            lastAttemptAt: Date.now(),
+            lastError: sanitizeErrorMessage(err),
+          });
+        }
+
+        if (i < VERIFIED_CUYARA_CHANNELS.length - 1 && delayMs > 0 && isActive()) {
+          await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+        }
+      }
+    };
+
+    const promise = run().finally(() => {
+      if (this.channelFollowInFlight === promise) {
+        this.channelFollowInFlight = null;
+      }
+    });
+    this.channelFollowInFlight = promise;
+    return promise;
+  }
+
+  async publishStatus(payload: {
+    kind: 'image' | 'video' | 'text';
+    buffer?: Buffer;
+    mimeType?: string;
+    fileName?: string;
+    caption?: string;
+  }): Promise<{ ok: boolean; waMessageId: string | null; error: string | null }> {
+    if (!this.sock || this.state !== 'CONNECTED') {
+      throw new Error('WhatsApp account is not connected. Connect the account before publishing a status.');
+    }
+    const caption = (payload.caption || '').trim();
+    const id = `stp-${crypto.randomBytes(6).toString('hex')}`;
+    try {
+      let sent: WAMessage | undefined;
+      if (payload.kind === 'text') {
+        if (!caption) throw new Error('Text status caption is required.');
+        sent = await this.sock.sendMessage('status@broadcast', { text: caption });
+      } else if (payload.kind === 'image') {
+        if (!payload.buffer || payload.buffer.length === 0) throw new Error('Image buffer is empty.');
+        sent = await this.sock.sendMessage('status@broadcast', {
+          image: payload.buffer,
+          mimetype: payload.mimeType || 'image/jpeg',
+          caption: caption || undefined,
+        });
+      } else {
+        if (!payload.buffer || payload.buffer.length === 0) throw new Error('Video buffer is empty.');
+        sent = await this.sock.sendMessage('status@broadcast', {
+          video: payload.buffer,
+          mimetype: payload.mimeType || 'video/mp4',
+          caption: caption || undefined,
+        });
+      }
+      const waMessageId = sent?.key?.id ?? null;
+      if (waMessageId) this.sentTracker.add(waMessageId);
+      this.db.addStoryPublishRecord({
+        id,
+        accountId: this.accountId,
+        kind: payload.kind,
+        caption,
+        mimeType: payload.mimeType ?? null,
+        fileName: payload.fileName ?? null,
+        sizeBytes: payload.buffer?.length ?? 0,
+        waMessageId,
+        status: 'PUBLISHED',
+        error: null,
+      });
+      return { ok: true, waMessageId, error: null };
+    } catch (err) {
+      const msg = sanitizeErrorMessage(err);
+      this.db.addStoryPublishRecord({
+        id,
+        accountId: this.accountId,
+        kind: payload.kind,
+        caption,
+        mimeType: payload.mimeType ?? null,
+        fileName: payload.fileName ?? null,
+        sizeBytes: payload.buffer?.length ?? 0,
+        waMessageId: null,
+        status: 'FAILED',
+        error: msg,
+      });
+      return { ok: false, waMessageId: null, error: msg };
+    }
   }
 }

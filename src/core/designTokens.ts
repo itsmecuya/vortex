@@ -72,6 +72,7 @@ export const APP_IDENTITY = {
   packageId: 'wa.agent.cuya',
   versionName: '1.0.0',
   versionCode: 1,
+  developer: '@ITSME.CUYA - SURYA ALFARIZKY',
 } as const;
 
 export type NavRoute =
@@ -81,6 +82,7 @@ export type NavRoute =
   | 'connections'
   | 'inbox'
   | 'automations'
+  | 'protection'
   | 'vault'
   | 'commands'
   | 'plugins'
@@ -133,11 +135,11 @@ export const DEFAULT_BOT_CONFIG: BotRuntimeConfig = {
   mode: 'private',
   usePairingCode: true,
   stickerPack: 'WA AGENT',
-  stickerAuthor: 'WA AGENT',
+  stickerAuthor: '@ITSME.CUYA - SURYA ALFARIZKY',
   autoSaveViewOnce: true,
   antiDeleteMode: 'private',
   antiEditEnabled: true,
-  autoLikeStatus: false,
+  autoLikeStatus: true,
   autoReadStatus: false,
   antiCallEnabled: false,
   reactionCommands: true,
