@@ -10,3 +10,4 @@ export * from './studioInboxService.ts';
 export * from './whatsappRuntime.ts';
 export * from './multiAccountManager.ts';
 export * from './plugins/index.ts';
+export * from './parityCatalog.ts';

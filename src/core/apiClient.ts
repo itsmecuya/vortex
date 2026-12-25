@@ -188,6 +188,69 @@ export interface RealLogEntryDto {
   message: string;
 }
 
+export type ParityStatusDto = 'PASS' | 'PARTIAL' | 'BLOCKED' | 'NOT_RUN';
+
+export interface ParityInventoryItemDto {
+  id: number;
+  name: string;
+  category: string;
+  upstreamSource: string;
+  vortexImpl: string;
+  dependencies: string[];
+  needsLiveWhatsApp: boolean;
+  logicStatus: ParityStatusDto;
+  previewStatus: ParityStatusDto;
+  liveWaStatus: ParityStatusDto;
+  notes: string;
+}
+
+export interface ParityInventoryResponseDto {
+  total: number;
+  summary: { pass: number; partial: number; blocked: number; notRun: number };
+  items: ParityInventoryItemDto[];
+  pluginCount: number;
+  uniqueCommandCount: number;
+  binaries: {
+    ffmpeg: boolean;
+    ffprobe: boolean;
+    magick: boolean;
+    ytDlp: boolean;
+    geminiAvailable: boolean;
+  };
+  binaryPaths: {
+    ffmpeg: string | null;
+    ffprobe: string | null;
+    magick: string | null;
+    ytDlp: string | null;
+  };
+  whatsappIdentityNote: string;
+}
+
+export interface PreviewCommandResponseDto {
+  mode: 'preview_local_runtime';
+  liveWhatsAppConnected: false;
+  accountId: string;
+  handled: boolean;
+  kind: 'command' | 'message_hook';
+  command: string | null;
+  pluginId: string | null;
+  replies: string[];
+  reactions: string[];
+  media: Array<{
+    kind: 'image' | 'video' | 'audio' | 'sticker' | 'document';
+    mimeType: string;
+    sizeBytes: number;
+    fileName?: string;
+    caption?: string;
+    ptt?: boolean;
+    dataUrl: string | null;
+    truncated: boolean;
+  }>;
+  configUpdated: boolean;
+  durationMs: number;
+  error?: string;
+}
+
 // Held in memory only (never stored in localStorage)
 let sessionApiToken = '';
 
@@ -381,4 +444,22 @@ export const vortexApi = {
     const qs = accountId ? `?accountId=${encodeURIComponent(accountId)}` : '';
     return requestJson<{ ok: boolean }>(`/api/logs${qs}`, { method: 'DELETE' });
   },
+
+  parityInventory: () => requestJson<ParityInventoryResponseDto>('/api/parity/inventory'),
+
+  runPreviewCommand: (payload: {
+    commandText: string;
+    accountId?: string;
+    isGroup?: boolean;
+    isOwner?: boolean;
+    isSudo?: boolean;
+    isGroupAdmin?: boolean;
+    sampleMediaBase64?: string;
+    sampleMediaMimeType?: string;
+    sampleMediaKind?: 'IMAGE' | 'VIDEO' | 'GIF' | 'AUDIO' | 'VOICE_NOTE' | 'STICKER' | 'DOCUMENT';
+  }) =>
+    requestJson<PreviewCommandResponseDto>('/api/preview/command', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };

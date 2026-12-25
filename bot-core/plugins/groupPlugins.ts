@@ -109,7 +109,7 @@ export function createGroupPlugins(db: VortexDatabase): VortexPlugin[] {
       },
       {
         name: 'linkgroup',
-        aliases: ['gclink'],
+        aliases: ['gclink', 'link', 'invite', 'grouplink'],
         description: 'Retrieve the group invite link.',
         category: 'Group',
         permission: 'group_admin',
@@ -314,6 +314,7 @@ export function createGroupPlugins(db: VortexDatabase): VortexPlugin[] {
       },
       {
         name: 'warns',
+        aliases: ['warnings'],
         description: 'Check current warning count for a user.',
         category: 'Moderation',
         permission: 'group',

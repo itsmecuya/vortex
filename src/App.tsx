@@ -6,6 +6,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Bot,
+  ClipboardCheck,
   Film,
   Inbox,
   LayoutDashboard,
@@ -50,6 +51,7 @@ import { MediaPipelineView } from './components/MediaPipelineView';
 import { AndroidRuntimeView } from './components/AndroidRuntimeView';
 import { LogsView, type LogEntry, type LogLevel } from './components/LogsView';
 import { SettingsView } from './components/SettingsView';
+import { FeatureParityView } from './components/FeatureParityView';
 import type { VortexBackupPayload } from './utils/vortexCore';
 
 const STORAGE_KEY = 'vortex_core_prefs_v2';
@@ -396,6 +398,7 @@ export default function App() {
     { id: 'accounts', labelId: 'Multi-Akun', labelEn: 'Accounts', icon: <Users className="h-4 w-4" /> },
     { id: 'inbox', labelId: 'Studio Inbox', labelEn: 'Studio Inbox', icon: <Inbox className="h-4 w-4" /> },
     { id: 'pairing', labelId: 'Pairing & QR', labelEn: 'Pair & QR', icon: <QrCode className="h-4 w-4" /> },
+    { id: 'parity', labelId: 'Paritas 166 Fitur', labelEn: 'Parity (166)', icon: <ClipboardCheck className="h-4 w-4" /> },
     { id: 'plugins', labelId: 'Plugin & Perintah', labelEn: 'Plugins', icon: <Puzzle className="h-4 w-4" /> },
     { id: 'media', labelId: 'Media FFmpeg', labelEn: 'Media Pipeline', icon: <Film className="h-4 w-4" /> },
     { id: 'ai', labelId: 'AI Opsional', labelEn: 'Optional AI', icon: <Bot className="h-4 w-4" /> },
@@ -655,6 +658,13 @@ export default function App() {
               onSelectAccount={setSelectedAccountId}
               onRefresh={refreshBackendState}
               onNavigateAccounts={() => selectRoute('accounts')}
+            />
+          )}
+
+          {route === 'parity' && (
+            <FeatureParityView
+              language={state.language}
+              onLog={(level, msg) => appendLocalLog(level, msg)}
             />
           )}
 

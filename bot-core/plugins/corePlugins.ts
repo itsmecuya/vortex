@@ -45,7 +45,7 @@ export function createCorePlugins(): VortexPlugin[] {
       },
       {
         name: 'alive',
-        aliases: ['status', 'ping'],
+        aliases: ['status'],
         description: 'Report live runtime status and capabilities.',
         category: 'General',
         permission: 'all',

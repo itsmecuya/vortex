@@ -71,6 +71,7 @@ export type NavRoute =
   | 'accounts'
   | 'inbox'
   | 'pairing'
+  | 'parity'
   | 'ai'
   | 'plugins'
   | 'media'

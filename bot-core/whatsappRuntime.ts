@@ -910,10 +910,51 @@ export class WhatsAppAccountRuntime {
                 if (!this.sock) return null;
                 return (await this.sock.groupInviteCode(jid)) ?? null;
               },
+              revokeInviteCode: async (jid) => {
+                if (!this.sock) return null;
+                return (await this.sock.groupRevokeInvite(jid)) ?? null;
+              },
+              updateSubject: async (jid, subject) => {
+                if (!this.sock) throw new Error('Not connected.');
+                await this.sock.groupUpdateSubject(jid, subject);
+              },
+              updateDescription: async (jid, description) => {
+                if (!this.sock) throw new Error('Not connected.');
+                await this.sock.groupUpdateDescription(jid, description);
+              },
+              updatePicture: async (jid, image) => {
+                if (!this.sock) throw new Error('Not connected.');
+                await this.sock.updateProfilePicture(jid, image);
+              },
+              sendPoll: async (jid, name, values, selectableCount = 1) => {
+                if (!this.sock) throw new Error('Not connected.');
+                await this.sock.sendMessage(jid, {
+                  poll: { name, values, selectableCount },
+                });
+              },
               deleteMessage: async (jid, delKey) => {
                 if (!this.sock) return;
                 await this.sock.sendMessage(jid, { delete: delKey });
               },
+            },
+            accountOps: {
+              getProfilePicture: async (jid) => {
+                if (!this.sock) return null;
+                return (await this.sock.profilePictureUrl(jid, 'image').catch(() => null)) ?? null;
+              },
+              updateProfilePicture: async (jid, image) => {
+                if (!this.sock) throw new Error('Not connected.');
+                await this.sock.updateProfilePicture(jid, image);
+              },
+              updateProfileStatus: async (status) => {
+                if (!this.sock) throw new Error('Not connected.');
+                await this.sock.updateProfileStatus(status);
+              },
+              updateBlockStatus: async (jid, action) => {
+                if (!this.sock) throw new Error('Not connected.');
+                await this.sock.updateBlockStatus(jid, action);
+              },
+              listCachedStatuses: () => [],
             },
             updateConfig: (patch: Partial<AccountConfig>) => {
               const updated = this.db.updateAccount(this.accountId, { config: patch });

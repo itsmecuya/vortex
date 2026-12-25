@@ -221,6 +221,10 @@ export interface PluginCommandSpec {
     | 'Privacy'
     | 'Games'
     | 'Economy'
+    | 'Fun'
+    | 'Anime'
+    | 'Sports'
+    | 'Search'
     | 'Tools'
     | 'AI';
   permission: 'all' | 'group' | 'group_admin' | 'sudo' | 'owner';
@@ -284,7 +288,19 @@ export interface PluginCommandContext {
     updateParticipants: (jid: string, participants: string[], action: 'add' | 'remove' | 'promote' | 'demote') => Promise<void>;
     updateSetting: (jid: string, setting: 'announcement' | 'not_announcement') => Promise<void>;
     getInviteCode: (jid: string) => Promise<string | null>;
+    revokeInviteCode?: (jid: string) => Promise<string | null>;
+    updateSubject?: (jid: string, subject: string) => Promise<void>;
+    updateDescription?: (jid: string, description: string) => Promise<void>;
+    updatePicture?: (jid: string, image: Buffer) => Promise<void>;
+    sendPoll?: (jid: string, name: string, values: string[], selectableCount?: number) => Promise<void>;
     deleteMessage: (jid: string, key: { id: string; remoteJid: string; participant?: string; fromMe?: boolean }) => Promise<void>;
+  };
+  accountOps?: {
+    getProfilePicture?: (jid: string) => Promise<string | null>;
+    updateProfilePicture?: (jid: string, image: Buffer) => Promise<void>;
+    updateProfileStatus?: (status: string) => Promise<void>;
+    updateBlockStatus?: (jid: string, action: 'block' | 'unblock') => Promise<void>;
+    listCachedStatuses?: () => Array<{ jid: string; name: string; count: number; latestAt: number }>;
   };
   updateConfig: (patch: Partial<AccountConfig>) => AccountConfig;
   getOwnerJid: () => string | null;

@@ -31,7 +31,10 @@ export function detectPlatformCapabilities(): BotPlatformCapabilities {
   const ffmpeg = locateBinary(['ffmpeg'], process.env.FFMPEG_PATH);
   const ffprobe = locateBinary(['ffprobe'], process.env.FFPROBE_PATH);
   const magick = locateBinary(['magick', 'convert'], process.env.MAGICK_PATH);
-  const ytDlp = locateBinary(['yt-dlp'], process.env.YTDLP_PATH);
+  const localYtDlp = path.resolve(process.cwd(), 'bin', process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp');
+  const ytDlp =
+    locateBinary(['yt-dlp'], process.env.YTDLP_PATH) ??
+    (fs.existsSync(localYtDlp) ? localYtDlp : null);
   return {
     ffmpeg,
     ffprobe,

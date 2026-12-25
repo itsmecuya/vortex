@@ -7,13 +7,17 @@ import { GoogleGenAI } from '@google/genai';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import {
+  buildParityInventory,
   DEFAULT_ACCOUNT_CONFIG,
   MultiAccountManager,
+  parseCommandText,
   resolveSafeSubpath,
   sanitizeAccountId,
   sanitizeErrorMessage,
   timingSafeTokenEqual,
   type LogLevel,
+  type MessageKind,
+  type PluginCommandContext,
   type ReadReceiptPolicy,
 } from './bot-core/index.ts';
 import { ANDROID_BUNDLE_META } from './src/core/androidBundle.ts';
@@ -125,7 +129,7 @@ function detectCategory(relPath: string): string {
 async function createApp() {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '8mb' }));
 
   const manager = new MultiAccountManager(DATA_DIR);
   manager.logger.info(
@@ -172,6 +176,328 @@ async function createApp() {
       commandCount: manager.plugins.getUniqueCommands().length,
       androidProjectPresent: fs.existsSync(path.join(ANDROID_DIR, 'app', 'build.gradle.kts')),
       workflowPresent: fs.existsSync(path.join(__dirname, '.github', 'workflows', 'build-apk.yml')),
+    });
+  });
+
+  // --- 166-Feature Parity Inventory & Real Preview Command Runner ---
+
+  api.get('/parity/inventory', (_req: Request, res: Response) => {
+    const caps = manager.getCapabilities();
+    const inventory = buildParityInventory(manager.plugins, caps);
+    res.json({
+      ...inventory,
+      pluginCount: manager.plugins.getPlugins().length,
+      uniqueCommandCount: manager.plugins.getUniqueCommands().length,
+      binaries: {
+        ffmpeg: Boolean(caps.ffmpeg),
+        ffprobe: Boolean(caps.ffprobe),
+        magick: Boolean(caps.magick),
+        ytDlp: Boolean(caps.ytDlp),
+        geminiAvailable: caps.geminiAvailable,
+      },
+      binaryPaths: {
+        ffmpeg: caps.ffmpeg,
+        ffprobe: caps.ffprobe,
+        magick: caps.magick,
+        ytDlp: caps.ytDlp,
+      },
+      whatsappIdentityNote:
+        'WhatsApp delivers view-once messages reliably to Android-identity linked devices, while pairing-code flows may reject Android identity. QR linking is the recommended path for full view-once parity.',
+    });
+  });
+
+  api.post('/preview/command', async (req: Request, res: Response) => {
+    const previewSchema = z.object({
+      commandText: z.string().trim().min(1).max(2000),
+      accountId: z.string().max(48).optional(),
+      isGroup: z.boolean().optional(),
+      isOwner: z.boolean().optional(),
+      isSudo: z.boolean().optional(),
+      isGroupAdmin: z.boolean().optional(),
+      sampleMediaBase64: z.string().max(7_000_000).optional(),
+      sampleMediaMimeType: z.string().max(120).optional(),
+      sampleMediaKind: z.enum(['IMAGE', 'VIDEO', 'GIF', 'AUDIO', 'VOICE_NOTE', 'STICKER', 'DOCUMENT']).optional(),
+    });
+    const parsedBody = previewSchema.safeParse(req.body);
+    if (!parsedBody.success) {
+      res.status(400).json({ error: parsedBody.error.issues[0]?.message ?? 'Invalid preview command payload.' });
+      return;
+    }
+
+    const {
+      commandText,
+      accountId: requestedAccountId,
+      isGroup = true,
+      isOwner = true,
+      isSudo = true,
+      isGroupAdmin = true,
+      sampleMediaBase64,
+      sampleMediaMimeType,
+      sampleMediaKind,
+    } = parsedBody.data;
+
+    let account = null;
+    if (requestedAccountId) {
+      try {
+        const cleanId = sanitizeAccountId(requestedAccountId);
+        account = manager.db.getAccount(cleanId);
+      } catch {
+        res.status(400).json({ error: 'Invalid account ID.' });
+        return;
+      }
+      if (!account) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+    } else {
+      const sandboxId = 'preview-sandbox';
+      account = manager.db.getAccount(sandboxId);
+      if (!account) {
+        account = manager.createAccount({
+          id: sandboxId,
+          label: 'Preview Sandbox (Local)',
+          config: {
+            botName: 'Vortex',
+            ownerName: 'Preview Owner',
+            ownerNumber: '628000000000',
+            mode: 'public',
+            reactionCommands: false,
+            antiCallEnabled: false,
+            autoReadStatus: false,
+            readReceiptPolicy: 'never',
+          },
+        });
+      }
+    }
+
+    const parsed = parseCommandText(commandText, account.config.prefix);
+    const replies: string[] = [];
+    const reactions: string[] = [];
+    const mediaOutputs: Array<{
+      kind: 'image' | 'video' | 'audio' | 'sticker' | 'document';
+      mimeType: string;
+      sizeBytes: number;
+      fileName?: string;
+      caption?: string;
+      ptt?: boolean;
+      dataUrl: string | null;
+      truncated: boolean;
+    }> = [];
+    let configUpdated = false;
+    const chatId = isGroup ? 'preview-group@g.us' : '628000000000@s.whatsapp.net';
+    const senderJid = isOwner ? '628000000000@s.whatsapp.net' : '628111111111@s.whatsapp.net';
+    const startedAt = Date.now();
+
+    const liveWaRequiredError = (feature: string) =>
+      new Error(`"${feature}" requires a live paired WhatsApp socket (not connected in Preview Command Runner).`);
+
+    let sampleBuffer: Buffer | null = null;
+    if (sampleMediaBase64) {
+      const stripped = sampleMediaBase64.includes(',')
+        ? sampleMediaBase64.slice(sampleMediaBase64.indexOf(',') + 1)
+        : sampleMediaBase64;
+      sampleBuffer = Buffer.from(stripped, 'base64');
+      if (sampleBuffer.length > 5 * 1024 * 1024) {
+        res.status(400).json({ error: 'Sample media exceeds 5 MB limit for Preview Runner.' });
+        return;
+      }
+    }
+
+    if (!parsed) {
+      const hookStopped = await manager.plugins.runMessageHooks(
+        {
+          accountId: account.id,
+          config: account.config,
+          chatId,
+          senderJid,
+          senderDigits: isOwner ? '628000000000' : '628111111111',
+          senderName: isOwner ? 'Preview Owner' : 'Preview User',
+          isGroup,
+          isOwner,
+          isSudo,
+          isFromMe: false,
+          messageId: `prev-${Date.now()}`,
+          text: commandText,
+          kind: 'TEXT',
+          reply: async (text) => {
+            replies.push(text);
+          },
+          deleteMessage: async () => {
+            replies.push('[Preview Hook] Would delete this message on live WhatsApp.');
+          },
+        },
+        account.pluginStates
+      );
+      res.json({
+        mode: 'preview_local_runtime',
+        liveWhatsAppConnected: false,
+        accountId: account.id,
+        handled: hookStopped,
+        kind: 'message_hook',
+        command: null,
+        pluginId: null,
+        replies,
+        reactions,
+        media: mediaOutputs,
+        configUpdated,
+        durationMs: Date.now() - startedAt,
+        error: hookStopped
+          ? undefined
+          : `No command prefix "${account.config.prefix}" detected and no passive hook triggered.`,
+      });
+      return;
+    }
+
+    const caps = {
+      ...manager.getCapabilities(),
+      geminiAvailable: Boolean(account.hasCustomGeminiKey || process.env.GEMINI_API_KEY?.trim()),
+    };
+    const geminiApiKey = manager.db.getAccountGeminiKey(account.id) ?? (process.env.GEMINI_API_KEY?.trim() || null);
+
+    let liveConfig = { ...account.config };
+    const ctx: PluginCommandContext = {
+      accountId: account.id,
+      config: liveConfig,
+      command: parsed.command,
+      prefix: parsed.prefix,
+      args: parsed.args,
+      rawArgs: parsed.rawArgs,
+      text: commandText,
+      chatId,
+      senderJid,
+      senderDigits: isOwner ? '628000000000' : '628111111111',
+      senderName: isOwner ? 'Preview Owner' : 'Preview User',
+      isGroup,
+      isOwner,
+      isSudo,
+      isFromMe: isOwner,
+      isGroupAdmin,
+      isBotGroupAdmin: false,
+      messageId: `prev-${Date.now()}`,
+      quoted: sampleBuffer
+        ? {
+            waMessageId: `prev-quoted-${Date.now()}`,
+            senderJid,
+            text: '',
+            kind: (sampleMediaKind ?? 'IMAGE') as MessageKind,
+          }
+        : null,
+      capabilities: caps,
+      geminiApiKey,
+      reply: async (text) => {
+        replies.push(text);
+      },
+      sendMedia: async (payload) => {
+        const maxInline = 2 * 1024 * 1024;
+        const truncated = payload.buffer.length > maxInline;
+        mediaOutputs.push({
+          kind: payload.kind,
+          mimeType: payload.mimeType,
+          sizeBytes: payload.buffer.length,
+          fileName: payload.fileName,
+          caption: payload.caption,
+          ptt: payload.ptt,
+          dataUrl: truncated
+            ? null
+            : `data:${payload.mimeType};base64,${payload.buffer.toString('base64')}`,
+          truncated,
+        });
+      },
+      react: async (emoji) => {
+        reactions.push(emoji);
+      },
+      downloadMedia: async () => {
+        if (!sampleBuffer) return null;
+        return {
+          buffer: sampleBuffer,
+          mimeType: sampleMediaMimeType || 'image/png',
+          kind: (sampleMediaKind ?? 'IMAGE') as MessageKind,
+        };
+      },
+      groupOps: {
+        getMetadata: async () => null,
+        updateParticipants: async () => {
+          throw liveWaRequiredError('group participants update');
+        },
+        updateSetting: async () => {
+          throw liveWaRequiredError('group settings update');
+        },
+        getInviteCode: async () => {
+          throw liveWaRequiredError('group invite link');
+        },
+        revokeInviteCode: async () => {
+          throw liveWaRequiredError('group invite link revoke');
+        },
+        updateSubject: async () => {
+          throw liveWaRequiredError('group name update');
+        },
+        updateDescription: async () => {
+          throw liveWaRequiredError('group description update');
+        },
+        updatePicture: async () => {
+          throw liveWaRequiredError('group picture update');
+        },
+        sendPoll: async () => {
+          throw liveWaRequiredError('native WhatsApp poll');
+        },
+        deleteMessage: async () => {
+          throw liveWaRequiredError('message deletion');
+        },
+      },
+      accountOps: {
+        getProfilePicture: async () => {
+          throw liveWaRequiredError('profile picture lookup');
+        },
+        updateProfilePicture: async () => {
+          throw liveWaRequiredError('profile picture update');
+        },
+        updateProfileStatus: async () => {
+          throw liveWaRequiredError('profile bio update');
+        },
+        updateBlockStatus: async () => {
+          throw liveWaRequiredError('block/unblock contact');
+        },
+        listCachedStatuses: () => [],
+      },
+      updateConfig: (patch) => {
+        const updated = manager.updateAccount(account.id, { config: patch });
+        if (updated) {
+          liveConfig = { ...updated.config };
+          ctx.config = liveConfig;
+          configUpdated = true;
+          return updated.config;
+        }
+        return liveConfig;
+      },
+      getOwnerJid: () => null,
+      getUptimeSeconds: () => Math.floor(process.uptime()),
+      getPluginSummaries: () =>
+        manager.plugins.getPlugins().map((p) => ({
+          id: p.id,
+          name: p.name,
+          enabled: manager.plugins.isPluginEnabled(p.id, account.pluginStates),
+          commands: p.commands.map((c) => c.name),
+        })),
+    };
+
+    const result = await manager.plugins.dispatch(parsed.command, ctx, account.pluginStates);
+
+    res.json({
+      mode: 'preview_local_runtime',
+      liveWhatsAppConnected: false,
+      accountId: account.id,
+      handled: result.handled,
+      kind: 'command',
+      command: `${parsed.prefix}${parsed.command}`,
+      pluginId: result.pluginId ?? null,
+      replies,
+      reactions,
+      media: mediaOutputs,
+      configUpdated,
+      durationMs: Date.now() - startedAt,
+      error: result.handled
+        ? result.error
+        : `Unknown or disabled command "${parsed.prefix}${parsed.command}".`,
     });
   });
 

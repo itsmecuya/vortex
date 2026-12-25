@@ -358,11 +358,18 @@ export function createMediaPlugins(media: MediaEngine): VortexPlugin[] {
                 return;
               }
             }
-            await execFileAsync(
-              ctx.capabilities.ytDlp,
-              ['-x', '--audio-format', 'mp3', '--max-filesize', `${ctx.config.maxMb}M`, '-o', outTpl, target],
-              { timeout: 90_000 }
-            );
+            const ytdlpArgs = [
+              '-x',
+              '--audio-format',
+              'mp3',
+              '--max-filesize',
+              `${ctx.config.maxMb}M`,
+              ...(ctx.capabilities.ffmpeg ? ['--ffmpeg-location', ctx.capabilities.ffmpeg] : []),
+              '-o',
+              outTpl,
+              target,
+            ];
+            await execFileAsync(ctx.capabilities.ytDlp, ytdlpArgs, { timeout: 90_000 });
             const file = fs.readdirSync(outDir)[0];
             if (!file) throw new Error('yt-dlp did not produce an output file.');
             const buffer = fs.readFileSync(path.join(outDir, file));

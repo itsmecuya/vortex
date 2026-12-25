@@ -5,6 +5,9 @@ import { createCorePlugins } from './corePlugins.ts';
 import { createGroupPlugins } from './groupPlugins.ts';
 import { createMediaPlugins } from './mediaPlugins.ts';
 import { createUtilityPlugins } from './utilityPlugins.ts';
+import { createToolsExpandedPlugins } from './toolsExpanded.ts';
+import { createGroupExpandedPlugins } from './groupExpanded.ts';
+import { createFunAndGamesExpandedPlugins } from './funAndGamesExpanded.ts';
 
 export function buildAllVortexPlugins(deps: {
   db: VortexDatabase;
@@ -15,5 +18,8 @@ export function buildAllVortexPlugins(deps: {
     ...createGroupPlugins(deps.db),
     ...createMediaPlugins(deps.media),
     ...createUtilityPlugins(deps.db),
+    ...createToolsExpandedPlugins(deps.db),
+    ...createGroupExpandedPlugins(deps.db),
+    ...createFunAndGamesExpandedPlugins(deps.db),
   ];
 }
