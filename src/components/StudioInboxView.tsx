@@ -184,7 +184,7 @@ export function StudioInboxView({
       {/* Privacy & Read-Receipt Governance Strip */}
       <GlassCard className="px-4 py-3 flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div className="flex items-start gap-2.5 text-xs text-[var(--md-on-surface-variant)]">
-          <Lock className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+          <Lock className="h-4 w-4 text-[var(--lg-success-text)] shrink-0 mt-0.5" />
           <div>
             <span className="font-semibold text-[var(--md-on-surface)]">
               {isId ? 'Read Receipt Governance:' : 'Read Receipt Governance:'}{' '}
@@ -217,19 +217,19 @@ export function StudioInboxView({
       </GlassCard>
 
       {error && (
-        <div className="px-4 py-2.5 rounded-xl bg-rose-500/10 border border-rose-500/20 text-xs text-rose-700 dark:text-rose-300 flex items-center gap-2">
+        <div className="px-4 py-2.5 rounded-xl bg-[color-mix(in_srgb,var(--lg-error)_10%,transparent)] border border-[color-mix(in_srgb,var(--lg-error)_24%,transparent)] text-xs text-[var(--lg-error-text)] flex items-center gap-2">
           <ShieldAlert className="h-4 w-4 shrink-0" />
           <span>{error}</span>
         </div>
       )}
       {notice && (
-        <div className="px-4 py-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-xs text-emerald-700 dark:text-emerald-300">
+        <div className="px-4 py-2.5 rounded-xl bg-[color-mix(in_srgb,var(--lg-success)_10%,transparent)] border border-[color-mix(in_srgb,var(--lg-success)_24%,transparent)] text-xs text-[var(--lg-success-text)]">
           {notice}
         </div>
       )}
 
       {/* Split Pane Real Inbox */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-[540px]">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-0 lg:min-h-[540px]">
         {/* Left Conversation List */}
         <GlassCard className="lg:col-span-4 flex flex-col overflow-hidden">
           <div className="p-3 border-b border-[var(--md-outline-variant)] space-y-2.5">
@@ -262,7 +262,7 @@ export function StudioInboxView({
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto divide-y divide-[var(--md-outline-variant)]">
+          <div className="flex-1 overflow-y-auto max-h-[300px] lg:max-h-none divide-y divide-[var(--md-outline-variant)]">
             {chats.length === 0 ? (
               <div className="p-8 text-center text-xs text-[var(--md-on-surface-muted)]">
                 {isId
@@ -306,7 +306,7 @@ export function StudioInboxView({
                         </span>
                       )}
                       {chat.pendingReceiptCount > 0 && (
-                        <span className="text-amber-600 dark:text-amber-400">
+                        <span className="text-[var(--lg-warning-text)]">
                           {chat.pendingReceiptCount} unacked
                         </span>
                       )}
@@ -369,7 +369,7 @@ export function StudioInboxView({
                     <button
                       type="button"
                       onClick={handleDeleteChat}
-                      className="h-8 px-3 rounded-xl bg-rose-600 text-white text-xs font-semibold cursor-pointer"
+                      className="h-8 px-3 rounded-xl bg-[var(--lg-error)] text-white text-xs font-semibold cursor-pointer"
                     >
                       {isId ? 'Hapus Lokal' : 'Confirm Delete'}
                     </button>
@@ -377,7 +377,7 @@ export function StudioInboxView({
                     <button
                       type="button"
                       onClick={() => setConfirmDelete(true)}
-                      className="h-8 px-2.5 rounded-xl border border-[var(--md-outline-variant)] text-rose-600 cursor-pointer"
+                      className="h-8 px-2.5 rounded-xl border border-[var(--md-outline-variant)] text-[var(--lg-error-text)] cursor-pointer"
                       aria-label={isId ? 'Hapus riwayat chat lokal' : 'Delete local chat history'}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -454,7 +454,17 @@ export function StudioInboxView({
                       <div className="flex flex-wrap items-center gap-2 text-[10px] opacity-75 pt-0.5">
                         <span>{formatClock(m.timestampMs)}</span>
                         {m.isViewOnce && <span className="font-semibold">VIEW-ONCE</span>}
-                        {m.isDeleted && <span className="font-semibold text-rose-300">DELETED</span>}
+                        {m.isDeleted && (
+                          <span
+                            className={`font-semibold ${
+                              m.fromMe
+                                ? 'px-1.5 py-0.5 rounded bg-[var(--md-on-primary)]/15 text-[var(--md-on-primary)]'
+                                : 'text-[var(--lg-error-text)]'
+                            }`}
+                          >
+                            DELETED
+                          </span>
+                        )}
                         {!m.fromMe && (
                           <>
                             <span title={`Saved locally at ${formatClock(m.persistedAt)}`} className="inline-flex items-center gap-0.5">
@@ -468,7 +478,7 @@ export function StudioInboxView({
                               </span>
                             )}
                             {m.receiptSentAt ? (
-                              <span title={`Receipt sent to WhatsApp at ${formatClock(m.receiptSentAt)}`} className="inline-flex items-center gap-0.5 text-sky-500">
+                              <span title={`Receipt sent to WhatsApp at ${formatClock(m.receiptSentAt)}`} className="inline-flex items-center gap-0.5 text-[var(--md-primary)]">
                                 <CheckCheck className="h-3 w-3" />
                                 receipt sent
                               </span>

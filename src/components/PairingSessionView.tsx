@@ -129,13 +129,13 @@ export function PairingSessionView({
       </div>
 
       {error && (
-        <div className="px-4 py-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-xs text-rose-700 dark:text-rose-300 flex items-center gap-2">
+        <div className="px-4 py-3 rounded-xl bg-[color-mix(in_srgb,var(--lg-error)_10%,transparent)] border border-[color-mix(in_srgb,var(--lg-error)_24%,transparent)] text-xs text-[var(--lg-error-text)] flex items-center gap-2">
           <ShieldAlert className="h-4 w-4 shrink-0" />
           <span>{error}</span>
         </div>
       )}
       {notice && (
-        <div className="px-4 py-3 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-xs text-emerald-700 dark:text-emerald-300">
+        <div className="px-4 py-3 rounded-xl bg-[color-mix(in_srgb,var(--lg-success)_10%,transparent)] border border-[color-mix(in_srgb,var(--lg-success)_24%,transparent)] text-xs text-[var(--lg-success-text)]">
           {notice}
         </div>
       )}
@@ -151,7 +151,7 @@ export function PairingSessionView({
                 </p>
                 <p className="text-lg font-bold font-mono text-[var(--md-on-surface)]">{rt.state}</p>
                 {rt.connectedJid && (
-                  <p className="text-xs font-mono text-emerald-600 dark:text-emerald-400">
+                  <p className="text-xs font-mono text-[var(--lg-success-text)]">
                     {rt.connectedJid}
                   </p>
                 )}
@@ -216,7 +216,7 @@ export function PairingSessionView({
             </div>
 
             {rt.lastError && (
-              <p className="text-xs text-rose-600 dark:text-rose-400">{rt.lastError}</p>
+              <p className="text-xs text-[var(--lg-error-text)]">{rt.lastError}</p>
             )}
 
             <form onSubmit={handleRequestPairingCode} className="pt-4 border-t border-[var(--md-outline-variant)] space-y-3">

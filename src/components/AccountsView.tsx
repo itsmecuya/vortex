@@ -32,16 +32,16 @@ interface AccountsViewProps {
 }
 
 const STATE_BADGE: Record<string, string> = {
-  CONNECTED: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
-  AWAITING_QR: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
-  AWAITING_PAIRING_CODE: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
-  INITIALIZING: 'bg-sky-500/15 text-sky-700 dark:text-sky-300',
-  CONNECTING: 'bg-sky-500/15 text-sky-700 dark:text-sky-300',
-  RECONNECTING: 'bg-orange-500/15 text-orange-700 dark:text-orange-300',
-  CRASH_LOCKED: 'bg-rose-500/15 text-rose-700 dark:text-rose-300',
-  LOGGED_OUT: 'bg-rose-500/15 text-rose-700 dark:text-rose-300',
-  DISCONNECTED: 'bg-slate-500/15 text-slate-700 dark:text-slate-300',
-  STOPPED: 'bg-slate-500/15 text-slate-600 dark:text-slate-300',
+  CONNECTED: 'bg-[color-mix(in_srgb,var(--lg-success)_14%,transparent)] text-[var(--lg-success-text)]',
+  AWAITING_QR: 'bg-[color-mix(in_srgb,var(--lg-warning)_14%,transparent)] text-[var(--lg-warning-text)]',
+  AWAITING_PAIRING_CODE: 'bg-[color-mix(in_srgb,var(--lg-warning)_14%,transparent)] text-[var(--lg-warning-text)]',
+  INITIALIZING: 'bg-[var(--md-secondary-container)] text-[var(--md-primary)]',
+  CONNECTING: 'bg-[var(--md-secondary-container)] text-[var(--md-primary)]',
+  RECONNECTING: 'bg-[color-mix(in_srgb,var(--lg-warning)_14%,transparent)] text-[var(--lg-warning-text)]',
+  CRASH_LOCKED: 'bg-[color-mix(in_srgb,var(--lg-error)_14%,transparent)] text-[var(--lg-error-text)]',
+  LOGGED_OUT: 'bg-[color-mix(in_srgb,var(--lg-error)_14%,transparent)] text-[var(--lg-error-text)]',
+  DISCONNECTED: 'bg-[var(--md-surface-container)] text-[var(--md-on-surface-variant)]',
+  STOPPED: 'bg-[var(--md-surface-container)] text-[var(--md-on-surface-muted)]',
 };
 
 export function AccountsView({
@@ -133,7 +133,7 @@ export function AccountsView({
         </GlassCard>
 
         <GlassCard className="p-5 flex items-start gap-3">
-          <div className="p-2.5 rounded-xl bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+          <div className="p-2.5 rounded-xl bg-[color-mix(in_srgb,var(--lg-success)_14%,transparent)] text-[var(--lg-success-text)]">
             <ShieldCheck className="h-5 w-5" />
           </div>
           <div>
@@ -170,10 +170,10 @@ export function AccountsView({
         </form>
 
         {error && (
-          <p className="mt-3 text-xs text-rose-600 dark:text-rose-400">{error}</p>
+          <p className="mt-3 text-xs text-[var(--lg-error-text)]">{error}</p>
         )}
         {notice && (
-          <p className="mt-3 text-xs text-emerald-600 dark:text-emerald-400">{notice}</p>
+          <p className="mt-3 text-xs text-[var(--lg-success-text)]">{notice}</p>
         )}
       </GlassCard>
 
@@ -227,7 +227,7 @@ export function AccountsView({
                       {acc.mediaUsage.count} media ({Math.round(acc.mediaUsage.totalBytes / 1024)} KB)
                     </p>
                     {rt.lastError && (
-                      <p className="text-xs text-rose-600 dark:text-rose-400">{rt.lastError}</p>
+                      <p className="text-xs text-[var(--lg-error-text)]">{rt.lastError}</p>
                     )}
                   </div>
 
@@ -241,7 +241,7 @@ export function AccountsView({
                             vortexApi.startAccount(acc.id, rt.crashLoopLocked).then(() => undefined)
                           )
                         }
-                        className="h-9 px-3.5 rounded-xl bg-emerald-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                        className="h-9 px-3.5 rounded-xl bg-[color-mix(in_srgb,var(--lg-success)_14%,transparent)] text-[var(--lg-success-text)] border border-[color-mix(in_srgb,var(--lg-success)_32%,transparent)] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
                       >
                         <Play className="h-3.5 w-3.5" />
                         <span>{isId ? 'Mulai' : 'Start'}</span>
@@ -253,7 +253,7 @@ export function AccountsView({
                         onClick={() =>
                           runAction(acc.id, () => vortexApi.stopAccount(acc.id).then(() => undefined))
                         }
-                        className="h-9 px-3.5 rounded-xl bg-amber-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                        className="h-9 px-3.5 rounded-xl bg-[color-mix(in_srgb,var(--lg-warning)_14%,transparent)] text-[var(--lg-warning-text)] border border-[color-mix(in_srgb,var(--lg-warning)_32%,transparent)] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
                       >
                         <Square className="h-3.5 w-3.5" />
                         <span>{isId ? 'Hentikan' : 'Stop'}</span>
@@ -305,7 +305,7 @@ export function AccountsView({
                         )
                       }
                       title={isId ? 'Logout & hapus kredensial lokal' : 'Logout & clear local auth'}
-                      className="h-9 px-3 rounded-xl border border-[var(--md-outline-variant)] text-xs text-[var(--md-on-surface-variant)] hover:text-rose-600 inline-flex items-center gap-1 cursor-pointer"
+                      className="h-9 px-3 rounded-xl border border-[var(--md-outline-variant)] text-xs text-[var(--md-on-surface-variant)] hover:text-[var(--lg-error-text)] inline-flex items-center gap-1 cursor-pointer"
                     >
                       <LogOut className="h-3.5 w-3.5" />
                     </button>
@@ -320,7 +320,7 @@ export function AccountsView({
                             setConfirmDeleteId(null);
                           })
                         }
-                        className="h-9 px-3 rounded-xl bg-rose-600 text-white text-xs font-semibold cursor-pointer"
+                        className="h-9 px-3 rounded-xl bg-[var(--lg-error)] text-white text-xs font-semibold cursor-pointer"
                       >
                         {isId ? 'Konfirmasi Hapus' : 'Confirm Delete'}
                       </button>
@@ -329,7 +329,7 @@ export function AccountsView({
                         type="button"
                         onClick={() => setConfirmDeleteId(acc.id)}
                         title={isId ? 'Hapus akun & data lokal' : 'Delete account & local data'}
-                        className="h-9 px-3 rounded-xl border border-[var(--md-outline-variant)] text-xs text-rose-600 inline-flex items-center cursor-pointer"
+                        className="h-9 px-3 rounded-xl border border-[var(--md-outline-variant)] text-xs text-[var(--lg-error-text)] inline-flex items-center cursor-pointer"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -386,7 +386,7 @@ export function AccountsView({
                         {isId ? 'Gemini API Key Opsional (Terenkripsi)' : 'Optional Gemini API Key (Encrypted)'}
                       </span>
                       {acc.hasCustomGeminiKey && (
-                        <span className="text-emerald-600 dark:text-emerald-400">· {isId ? 'Tersimpan' : 'Stored'}</span>
+                        <span className="text-[var(--lg-success-text)]">· {isId ? 'Tersimpan' : 'Stored'}</span>
                       )}
                     </label>
                     <div className="flex gap-2">

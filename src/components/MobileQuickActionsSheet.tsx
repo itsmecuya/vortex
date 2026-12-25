@@ -6,6 +6,7 @@ import {
   QrCode,
   ScrollText,
   Settings,
+  ShieldCheck,
   Sun,
   Vault,
   Workflow,
@@ -44,13 +45,19 @@ export const MobileQuickActionsSheet: React.FC<MobileQuickActionsSheetProps> = (
   if (!open) return null;
   const isId = language === 'id';
 
-  const quickRoutes: Array<{ route: NavRoute; label: string; icon: React.ReactNode }> = [
+  const quickRoutes: Array<{ route: NavRoute; label: string; icon: React.ReactNode; wide?: boolean }> = [
     { route: 'accounts', label: isId ? 'Bot & Akun' : 'Bots & Accounts', icon: <Bot className="h-4 w-4" /> },
     { route: 'pairing', label: isId ? 'Pairing QR' : 'Pair Device', icon: <QrCode className="h-4 w-4" /> },
     { route: 'inbox', label: 'Studio Inbox', icon: <Inbox className="h-4 w-4" /> },
     { route: 'automations', label: isId ? 'Otomasi' : 'Automations', icon: <Workflow className="h-4 w-4" /> },
     { route: 'vault', label: 'Vault', icon: <Vault className="h-4 w-4" /> },
     { route: 'logs', label: isId ? 'Log Runtime' : 'Runtime Logs', icon: <ScrollText className="h-4 w-4" /> },
+    {
+      route: 'protection',
+      label: isId ? 'Automation Center' : 'Automation Center',
+      icon: <ShieldCheck className="h-4 w-4" />,
+      wide: true,
+    },
   ];
 
   return (
@@ -90,7 +97,9 @@ export const MobileQuickActionsSheet: React.FC<MobileQuickActionsSheetProps> = (
                 onNavigate(item.route);
                 onClose();
               }}
-              className="flex flex-col items-center gap-1.5 rounded-2xl border border-[var(--md-outline-variant)] bg-[var(--md-surface-container-low)] p-3 text-xs font-medium text-[var(--md-on-surface)] hover:bg-[var(--md-secondary-container)] cursor-pointer"
+              className={`flex items-center justify-center rounded-2xl border border-[var(--md-outline-variant)] bg-[var(--md-surface-container-low)] p-3 text-xs font-medium text-[var(--md-on-surface)] hover:bg-[var(--md-secondary-container)] cursor-pointer ${
+                item.wide ? 'col-span-3 flex-row gap-2 py-2.5' : 'flex-col gap-1.5'
+              }`}
             >
               <span className="text-[var(--md-primary)]">{item.icon}</span>
               <span className="truncate max-w-full">{item.label}</span>

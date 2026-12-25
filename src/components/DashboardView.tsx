@@ -208,7 +208,7 @@ export function DashboardView({
                   setFeedback(null);
                   onSelectAccount(e.target.value);
                 }}
-                className="h-9 px-3 rounded-xl bg-[var(--md-surface-container-low)] border border-[var(--lg-glass-border-strong)] text-sm text-[var(--md-on-surface)] max-w-[240px]"
+                className="h-9 px-3 rounded-xl bg-[var(--md-surface-container-low)] border border-[var(--lg-glass-border-strong)] text-sm text-[var(--md-on-surface)] w-full sm:max-w-[240px]"
               >
                 {accounts.map((acc) => (
                   <option key={acc.id} value={acc.id}>

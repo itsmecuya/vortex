@@ -132,13 +132,13 @@ export interface StatusPillProps {
 export function StatusPill({ tone = 'neutral', children, className = '' }: StatusPillProps) {
   const toneCls =
     tone === 'success'
-      ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/25'
+      ? 'bg-[color-mix(in_srgb,var(--lg-success)_12%,transparent)] text-[var(--lg-success-text)] border-[color-mix(in_srgb,var(--lg-success)_28%,transparent)]'
       : tone === 'warning'
-        ? 'bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/25'
+        ? 'bg-[color-mix(in_srgb,var(--lg-warning)_12%,transparent)] text-[var(--lg-warning-text)] border-[color-mix(in_srgb,var(--lg-warning)_28%,transparent)]'
         : tone === 'error'
-          ? 'bg-rose-500/12 text-rose-700 dark:text-rose-300 border-rose-500/25'
+          ? 'bg-[color-mix(in_srgb,var(--lg-error)_12%,transparent)] text-[var(--lg-error-text)] border-[color-mix(in_srgb,var(--lg-error)_28%,transparent)]'
           : tone === 'info'
-            ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300 border-sky-500/25'
+            ? 'bg-[var(--md-secondary-container)] text-[var(--md-primary)] border-[var(--md-outline)]'
             : 'bg-[var(--md-surface-container)] text-[var(--md-on-surface-variant)] border-[var(--lg-glass-border-strong)]';
 
   return (

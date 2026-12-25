@@ -535,8 +535,8 @@ export default function App() {
           </div>
           <p className="text-sm text-[var(--md-on-surface-muted)]">
             {isId
-              ? 'Server ini mengaktifkan VORTEX_API_TOKEN. Masukkan token sesi (hanya disimpan di memori).'
-              : 'This server requires VORTEX_API_TOKEN. Enter your token (held in memory only).'}
+              ? 'Server ini mengaktifkan API Access Token. Masukkan token sesi (hanya disimpan di memori).'
+              : 'This server requires an API Access Token. Enter your token (held in memory only).'}
           </p>
           <form
             onSubmit={(e) => {
@@ -550,7 +550,7 @@ export default function App() {
               type="password"
               value={tokenInput}
               onChange={(e) => setTokenInput(e.target.value)}
-              placeholder="VORTEX_API_TOKEN"
+              placeholder="API Access Token"
               className="w-full h-11 px-4 rounded-xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-sm text-[var(--md-on-surface)]"
             />
             <button
