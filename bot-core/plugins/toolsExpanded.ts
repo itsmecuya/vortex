@@ -313,9 +313,16 @@ export function createToolsExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
                 resolved.mediaKeyField &&
                 ctx.relayMediaCopy
               ) {
-                await ctx.relayMediaCopy(target, resolved.mediaKeyField, resolved.rawMediaNode);
-                await ctx.reply('Saved media copy to owner DM.');
-                return;
+                try {
+                  await ctx.relayMediaCopy(target, resolved.mediaKeyField, resolved.rawMediaNode);
+                  await ctx.reply('Saved media copy to owner DM.');
+                  return;
+                } catch (relayErr) {
+                  const statusLabel = resolved.status ? ` [${resolved.status}]` : '';
+                  const reason = relayErr instanceof Error ? relayErr.message : 'relay copy failed';
+                  await ctx.reply(`Cannot save that ${resolved.type}${statusLabel}: ${reason} No media was saved.`);
+                  return;
+                }
               }
               if (resolved.status === 'PAYLOAD_EXPIRED' || resolved.status === 'DOWNLOAD_FAILED' || resolved.status === 'PAYLOAD_UNAVAILABLE') {
                 const detail = resolved.statusError ?? 'Media bytes could not be recovered.';

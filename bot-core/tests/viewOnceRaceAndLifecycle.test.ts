@@ -530,3 +530,177 @@ test('V09: readReceiptPolicy defaults to never and Studio Inbox viewing never se
     env.cleanup();
   }
 });
+
+test('V10: autoSaveViewOnce=true with expired/failed download calls downloader exactly once (no double pre-download)', async () => {
+  const env = createTempEnv('v10');
+  try {
+    env.db.createAccount({ id: 'acc-once', label: 'ONCE' });
+    env.db.updateAccount('acc-once', { config: { autoSaveViewOnce: true } });
+    const fake = makeFakeSocket();
+    let calls = 0;
+
+    const rt = new WhatsAppAccountRuntime({
+      accountId: 'acc-once',
+      db: env.db,
+      logger: env.logger,
+      plugins: env.plugins,
+      media: env.media,
+      mediaDownloader: async () => {
+        calls += 1;
+        throw new Error('HTTP 410 Gone (expired)');
+      },
+    });
+    rt.attachSocketForTesting(fake.sock, '628111000111:1@s.whatsapp.net');
+
+    await rt.handleMessagesUpsert({
+      type: 'notify',
+      messages: [makeViewOnceImageMsg('VO-FAIL-ONCE', '628999000111@s.whatsapp.net')],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(calls, 1, 'Failed autoSaveViewOnce must not trigger a second pre-download call');
+    assert.equal(rt.getViewOnceStatus('VO-FAIL-ONCE')?.status, 'PAYLOAD_EXPIRED');
+    assert.equal(rt.voCache.has('VO-FAIL-ONCE'), false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('V11: logoutAndClearAuth during in-flight View-Once download blocks late write back to voCache/status', async () => {
+  const env = createTempEnv('v11');
+  try {
+    env.db.createAccount({ id: 'acc-race-logout', label: 'RL' });
+    env.db.updateAccount('acc-race-logout', { config: { autoSaveViewOnce: false } });
+    const fake = makeFakeSocket();
+    let releaseDownload!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseDownload = resolve;
+    });
+
+    const rt = new WhatsAppAccountRuntime({
+      accountId: 'acc-race-logout',
+      db: env.db,
+      logger: env.logger,
+      plugins: env.plugins,
+      media: env.media,
+      mediaDownloader: async () => {
+        await gate;
+        return Buffer.from('STALE_LOGGED_OUT_BYTES');
+      },
+    });
+    rt.attachSocketForTesting(fake.sock, '628111000111:1@s.whatsapp.net');
+
+    await rt.handleMessagesUpsert({
+      type: 'notify',
+      messages: [makeViewOnceImageMsg('VO-LATE-LOGOUT', '628999000111@s.whatsapp.net')],
+    });
+    assert.equal(rt.getViewOnceStatus('VO-LATE-LOGOUT')?.status, 'DOWNLOAD_IN_PROGRESS');
+
+    await rt.logoutAndClearAuth();
+    releaseDownload();
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(rt.voCache.size(), 0, 'Late post-logout download must NOT repopulate voCache');
+    assert.equal(rt.getViewOnceStatus('VO-LATE-LOGOUT'), null, 'Late post-logout download must NOT repopulate viewOnceStates');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('V12: ViewOnceCache prevents filename collisions (AB:1 vs AB/1) and repairs deleted disk files', async () => {
+  const env = createTempEnv('v12');
+  try {
+    env.db.createAccount({ id: 'acc-col', label: 'COL' });
+    const rt = new WhatsAppAccountRuntime({
+      accountId: 'acc-col',
+      db: env.db,
+      logger: env.logger,
+      plugins: env.plugins,
+      media: env.media,
+    });
+    const bytesA = Buffer.from('MEDIA_FOR_COLON_ID');
+    const bytesB = Buffer.from('MEDIA_FOR_SLASH_ID');
+
+    await rt.voCache.save({
+      id: 'AB:1',
+      type: 'image',
+      kind: 'IMAGE',
+      mediaKeyField: 'imageMessage',
+      mimeType: 'image/jpeg',
+      buffer: bytesA,
+    });
+    await rt.voCache.save({
+      id: 'AB/1',
+      type: 'image',
+      kind: 'IMAGE',
+      mediaKeyField: 'imageMessage',
+      mimeType: 'image/jpeg',
+      buffer: bytesB,
+    });
+
+    assert.deepEqual(await rt.voCache.read('AB:1'), bytesA);
+    assert.deepEqual(await rt.voCache.read('AB/1'), bytesB);
+
+    // Delete underlying file externally and verify save() repairs it
+    const entry = rt.voCache.get('AB:1');
+    assert.ok(entry);
+    fs.rmSync(entry!.file, { force: true });
+    assert.equal(rt.voCache.has('AB:1'), false);
+
+    const bytesRepaired = Buffer.from('MEDIA_REPAIRED');
+    const saved = await rt.voCache.save({
+      id: 'AB:1',
+      type: 'image',
+      kind: 'IMAGE',
+      mediaKeyField: 'imageMessage',
+      mimeType: 'image/jpeg',
+      buffer: bytesRepaired,
+    });
+    assert.equal(saved, true);
+    assert.deepEqual(await rt.voCache.read('AB:1'), bytesRepaired);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('V13: stop() preserves database messages and auth directory on disk', async () => {
+  const env = createTempEnv('v13');
+  try {
+    env.db.createAccount({ id: 'acc-keep', label: 'KEEP' });
+    const fake = makeFakeSocket();
+    const authDir = path.join(env.dir, 'accounts', 'acc-keep', 'auth');
+    fs.mkdirSync(authDir, { recursive: true });
+    const credsPath = path.join(authDir, 'creds.json');
+    fs.writeFileSync(credsPath, JSON.stringify({ registered: true }), 'utf8');
+
+    const rt = new WhatsAppAccountRuntime({
+      accountId: 'acc-keep',
+      db: env.db,
+      logger: env.logger,
+      plugins: env.plugins,
+      media: env.media,
+    });
+    rt.attachSocketForTesting(fake.sock, '628111000111:1@s.whatsapp.net');
+    await rt.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        {
+          key: { remoteJid: '628999000888@s.whatsapp.net', id: 'KEEP-MSG-1', fromMe: false },
+          pushName: 'Carol',
+          messageTimestamp: Math.floor(Date.now() / 1000),
+          message: { conversation: 'Persist across stop' },
+        } as unknown as WAMessage,
+      ],
+    });
+
+    await rt.stop();
+
+    assert.equal(fs.existsSync(credsPath), true, 'stop() must preserve WhatsApp auth session files');
+    const msgs = env.db.listMessages('acc-keep', '628999000888@s.whatsapp.net', { limit: 10 }).items;
+    assert.equal(msgs.length, 1, 'stop() must preserve stored SQLite messages');
+    assert.equal(msgs[0].text, 'Persist across stop');
+  } finally {
+    env.cleanup();
+  }
+});
+

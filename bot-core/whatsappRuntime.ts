@@ -515,6 +515,7 @@ export class WhatsAppAccountRuntime {
   private lastConnectedAt: number | null = null;
   private startInFlight: Promise<void> | null = null;
   private socketGeneration = 0;
+  private cacheGeneration = 0;
 
   private messagesReceived = 0;
   private messagesSent = 0;
@@ -1010,6 +1011,7 @@ export class WhatsAppAccountRuntime {
   async stop(): Promise<void> {
     this.stopping = true;
     this.socketGeneration += 1;
+    this.startInFlight = null;
     this.clearAllTimers();
     const sock = this.sock;
     this.sock = null;
@@ -1042,6 +1044,7 @@ export class WhatsAppAccountRuntime {
     const oldSock = this.sock;
     this.sock = null;
     this.socketGeneration += 1;
+    this.startInFlight = null;
     this.cleanupSocket(oldSock);
     await this.start({ resetCrashLock: true });
   }
@@ -1107,6 +1110,8 @@ export class WhatsAppAccountRuntime {
   async logoutAndClearAuth(): Promise<void> {
     this.stopping = true;
     this.socketGeneration += 1;
+    this.cacheGeneration += 1;
+    this.startInFlight = null;
     this.clearAllTimers();
     const sock = this.sock;
     this.sock = null;
@@ -1546,13 +1551,14 @@ export class WhatsAppAccountRuntime {
         try {
           const msgId = `msg-${crypto.randomBytes(10).toString('hex')}`;
           const shouldSaveToInbox = Boolean(classified.mimeType && (!isViewOnce || account.config.autoSaveViewOnce));
-          let preDownloadedViewOnce = false;
+          let attemptedViewOnceDownload = false;
 
           if (isViewOnce && !fromMe && classified.mimeType && classified.kind !== 'STICKER' && shouldSaveToInbox) {
             // Single coordinated download shared with any concurrent .vv/.retrieve/.save/reaction-save
+            attemptedViewOnceDownload = true;
+            const cacheGen = this.cacheGeneration;
             const voBuf = await this.downloadAndCacheViewOnce(waMsg, waMessageId, content, classified, account.config.maxMb);
-            if (voBuf && voBuf.length > 0) {
-              preDownloadedViewOnce = true;
+            if (voBuf && voBuf.length > 0 && !this.stopping && cacheGen === this.cacheGeneration) {
               const mediaId = `med-${crypto.randomBytes(8).toString('hex')}`;
               const ext = extFromMime(classified.mimeType);
               const safeName = sanitizeFileName(classified.fileName ?? `${mediaId}.${ext}`, `${mediaId}.${ext}`);
@@ -1598,9 +1604,9 @@ export class WhatsAppAccountRuntime {
             }
           }
 
-          // Pre-download incoming view-once media even when autoSaveViewOnce is off (registered in viewOnceInFlight BEFORE releasing readiness latch)
+          // Pre-download incoming view-once media even when autoSaveViewOnce is off (skip if already attempted above so failures don't double-download)
           if (
-            !preDownloadedViewOnce &&
+            !attemptedViewOnceDownload &&
             isViewOnce &&
             !fromMe &&
             payload.type === 'notify' &&
@@ -2425,11 +2431,13 @@ export class WhatsAppAccountRuntime {
     }
 
     // Synchronously register the task promise BEFORE any await so concurrent commands never race past it.
+    const cacheGen = this.cacheGeneration;
     let task!: Promise<Buffer | null>;
     task = (async (): Promise<Buffer | null> => {
       try {
         if (hasCachedEntry) {
           const existing = await this.voCache.read(waMessageId);
+          if (cacheGen !== this.cacheGeneration) return null;
           if (existing && existing.length > 0) {
             this.setViewOnceStatus(waMessageId, 'DOWNLOAD_SUCCESS', { error: null, source: 'vocache' });
             return existing;
@@ -2470,6 +2478,9 @@ export class WhatsAppAccountRuntime {
               { logger: this.silentLogger as never, reuploadRequest: this.sock!.updateMediaMessage }
             )) as Buffer);
 
+        // If account logged out & cleared cache while downloading, never repopulate stale bytes/state.
+        if (cacheGen !== this.cacheGeneration) return null;
+
         if (!buf || buf.length === 0) {
           this.setViewOnceStatus(waMessageId, 'DOWNLOAD_FAILED', {
             error: 'Downloader returned an empty media buffer.',
@@ -2495,6 +2506,7 @@ export class WhatsAppAccountRuntime {
             ptt: Boolean(mediaObj.ptt),
             buffer: buf,
           });
+          if (cacheGen !== this.cacheGeneration) return null;
           if (saved) {
             this.logger.media('ViewOnceCache', `Cached view-once ${classified.kind} (${waMessageId}).`, this.accountId);
           }
@@ -2503,6 +2515,7 @@ export class WhatsAppAccountRuntime {
         this.setViewOnceStatus(waMessageId, 'DOWNLOAD_SUCCESS', { error: null, source: 'vocache' });
         return buf;
       } catch (err) {
+        if (cacheGen !== this.cacheGeneration) return null;
         const classifiedErr = this.classifyDownloadError(err);
         this.setViewOnceStatus(waMessageId, classifiedErr.status, { error: classifiedErr.reason });
         this.logger.warn(

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { MessageKind } from './types.ts';
@@ -122,11 +123,14 @@ export class ViewOnceCache {
     if (!meta.id || !meta.buffer || meta.buffer.length === 0 || meta.buffer.length > MAX_BYTES) {
       return false;
     }
-    if (this.entries.has(meta.id)) return false;
+    if (this.has(meta.id)) return false;
 
-    const safeFile = `${meta.id.replace(/[^\w-]/g, '_')}.bin`;
+    const hash = crypto.createHash('sha256').update(meta.id).digest('hex').slice(0, 8);
+    const safeFile = `${meta.id.replace(/[^\w-]/g, '_')}_${hash}.bin`;
     const filePath = resolveSafeSubpath(this.dir, safeFile);
-    await fs.promises.writeFile(filePath, meta.buffer);
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    await fs.promises.writeFile(tmpPath, meta.buffer);
+    await fs.promises.rename(tmpPath, filePath);
 
     this.entries.set(meta.id, {
       id: meta.id,
