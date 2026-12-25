@@ -6,6 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { BotPlatformCapabilities } from './types.ts';
 import { resolveSafeSubpath } from './security.ts';
+import { extractSoundStickerAudio, MAX_SOUND_SECONDS, type ExtractedSoundStickerAudio } from './soundSticker.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -157,23 +158,64 @@ export class MediaEngine {
       ? `scale=512:512:force_original_aspect_ratio=increase,crop=512:512${opts.isAnimated ? `,fps=${fps}` : ''}`
       : `scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:-1:-1:color=0x00000000${opts.isAnimated ? `,fps=${fps}` : ''}`;
 
+    if (opts.isAnimated) {
+      // Step down fps/quality/duration so WhatsApp accepts the animated WebP (<= ~950 KB).
+      const MAX_ANIMATED_BYTES = 950 * 1024;
+      const tries = [
+        { fps: Math.min(15, fps), q: Math.min(60, quality), t: Math.min(8, maxDur) },
+        { fps: 12, q: 40, t: 7 },
+        { fps: 10, q: 25, t: 6 },
+      ];
+      let rawWebp: Buffer = Buffer.alloc(0);
+      for (const step of tries) {
+        const stepFilter = opts.cropSquare
+          ? `fps=${step.fps},crop=min(iw\\,ih):min(iw\\,ih),scale=512:512`
+          : `fps=${step.fps},scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
+        rawWebp = await this.withTempFiles(opts.inputExt, input, 'webp', async (inPath, outPath) => {
+          const args = [
+            '-y',
+            '-t',
+            String(step.t),
+            '-i',
+            inPath,
+            '-an',
+            '-vf',
+            stepFilter,
+            '-loop',
+            '0',
+            '-lossless',
+            '0',
+            '-vcodec',
+            'libwebp',
+            '-q:v',
+            String(step.q),
+            '-compression_level',
+            '6',
+            outPath,
+          ];
+          await execFileAsync(caps.ffmpeg!, args, { timeout: 120_000, maxBuffer: 10 * 1024 * 1024 });
+          return fs.readFileSync(outPath);
+        });
+        if (rawWebp.length <= MAX_ANIMATED_BYTES) break;
+      }
+      return this.injectStickerExif(rawWebp, opts.packName, opts.authorName);
+    }
+
     const rawWebp = await this.withTempFiles(opts.inputExt, input, 'webp', async (inPath, outPath) => {
       const args = [
         '-y',
-        ...(opts.isAnimated ? ['-t', String(maxDur)] : []),
         '-i',
         inPath,
         '-vf',
         filter,
-        '-an',
-        '-loop',
+        '-frames:v',
+        '1',
+        '-lossless',
         '0',
         '-vcodec',
         'libwebp',
         '-q:v',
         String(quality),
-        '-compression_level',
-        '4',
         outPath,
       ];
       await execFileAsync(caps.ffmpeg!, args, { timeout: 45_000, maxBuffer: 10 * 1024 * 1024 });
@@ -181,6 +223,16 @@ export class MediaEngine {
     });
 
     return this.injectStickerExif(rawWebp, opts.packName, opts.authorName);
+  }
+
+  async extractAudioForSoundSticker(
+    input: Buffer,
+    inputExt: string,
+    maxSeconds = MAX_SOUND_SECONDS
+  ): Promise<ExtractedSoundStickerAudio | null> {
+    const caps = this.getCapabilities();
+    if (!caps.ffmpeg) throw new Error('FFmpeg binary not found on this runtime.');
+    return extractSoundStickerAudio(caps.ffmpeg, input, inputExt, maxSeconds);
   }
 
   async extractAudioMp3(input: Buffer, inputExt: string, bitrateKbps = 128): Promise<Buffer> {

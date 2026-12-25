@@ -160,6 +160,16 @@ function createHarness(tmpDir: string) {
           toJid: payload.toJid,
         });
       },
+      sendSoundSticker: async (payload) => {
+        mediaOut.push({
+          kind: 'sticker',
+          mimeType: 'image/webp',
+          buffer: payload.sticker,
+          ptt: Boolean(payload.audio?.length && payload.waveform?.length === 32),
+          fileName: `sound-sticker-f134-${payload.seconds ?? 0}s`,
+          toJid: payload.toJid,
+        });
+      },
       react: async (emoji) => {
         reactions.push(emoji);
       },
@@ -979,7 +989,11 @@ describe('Vortex 166-Feature Evidence-Based Parity Suite', () => {
       'thesportsdb.com/api/v1/json/3/lookuptable': () => new Response(JSON.stringify({ table: [{ intRank: '1', strTeam: 'Arsenal', intPoints: '50' }] }), { status: 200 }),
       'thesportsdb.com/api/v1/json/3/eventsnextleague': () => new Response(JSON.stringify({ events: [{ dateEvent: '2026-12-30', strEvent: 'Team A vs Team B' }] }), { status: 200 }),
       'image.pollinations.ai': () => new Response(new Uint8Array(syntheticPng), { status: 200, headers: { 'Content-Type': 'image/jpeg' } }),
-      'api.lyrics.ovh': () => new Response(JSON.stringify({ lyrics: 'Sample lyric line.' }), { status: 200 }),
+      'lrclib.net': () =>
+        new Response(
+          JSON.stringify([{ trackName: 'Song', artistName: 'Artist', plainLyrics: 'Sample lyric line.' }]),
+          { status: 200 }
+        ),
       'translate.google.com/translate_tts': () => new Response(new Uint8Array(syntheticWav), { status: 200, headers: { 'Content-Type': 'audio/mpeg' } }),
     });
 
@@ -1056,10 +1070,11 @@ describe('Vortex 166-Feature Evidence-Based Parity Suite', () => {
     const sa = await harness.runCmd('.s+a', {
       mediaPayload: { buffer: syntheticMp4, mimeType: 'video/mp4', kind: 'VIDEO' },
     });
-    assert.equal(sa.media.length, 2);
+    assert.equal(sa.media.length, 1);
     assert.equal(sa.media[0].mimeType, 'image/webp');
-    assert.equal(sa.media[1].ptt, true);
-    record('.s+a', 'PASS', 'T07:s+a', 'Real FFmpeg MP4->animated WebP sticker + paired Opus PTT voice note');
+    assert.equal(sa.media[0].ptt, true);
+    assert.match(String(sa.media[0].fileName), /sound-sticker-f134-/);
+    record('.s+a', 'PASS', 'T07:s+a', 'Native single-message field-134 sound sticker (animated WebP + 48kHz Opus + 32-bar waveform)');
 
     const toimg = await harness.runCmd('.toimg', {
       mediaPayload: { buffer: stk.media[0].buffer, mimeType: 'image/webp', kind: 'STICKER' },

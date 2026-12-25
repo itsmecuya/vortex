@@ -41,6 +41,7 @@ export function createUtilityPlugins(db: VortexDatabase): VortexPlugin[] {
     commands: [
       {
         name: 'antidelete',
+        aliases: ['antidel'],
         description: 'Set anti-delete recovery destination.',
         usage: '.antidelete off | private | chat',
         category: 'Privacy',
@@ -87,18 +88,75 @@ export function createUtilityPlugins(db: VortexDatabase): VortexPlugin[] {
   const viewOnce: VortexPlugin = {
     id: 'viewonce',
     name: 'View-Once Saver',
-    description: 'Unwrap quoted view-once media and forward to chat or owner DM.',
+    description: 'Recover view-once media via persistent vocache, msgcache original, or relay copy fallback.',
     category: 'Privacy',
     enabledByDefault: true,
     commands: [
       {
         name: 'vv',
-        aliases: ['viewonce', 'reveal'],
+        aliases: ['viewonce', 'reveal', 'retrieve'],
         description: 'Reveal a quoted view-once message (add "me" to send privately to owner DM).',
         usage: '.vv [me]',
         category: 'Privacy',
         permission: 'sudo',
         handler: async (ctx) => {
+          const toOwner = ctx.args[0]?.toLowerCase() === 'me';
+          const target = toOwner ? (ctx.getOwnerJid()?.replace(/:\d+/, '') ?? ctx.chatId) : ctx.chatId;
+
+          // Preferred upstream-parity path: vocache -> msgcache original -> stripped quote -> relayMessage fallback
+          if (ctx.resolveViewOnceMedia) {
+            const resolved = await ctx.resolveViewOnceMedia(ctx.quoted?.waMessageId);
+            if (resolved) {
+              if (resolved.buffer && resolved.buffer.length > 0) {
+                const sendKind =
+                  resolved.type === 'video'
+                    ? 'video'
+                    : resolved.type === 'audio'
+                      ? 'audio'
+                      : resolved.type === 'document'
+                        ? 'document'
+                        : resolved.type === 'sticker'
+                          ? 'sticker'
+                          : 'image';
+                await ctx.sendMedia({
+                  kind: sendKind,
+                  buffer: resolved.buffer,
+                  mimeType: resolved.mimeType,
+                  caption: resolved.caption ?? undefined,
+                  fileName: resolved.fileName ?? undefined,
+                  ptt: resolved.ptt,
+                  toJid: target,
+                });
+                if (toOwner && target !== ctx.chatId) {
+                  await ctx.reply('Saved to your DM.');
+                }
+                return;
+              }
+
+              // Fallback: server-side relay copy without viewOnce flag (no download needed)
+              if (resolved.rawMediaNode && resolved.mediaKeyField && ctx.relayMediaCopy) {
+                try {
+                  await ctx.relayMediaCopy(target, resolved.mediaKeyField, resolved.rawMediaNode);
+                  if (toOwner && target !== ctx.chatId) {
+                    await ctx.reply('Saved to your DM.');
+                  }
+                  return;
+                } catch (relayErr) {
+                  const reason = relayErr instanceof Error ? relayErr.message : 'relay copy failed';
+                  await ctx.reply(
+                    `Could not save that ${resolved.type}: ${reason} (WhatsApp may have already deleted the file, view-once media expires quickly)`
+                  );
+                  return;
+                }
+              }
+
+              await ctx.reply(
+                `Could not save that ${resolved.type}: no cached bytes or downloadable media key available (the bot must be online and linked when the view-once arrives).`
+              );
+              return;
+            }
+          }
+
           let downloaded: { buffer: Buffer; mimeType: string; kind: string } | null = null;
           try {
             downloaded = await ctx.downloadMedia('quoted');
@@ -128,30 +186,32 @@ export function createUtilityPlugins(db: VortexDatabase): VortexPlugin[] {
             return;
           }
 
-          if (!['IMAGE', 'VIDEO', 'GIF', 'AUDIO', 'VOICE_NOTE'].includes(downloaded.kind)) {
+          if (!['IMAGE', 'VIDEO', 'GIF', 'AUDIO', 'VOICE_NOTE', 'DOCUMENT', 'STICKER'].includes(downloaded.kind)) {
             await ctx.reply(
-              `Unsupported view-once media type (${downloaded.kind}). ${ctx.prefix}vv supports photos, videos, GIFs, audio, and voice notes.`
+              `Unsupported view-once media type (${downloaded.kind}). ${ctx.prefix}vv supports photos, videos, GIFs, audio, voice notes, stickers, and documents.`
             );
             return;
           }
 
-          const toOwner = ctx.args[0]?.toLowerCase() === 'me';
-          const target = toOwner ? ctx.getOwnerJid() ?? ctx.chatId : ctx.chatId;
           const sendKind =
             downloaded.kind === 'VIDEO' || downloaded.kind === 'GIF'
               ? 'video'
               : downloaded.kind === 'AUDIO' || downloaded.kind === 'VOICE_NOTE'
                 ? 'audio'
-                : 'image';
+                : downloaded.kind === 'DOCUMENT'
+                  ? 'document'
+                  : downloaded.kind === 'STICKER'
+                    ? 'sticker'
+                    : 'image';
           await ctx.sendMedia({
             kind: sendKind,
             buffer: downloaded.buffer,
             mimeType: downloaded.mimeType,
-            caption: 'Recovered view-once media',
+            ptt: downloaded.kind === 'VOICE_NOTE',
             toJid: target,
           });
           if (toOwner && target !== ctx.chatId) {
-            await ctx.reply('Sent recovered media to owner DM.');
+            await ctx.reply('Saved to your DM.');
           }
         },
       },
@@ -167,6 +227,7 @@ export function createUtilityPlugins(db: VortexDatabase): VortexPlugin[] {
     commands: [
       {
         name: 'setcmd',
+        aliases: ['scmd'],
         description: 'Bind a replied sticker to execute a command.',
         usage: 'Reply to sticker with .setcmd <command>',
         category: 'Sticker',
@@ -200,6 +261,7 @@ export function createUtilityPlugins(db: VortexDatabase): VortexPlugin[] {
       },
       {
         name: 'listcmd',
+        aliases: ['lcmd'],
         description: 'List all sticker-to-command bindings for this account.',
         category: 'Sticker',
         permission: 'sudo',
@@ -216,6 +278,7 @@ export function createUtilityPlugins(db: VortexDatabase): VortexPlugin[] {
       },
       {
         name: 'delcmd',
+        aliases: ['dcmd'],
         description: 'Remove a sticker binding by hash prefix.',
         category: 'Sticker',
         permission: 'sudo',
@@ -425,7 +488,7 @@ export function createUtilityPlugins(db: VortexDatabase): VortexPlugin[] {
       },
       {
         name: 'lb',
-        aliases: ['leaderboard'],
+        aliases: ['leaderboard', 'top'],
         description: 'Show top balances for this account.',
         category: 'Economy',
         permission: 'all',

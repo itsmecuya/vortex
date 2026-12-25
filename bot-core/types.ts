@@ -307,6 +307,27 @@ export interface PluginCommandContext {
   getOwnerJid: () => string | null;
   getUptimeSeconds: () => number;
   getPluginSummaries: () => Array<{ id: string; name: string; enabled: boolean; commands: string[] }>;
+  resolveViewOnceMedia?: (stanzaId?: string) => Promise<{
+    id: string;
+    buffer: Buffer | null;
+    type: 'image' | 'video' | 'audio' | 'document' | 'sticker';
+    kind: MessageKind;
+    mimeType: string;
+    caption: string | null;
+    fileName: string | null;
+    ptt: boolean;
+    source: 'vocache' | 'msgcache' | 'quoted';
+    rawMediaNode?: Record<string, unknown>;
+    mediaKeyField?: string;
+  } | null>;
+  relayMediaCopy?: (jid: string, mediaKeyField: string, rawMediaNode: Record<string, unknown>) => Promise<void>;
+  sendSoundSticker?: (payload: {
+    sticker: Buffer;
+    audio: Buffer;
+    seconds?: number;
+    waveform?: Buffer | null;
+    toJid?: string;
+  }) => Promise<void>;
 }
 
 export interface VortexPlugin {

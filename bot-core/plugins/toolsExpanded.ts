@@ -281,6 +281,39 @@ export function createToolsExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
             await ctx.reply('Owner JID is not configured yet.');
             return;
           }
+          if (ctx.resolveViewOnceMedia) {
+            const resolved = await ctx.resolveViewOnceMedia(ctx.quoted?.waMessageId);
+            if (resolved) {
+              if (resolved.buffer && resolved.buffer.length > 0) {
+                const sendKind =
+                  resolved.type === 'video'
+                    ? 'video'
+                    : resolved.type === 'audio'
+                      ? 'audio'
+                      : resolved.type === 'document'
+                        ? 'document'
+                        : resolved.type === 'sticker'
+                          ? 'sticker'
+                          : 'image';
+                await ctx.sendMedia({
+                  kind: sendKind,
+                  buffer: resolved.buffer,
+                  mimeType: resolved.mimeType,
+                  caption: resolved.caption ?? (ctx.quoted?.text || 'Saved message'),
+                  fileName: resolved.fileName ?? undefined,
+                  ptt: resolved.ptt,
+                  toJid: target,
+                });
+                await ctx.reply('Saved media copy to owner DM.');
+                return;
+              }
+              if (resolved.rawMediaNode && resolved.mediaKeyField && ctx.relayMediaCopy) {
+                await ctx.relayMediaCopy(target, resolved.mediaKeyField, resolved.rawMediaNode);
+                await ctx.reply('Saved media copy to owner DM.');
+                return;
+              }
+            }
+          }
           let media = null;
           try {
             media = await ctx.downloadMedia('quoted');

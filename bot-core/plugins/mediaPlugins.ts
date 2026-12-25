@@ -1,16 +1,24 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import type { VortexPlugin } from '../types.ts';
 import type { VortexDatabase } from '../database.ts';
 import type { MediaEngine } from '../mediaEngine.ts';
+import {
+  SongCache,
+  downloadDirectLinkAudio,
+  fetchLyricsLrclib,
+  fetchSongWithFallback,
+  fmtTime,
+  fmtViews,
+  formatNowPlayingCard,
+  runYtDlpWithFallback,
+  searchYouTubeTracks,
+} from '../musicEngine.ts';
+import { MAX_SOUND_SECONDS } from '../soundSticker.ts';
 import { validateExternalHttpUrl } from '../security.ts';
 import { withDecryptedCookiesFile } from './cookiesHelper.ts';
-import { buildYtDlpBaseArgs, classifyYtDlpError } from './ytdlpHelper.ts';
-
-const execFileAsync = promisify(execFile);
+import { classifyYtDlpError } from './ytdlpHelper.ts';
 
 function extFromMime(mimeType: string): string {
   const lower = mimeType.toLowerCase();
@@ -26,6 +34,8 @@ function extFromMime(mimeType: string): string {
 }
 
 export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): VortexPlugin[] {
+  const songCache = new SongCache(path.join(db?.dataDir ?? os.tmpdir(), 'songcache'));
+  const maxSongMinutes = Number(process.env.MAX_SONG_MINUTES || 15);
   const sticker: VortexPlugin = {
     id: 'sticker',
     name: 'Stickers & WebP EXIF',
@@ -83,8 +93,8 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
       },
       {
         name: 's+a',
-        aliases: ['stickersound'],
-        description: 'Create an animated sticker plus paired Opus voice note from a short video.',
+        aliases: ['stickersound', 'soundsticker'],
+        description: 'Create a native animated WhatsApp sound sticker (protobuf field 134) from a short video.',
         usage: 'Reply to video with .s+a',
         category: 'Sticker',
         permission: 'all',
@@ -109,7 +119,7 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
           }
           if (downloaded.kind !== 'VIDEO' && downloaded.kind !== 'GIF') {
             await ctx.reply(
-              `Unsupported media type (${downloaded.kind}). ${ctx.prefix}s+a requires a short video or GIF to create both an animated WebP sticker and a paired Opus voice note.`
+              `Unsupported media type (${downloaded.kind}). ${ctx.prefix}s+a requires a short video or GIF to create a sound sticker.`
             );
             return;
           }
@@ -119,9 +129,9 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
             webp = await media.toStickerWebP(downloaded.buffer, {
               inputExt: ext,
               isAnimated: true,
-              fps: 12,
-              maxDurationSec: 12,
-              quality: 68,
+              fps: 15,
+              maxDurationSec: MAX_SOUND_SECONDS,
+              quality: 60,
               packName: ctx.config.stickerPack,
               authorName: ctx.config.stickerAuthor,
             });
@@ -135,32 +145,48 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
             await ctx.reply('Stage [sticker_webp] failed: generated WebP buffer is empty.');
             return;
           }
-          await ctx.sendMedia({ kind: 'sticker', buffer: webp, mimeType: 'image/webp' });
+
+          let extracted: Awaited<ReturnType<MediaEngine['extractAudioForSoundSticker']>> = null;
           try {
-            const ogg = await media.toVoiceNoteOpus(downloaded.buffer, ext);
-            if (!ogg || ogg.length === 0) {
-              await ctx.reply('Animated sticker sent, but stage [audio_opus] produced an empty buffer.');
-              return;
-            }
-            await ctx.sendMedia({
-              kind: 'audio',
-              buffer: ogg,
-              mimeType: 'audio/ogg; codecs=opus',
-              ptt: true,
-            });
+            extracted = await media.extractAudioForSoundSticker(downloaded.buffer, ext, MAX_SOUND_SECONDS);
           } catch (err) {
             const msg = err instanceof Error ? err.message : 'unknown FFmpeg error';
-            const noAudio = /does not contain any stream|output file #0 does not contain/i.test(msg);
-            await ctx.reply(
-              noAudio
-                ? 'Animated sticker sent (source video has no audio track to extract).'
-                : `Animated sticker sent, but stage [audio_opus] failed: ${msg.slice(0, 180)}`
-            );
+            await ctx.sendMedia({ kind: 'sticker', buffer: webp, mimeType: 'image/webp' });
+            await ctx.reply(`Stage [audio_opus] failed: ${msg.slice(0, 180)} — sent as a normal sticker.`);
+            return;
           }
+
+          if (!extracted) {
+            await ctx.sendMedia({ kind: 'sticker', buffer: webp, mimeType: 'image/webp' });
+            await ctx.reply('That video has no audio, sending it as a normal sticker.');
+            return;
+          }
+
+          if (ctx.sendSoundSticker) {
+            await ctx.sendSoundSticker({
+              sticker: webp,
+              audio: extracted.audio,
+              seconds: extracted.seconds,
+              waveform: extracted.waveform,
+            });
+            return;
+          }
+
+          // Honest non-socket (Preview) behavior: do NOT send two separate messages and claim sound sticker parity.
+          await ctx.reply(
+            [
+              'Sound sticker encoded locally (Preview mode — no live WhatsApp socket).',
+              `• Animated WebP: ${webp.length} bytes`,
+              `• Embedded Opus (48kHz mono): ${extracted.audio.length} bytes (${extracted.seconds}s)`,
+              `• Waveform bars: ${extracted.waveform?.length ?? 0}`,
+              'Single-message protobuf field-134 delivery requires a live paired WhatsApp socket.',
+            ].join('\n')
+          );
         },
       },
       {
         name: 'toimg',
+        aliases: ['photo'],
         description: 'Convert a WebP sticker back to a PNG image.',
         category: 'Sticker',
         permission: 'all',
@@ -183,6 +209,7 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
       },
       {
         name: 'tovideo',
+        aliases: ['togif', 'mp4'],
         description: 'Convert an animated sticker or GIF into MP4 video.',
         category: 'Sticker',
         permission: 'all',
@@ -209,6 +236,7 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
       },
       {
         name: 'take',
+        aliases: ['steal', 'wm'],
         description: 'Rewrite sticker pack & author EXIF metadata.',
         usage: '.take Pack Name|Author',
         category: 'Sticker',
@@ -245,7 +273,7 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
     commands: [
       {
         name: 'tomp3',
-        aliases: ['toaudio'],
+        aliases: ['toaudio', 'extract'],
         description: 'Extract MP3 audio track from video or voice note.',
         category: 'Media',
         permission: 'all',
@@ -272,7 +300,7 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
       },
       {
         name: 'voice',
-        aliases: ['ptt'],
+        aliases: ['ptt', 'tovoice'],
         description: 'Convert audio/video into a WhatsApp Opus PTT voice note.',
         category: 'Media',
         permission: 'all',
@@ -376,8 +404,8 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
     commands: [
       {
         name: 'yts',
-        aliases: ['ytsearch'],
-        description: 'Search YouTube videos and return top 5 real results.',
+        aliases: ['ytsearch', 'search'],
+        description: 'Search YouTube videos (yt-search with yt-dlp flat-playlist fallback, up to 8 results).',
         usage: '.yts <query>',
         category: 'Music',
         permission: 'all',
@@ -386,56 +414,46 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
             await ctx.reply(`Usage: ${ctx.prefix}yts <search query>`);
             return;
           }
-          const ytsMod = (await import('yt-search')) as unknown as {
-            default?: (q: string) => Promise<{ videos: Array<{ title: string; timestamp: string; url: string; author: { name: string } }> }>;
-          };
-          const searchFn = typeof ytsMod === 'function' ? ytsMod : ytsMod.default;
-          if (!searchFn) {
-            throw new Error('yt-search loader unavailable.');
-          }
-          const res = await searchFn(ctx.rawArgs);
-          const top = (res.videos ?? []).slice(0, 5);
-          if (top.length === 0) {
+          const hits = await withDecryptedCookiesFile(db, ctx.accountId, (cookiesPath) =>
+            searchYouTubeTracks(ctx.capabilities, cookiesPath, ctx.rawArgs, 8)
+          );
+          if (hits.length === 0) {
             await ctx.reply(`No YouTube results found for "${ctx.rawArgs}".`);
             return;
           }
-          await ctx.reply(
-            top
-              .map((v, i) => `${i + 1}. *${v.title}*\n   ${v.author?.name ?? 'Channel'} · ${v.timestamp}\n   ${v.url}`)
-              .join('\n\n')
+          const lines = hits.map(
+            (v, i) =>
+              `${i + 1}. *${v.title}*\n   ${[v.author, v.seconds ? fmtTime(v.seconds) : '', v.views ? `${fmtViews(v.views)} views` : ''].filter(Boolean).join(' · ')}\n   ${v.url}`
           );
+          await ctx.reply(lines.join('\n\n'));
         },
       },
       {
         name: 'lyrics',
-        description: 'Fetch lyrics from public lyrics.ovh API.',
-        usage: '.lyrics Artist - Song',
+        aliases: ['lyric', 'ly'],
+        description: 'Fetch lyrics from lrclib.net (freeform song/artist query).',
+        usage: '.lyrics <song or artist - title>',
         category: 'Music',
         permission: 'all',
         handler: async (ctx) => {
-          const [artistRaw, titleRaw] = ctx.rawArgs.split('-').map((s) => s.trim());
-          if (!artistRaw || !titleRaw) {
-            await ctx.reply(`Usage: ${ctx.prefix}lyrics Artist - Song Title`);
+          const query = ctx.rawArgs.trim() || ctx.quoted?.text?.trim() || '';
+          if (!query) {
+            await ctx.reply(`Usage: ${ctx.prefix}lyrics <song name or artist - title>`);
             return;
           }
-          const url = `https://api.lyrics.ovh/v1/${encodeURIComponent(artistRaw)}/${encodeURIComponent(titleRaw)}`;
-          const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
-          if (!res.ok) {
-            await ctx.reply(`Lyrics not found for "${artistRaw} - ${titleRaw}" (HTTP ${res.status}).`);
+          const hit = await fetchLyricsLrclib(query, ctx.config.botName);
+          if (!hit) {
+            await ctx.reply(`No lyrics found for "${query}".`);
             return;
           }
-          const data = (await res.json()) as { lyrics?: string };
-          if (!data.lyrics?.trim()) {
-            await ctx.reply('No lyrics returned by upstream service.');
-            return;
-          }
-          await ctx.reply(`*${artistRaw} — ${titleRaw}*\n\n${data.lyrics.trim().slice(0, 3500)}`);
+          const header = `*${hit.trackName}* — ${hit.artistName}${hit.albumName ? `\n_${hit.albumName}_` : ''}`;
+          await ctx.reply(`${header}\n\n${hit.plainLyrics.slice(0, 3500)}`);
         },
       },
       {
         name: 'play',
-        aliases: ['playdoc', 'audio'],
-        description: 'Download YouTube audio via yt-dlp when available (honest fallback error otherwise).',
+        aliases: ['playdoc', 'audio', 'song', 'music', 'p', 'songdoc', 'pdoc', 'mp3', 'yta'],
+        description: 'Search/download audio via YouTube multi-client fallback, LRU cache, alternate uploads, and SoundCloud fallback.',
         usage: '.play <song or link>',
         category: 'Music',
         permission: 'all',
@@ -451,55 +469,76 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
             );
             return;
           }
-          const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vortex-yt-'));
-          const outTpl = path.join(outDir, 'track.%(ext)s');
+          const asDoc = ctx.command === 'playdoc' || ctx.command === 'songdoc' || ctx.command === 'pdoc';
+          const isDirectUrl = /^https?:\/\//i.test(ctx.rawArgs.trim());
+          if (isDirectUrl) {
+            const check = validateExternalHttpUrl(ctx.rawArgs.trim());
+            if (!check.ok) {
+              await ctx.reply(check.error);
+              return;
+            }
+          }
+
+          let songFile: string | null = null;
+          let cacheHit = false;
           try {
-            const target = ctx.rawArgs.startsWith('http') ? ctx.rawArgs : `ytsearch1:${ctx.rawArgs}`;
-            if (target.startsWith('http')) {
-              const check = validateExternalHttpUrl(target);
-              if (!check.ok) {
-                await ctx.reply(check.error);
-                return;
+            const result = await withDecryptedCookiesFile(db, ctx.accountId, async (cookiesPath) => {
+              if (isDirectUrl) {
+                return downloadDirectLinkAudio({
+                  caps: ctx.capabilities,
+                  cookiesPath,
+                  cache: songCache,
+                  url: ctx.rawArgs.trim(),
+                  maxMb: ctx.config.maxMb,
+                  maxSongMinutes,
+                });
               }
-            }
-            try {
-              await withDecryptedCookiesFile(db, ctx.accountId, async (cookiesPath) => {
-                const ytdlpArgs = [
-                  ...buildYtDlpBaseArgs(ctx.capabilities, cookiesPath),
-                  '-x',
-                  '--audio-format',
-                  'mp3',
-                  '--max-filesize',
-                  `${ctx.config.maxMb}M`,
-                  '-o',
-                  outTpl,
-                  target,
-                ];
-                await execFileAsync(ctx.capabilities.ytDlp!, ytdlpArgs, { timeout: 90_000 });
+
+              const hits = await searchYouTubeTracks(ctx.capabilities, cookiesPath, ctx.rawArgs, 8);
+              const track = hits[0] ?? null;
+              if (track) {
+                await ctx.reply(formatNowPlayingCard(track, ctx.prefix));
+              }
+              return fetchSongWithFallback({
+                caps: ctx.capabilities,
+                cookiesPath,
+                cache: songCache,
+                query: ctx.rawArgs,
+                track,
+                alternates: hits.slice(1),
+                maxMb: ctx.config.maxMb,
+                maxSongMinutes,
+                prefix: ctx.prefix,
               });
-            } catch (err) {
-              const classified = classifyYtDlpError(err, { prefix: ctx.prefix, query: ctx.rawArgs });
-              await ctx.reply(`[${classified.category}] ${classified.userMessage}`);
-              return;
-            }
-            const file = fs.readdirSync(outDir)[0];
-            if (!file) {
-              await ctx.reply('yt-dlp completed without producing an output audio file.');
-              return;
-            }
-            const buffer = fs.readFileSync(path.join(outDir, file));
+            });
+
+            songFile = result.file;
+            cacheHit = result.cacheHit;
+            const buffer = fs.readFileSync(result.file);
             if (buffer.length === 0) {
-              await ctx.reply('yt-dlp produced an empty audio file.');
+              await ctx.reply('Audio download produced an empty file.');
               return;
             }
+            const safeTitle = (result.title || 'audio').replace(/[^\w\- ]+/g, '').trim().slice(0, 80) || 'audio';
             await ctx.sendMedia({
-              kind: ctx.command === 'playdoc' ? 'document' : 'audio',
+              kind: asDoc ? 'document' : 'audio',
               buffer,
               mimeType: 'audio/mpeg',
-              fileName: file,
+              fileName: `${safeTitle}.mp3`,
+              caption: result.source === 'SoundCloud' ? `Source: SoundCloud fallback — ${result.title}` : undefined,
             });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (/failed verification|couldn't find that exact track on soundcloud/i.test(msg)) {
+              await ctx.reply(msg);
+              return;
+            }
+            const classified = classifyYtDlpError(err, { prefix: ctx.prefix, query: ctx.rawArgs });
+            await ctx.reply(`[${classified.category}] ${classified.userMessage}`);
           } finally {
-            fs.rmSync(outDir, { recursive: true, force: true });
+            if (songFile && !cacheHit && !songFile.startsWith(songCache.dir)) {
+              fs.promises.unlink(songFile).catch(() => undefined);
+            }
           }
         },
       },
@@ -509,22 +548,37 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
   const download: VortexPlugin = {
     id: 'download',
     name: 'Media Downloader',
-    description: 'SSRF-safe video/document downloader backed by yt-dlp when installed.',
+    description: 'SSRF-safe video/document downloader with multi-attempt yt-dlp fallback chain.',
     category: 'Download',
     enabledByDefault: true,
     requires: ['yt-dlp'],
     commands: [
       {
         name: 'dl',
-        aliases: ['download', 'video'],
-        description: 'Download video from a supported HTTP(S) URL via yt-dlp.',
+        aliases: [
+          'download',
+          'video',
+          'yt',
+          'ytv',
+          'tiktok',
+          'tt',
+          'ig',
+          'insta',
+          'fb',
+          'twitter',
+          'x',
+          'reddit',
+          'pin',
+          'pinterest',
+        ],
+        description: 'Download video from a supported HTTP(S) URL via yt-dlp multi-attempt fallback.',
         usage: '.dl <https://...>',
         category: 'Download',
         permission: 'all',
         requires: ['yt-dlp'],
         handler: async (ctx) => {
           if (!ctx.rawArgs) {
-            await ctx.reply(`Usage: ${ctx.prefix}dl <url>`);
+            await ctx.reply(`Usage: ${ctx.prefix}${ctx.command} <url>`);
             return;
           }
           const check = validateExternalHttpUrl(ctx.rawArgs);
@@ -542,10 +596,9 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
           try {
             try {
               await withDecryptedCookiesFile(db, ctx.accountId, async (cookiesPath) => {
-                await execFileAsync(
-                  ctx.capabilities.ytDlp!,
+                await runYtDlpWithFallback(
+                  ctx.capabilities,
                   [
-                    ...buildYtDlpBaseArgs(ctx.capabilities, cookiesPath),
                     '-f',
                     'mp4/best',
                     '--max-filesize',
@@ -554,7 +607,8 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
                     path.join(outDir, 'video.%(ext)s'),
                     check.url.toString(),
                   ],
-                  { timeout: 120_000 }
+                  cookiesPath,
+                  { rungTimeoutMs: 120_000 }
                 );
               });
             } catch (err) {

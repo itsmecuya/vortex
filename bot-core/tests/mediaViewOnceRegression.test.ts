@@ -69,10 +69,20 @@ function createRuntimeHarness(
   });
 
   const sent: SentRecord[] = [];
+  const relayed: Array<{ jid: string; message: Record<string, unknown>; opts?: unknown }> = [];
   const fakeSock = {
+    user: { id: '628000000000:1@s.whatsapp.net' },
     sendMessage: async (jid: string, content: Record<string, unknown>) => {
       sent.push({ jid, content });
       return { key: { remoteJid: jid, id: `out-${sent.length}` } };
+    },
+    waUploadToServer: async () => ({
+      mediaUrl: 'https://mmg.whatsapp.net/o1/v/t62.15575-24/uploaded-test',
+      directPath: '/o1/v/t62.15575-24/uploaded-test',
+    }),
+    relayMessage: async (jid: string, message: Record<string, unknown>, opts?: unknown) => {
+      relayed.push({ jid, message, opts });
+      return `relay-${relayed.length}`;
     },
     readMessages: async () => undefined,
     updateMediaMessage: async (m: WAMessage) => m,
@@ -99,6 +109,7 @@ function createRuntimeHarness(
     plugins,
     runtime,
     sent,
+    relayed,
     close: () => {
       db.close();
     },
@@ -371,7 +382,7 @@ describe('View Once (.vv) & Sticker+Audio (.s+a) Regression Suite', () => {
     }
   });
 
-  it('R06: .s+a with quoted valid video produces REAL animated WebP sticker + Opus PTT voice note', async () => {
+  it('R06: .s+a with quoted valid video relays ONE native field-134 audioStickerMessage (not two separate messages)', async () => {
     const h = createRuntimeHarness(tmpDir, 'reg-sa-vid', async () => sampleMp4);
     try {
       await h.runtime.handleMessagesUpsert({
@@ -387,14 +398,23 @@ describe('View Once (.vv) & Sticker+Audio (.s+a) Regression Suite', () => {
         ],
       });
 
-      const stickerOut = h.sent.find((s) => Buffer.isBuffer(s.content.sticker));
-      const audioOut = h.sent.find((s) => Buffer.isBuffer(s.content.audio));
-      assert.ok(stickerOut, 'Expected animated WebP sticker output');
-      assert.ok(audioOut, 'Expected paired Opus PTT voice note output');
-      assert.equal((stickerOut.content.sticker as Buffer).subarray(0, 4).toString('ascii'), 'RIFF');
-      assert.equal((stickerOut.content.sticker as Buffer).subarray(8, 12).toString('ascii'), 'WEBP');
-      assert.equal(audioOut.content.ptt, true);
-      assert.match(String(audioOut.content.mimetype), /ogg|opus/i);
+      assert.equal(h.relayed.length, 1, 'Expected exactly ONE relayed field-134 sound sticker message');
+      assert.equal(
+        h.sent.some((s) => Buffer.isBuffer(s.content.audio)),
+        false,
+        'Must NOT send a separate voice note message'
+      );
+      const relayedMsg = h.relayed[0].message as {
+        audioStickerMessage?: { message?: { stickerMessage?: Record<string, unknown> } };
+      };
+      const sm = relayedMsg.audioStickerMessage?.message?.stickerMessage;
+      assert.ok(sm, 'Expected audioStickerMessage.message.stickerMessage');
+      assert.equal(sm.isAnimated, true);
+      assert.equal(sm.premium, 0);
+      const am = sm.audioMessage as Record<string, unknown> | undefined;
+      assert.ok(am, 'Expected embedded audioMessage inside stickerMessage');
+      assert.ok(Number(am.seconds) >= 1, 'Expected audio duration metadata');
+      assert.ok(Buffer.isBuffer(am.waveform) && (am.waveform as Buffer).length === 32, 'Expected 32-bar waveform');
     } finally {
       h.close();
     }
@@ -698,7 +718,7 @@ describe('View Once (.vv) & Sticker+Audio (.s+a) Regression Suite', () => {
     );
   });
 
-  it('R13: .s+a handles silent video (no audio track) with clear stage [audio_opus] notice after sending WebP', async () => {
+  it('R13: .s+a handles silent video (no audio track) by sending a normal sticker with notice', async () => {
     const silentMp4Path = path.join(tmpDir, 'silent.mp4');
     execFileSync(
       'ffmpeg',
@@ -721,10 +741,12 @@ describe('View Once (.vv) & Sticker+Audio (.s+a) Regression Suite', () => {
           }),
         ],
       });
+      assert.equal(h.relayed.length, 0, 'Silent video must NOT relay field-134 sound sticker');
       assert.ok(h.sent.find((s) => Buffer.isBuffer(s.content.sticker)), 'Animated WebP sticker must still be sent');
       assert.equal(h.sent.some((s) => Buffer.isBuffer(s.content.audio)), false, 'No fake audio should be sent');
       const note = h.sent.find((s) => typeof s.content.text === 'string')?.content.text as string;
-      assert.match(note, /no audio track/i);
+      assert.match(note, /no audio/i);
+      assert.match(note, /normal sticker/i);
     } finally {
       h.close();
     }

@@ -24,7 +24,7 @@ export function createCorePlugins(db?: VortexDatabase): VortexPlugin[] {
     commands: [
       {
         name: 'menu',
-        aliases: ['help', 'commands'],
+        aliases: ['help', 'commands', 'cmds', 'start'],
         description: 'Show active plugins and commands for this account.',
         category: 'General',
         permission: 'all',
@@ -139,6 +139,7 @@ export function createCorePlugins(db?: VortexDatabase): VortexPlugin[] {
       },
       {
         name: 'sudolist',
+        aliases: ['getsudo'],
         description: 'List configured sudo users for this account.',
         category: 'Admin',
         permission: 'sudo',
@@ -267,7 +268,7 @@ export function createCorePlugins(db?: VortexDatabase): VortexPlugin[] {
     commands: [
       {
         name: 'calc',
-        aliases: ['math'],
+        aliases: ['math', 'calculate'],
         description: 'Evaluate basic arithmetic safely (no eval).',
         usage: '.calc (12+8)*3',
         category: 'Tools',
@@ -312,6 +313,7 @@ export function createCorePlugins(db?: VortexDatabase): VortexPlugin[] {
       },
       {
         name: 'base64',
+        aliases: ['b64'],
         description: 'Encode or decode Base64 strings.',
         usage: '.base64 enc|dec <text>',
         category: 'Tools',
@@ -388,7 +390,7 @@ export function createCorePlugins(db?: VortexDatabase): VortexPlugin[] {
     commands: [
       {
         name: 'ai',
-        aliases: ['ask', 'riri'],
+        aliases: ['ask', 'riri', 'gpt'],
         description: 'Ask the optional Gemini AI assistant.',
         usage: '.ai <question>',
         category: 'AI',

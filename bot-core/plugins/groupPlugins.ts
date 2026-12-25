@@ -124,6 +124,7 @@ export function createGroupPlugins(db: VortexDatabase): VortexPlugin[] {
       },
       {
         name: 'tagall',
+        aliases: ['everyone'],
         description: 'List all members in the current group.',
         category: 'Group',
         permission: 'group_admin',

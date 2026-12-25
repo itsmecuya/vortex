@@ -139,7 +139,7 @@ export function createGroupExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
       },
       {
         name: 'hidetag',
-        aliases: ['announce'],
+        aliases: ['announce', 'tag'],
         description: 'Send a group announcement message.',
         usage: '.hidetag <message>',
         category: 'Group',

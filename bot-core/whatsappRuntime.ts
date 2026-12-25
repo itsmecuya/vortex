@@ -4,10 +4,14 @@ import path from 'node:path';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import makeWASocket, {
+  Browsers,
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  generateMessageIDV2,
+  proto,
   useMultiFileAuthState,
+  type GroupMetadata,
   type WAMessage,
   type WASocket,
 } from '@whiskeysockets/baileys';
@@ -32,6 +36,12 @@ import {
   shouldAutoSendReceipt,
 } from './readReceipts.ts';
 import { resolveSafeSubpath, sanitizeFileName } from './security.ts';
+import { AccountMessageCache, SentMessageTracker } from './messageCache.ts';
+import { ViewOnceCache } from './viewOnceCache.ts';
+import { installSoundStickerSupport, sendSoundSticker as sendSoundStickerRelay } from './soundSticker.ts';
+
+// Install Baileys protobuf encode/decode support for field-134 sound stickers once before any socket is created.
+installSoundStickerSupport(proto as never, { warn: () => undefined });
 
 const MAX_RECONNECT_ATTEMPTS = 8;
 const BASE_RECONNECT_DELAY_MS = 2_500;
@@ -410,6 +420,12 @@ export class WhatsAppAccountRuntime {
   private commandsExecuted = 0;
   private receiptsSent = 0;
   private cachedStatuses = new Map<string, { jid: string; name: string; count: number; latestAt: number }>();
+  private readonly groupMetaCache = new Map<string, { meta: GroupMetadata; at: number }>();
+  private currentBrowserIsDesktop = false;
+  private forceDesktopForPairing = false;
+  public readonly msgCache: AccountMessageCache;
+  public readonly voCache: ViewOnceCache;
+  public readonly sentTracker = new SentMessageTracker(1000);
   private readonly mediaDownloader?: (waMsg: WAMessage) => Promise<Buffer>;
 
   private readonly silentLogger = pino({ level: 'silent' });
@@ -430,6 +446,9 @@ export class WhatsAppAccountRuntime {
     this.media = deps.media;
     this.events = deps.events ?? {};
     this.mediaDownloader = deps.mediaDownloader;
+    const accountDir = resolveSafeSubpath(this.db.dataDir, 'accounts', this.accountId);
+    this.msgCache = new AccountMessageCache(accountDir);
+    this.voCache = new ViewOnceCache(accountDir);
   }
 
   /**
@@ -561,17 +580,45 @@ export class WhatsAppAccountRuntime {
         );
       }
 
+      // Match upstream browser identity behavior:
+      // - Default ['Chrome', 'Android', ''] so WhatsApp delivers view-once payloads.
+      // - Pairing-code registration requires a desktop identity; once linked ('open'),
+      //   the runtime automatically restarts once with the Android identity.
+      this.currentBrowserIsDesktop = this.forceDesktopForPairing && !state.creds.registered;
+      const browserTuple: [string, string, string] = this.currentBrowserIsDesktop
+        ? Browsers.ubuntu('Chrome')
+        : ['Chrome', 'Android', ''];
+
       const sock = makeWASocket({
         version,
         auth: state,
         logger: this.silentLogger as never,
         printQRInTerminal: false,
-        browser: ['Vortex Core', 'Desktop', '2.0.0'],
+        browser: browserTuple,
         syncFullHistory: false,
         markOnlineOnConnect: false,
+        getMessage: async (key) => {
+          const cached = this.msgCache.get(key.remoteJid, key.id) ?? this.msgCache.find(key.id);
+          return cached?.message ?? undefined;
+        },
+        cachedGroupMetadata: async (jid) => {
+          const hit = this.groupMetaCache.get(jid);
+          if (hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.meta;
+          return undefined;
+        },
       });
 
       this.sock = sock;
+
+      sock.ev.on('groups.update', (list) => {
+        for (const g of list) {
+          if (g.id) this.groupMetaCache.delete(g.id);
+        }
+      });
+
+      sock.ev.on('group-participants.update', (ev) => {
+        if (ev.id) this.groupMetaCache.delete(ev.id);
+      });
 
       sock.ev.on('creds.update', async () => {
         try {
@@ -598,7 +645,11 @@ export class WhatsAppAccountRuntime {
         void this.handleIncomingCalls(calls);
       });
 
-      this.logger.wa('WhatsAppRuntime', 'Baileys socket initialized.', this.accountId);
+      this.logger.wa(
+        'WhatsAppRuntime',
+        `Baileys socket initialized (identity: ${this.currentBrowserIsDesktop ? 'desktop-pairing' : 'android-viewonce'}).`,
+        this.accountId
+      );
     } catch (err) {
       const msg = sanitizeErrorMessage(err);
       this.logger.error('WhatsAppRuntime', `Failed to start Baileys socket: ${msg}`, this.accountId);
@@ -625,6 +676,7 @@ export class WhatsAppAccountRuntime {
         // ignore socket close errors
       }
     }
+    this.msgCache.flush();
     this.setState('STOPPED', null);
     this.logger.wa('WhatsAppRuntime', 'Account runtime stopped.', this.accountId);
   }
@@ -672,6 +724,7 @@ export class WhatsAppAccountRuntime {
       throw new Error('Enter a valid international phone number (digits only, 7-15 digits).');
     }
     if (!this.sock) {
+      this.forceDesktopForPairing = true;
       await this.start({ resetCrashLock: true });
       // Wait briefly for socket initialization
       await new Promise((resolve) => setTimeout(resolve, 1200));
@@ -727,6 +780,21 @@ export class WhatsAppAccountRuntime {
       }
       this.setState('CONNECTED', null);
       this.logger.wa('WhatsAppRuntime', 'WhatsApp Web session connected.', this.accountId);
+
+      // Auto-switch from desktop pairing identity to Android identity once linked so view-once works.
+      if (this.currentBrowserIsDesktop && this.sock?.authState?.creds?.registered) {
+        this.currentBrowserIsDesktop = false;
+        this.forceDesktopForPairing = false;
+        this.logger.wa(
+          'WhatsAppRuntime',
+          'Linked via pairing code — restarting once with Android identity for view-once delivery.',
+          this.accountId
+        );
+        setTimeout(() => {
+          void this.restart();
+        }, 3000).unref?.();
+        return;
+      }
 
       // Apply optional read-receipt privacy sync if explicitly configured
       const account = this.getAccount();
@@ -853,6 +921,9 @@ export class WhatsAppAccountRuntime {
         const key = waMsg.key;
         const chatId = key?.remoteJid;
         const waMessageId = key?.id;
+        // Cache every message (incoming, outgoing, status, view-once) for retries & recovery
+        this.msgCache.set(waMsg);
+
         if (!chatId || !waMessageId || chatId === 'status@broadcast') {
           if (chatId === 'status@broadcast' && key) {
             const posterJid = key.participant || 'unknown@s.whatsapp.net';
@@ -875,6 +946,9 @@ export class WhatsAppAccountRuntime {
           continue;
         }
 
+        // Ignore echo of messages sent by the bot itself
+        if (this.sentTracker.has(waMessageId)) continue;
+
         const receivedAt = Date.now();
         const isGroup = chatId.endsWith('@g.us');
         const fromMe = Boolean(key.fromMe);
@@ -886,11 +960,58 @@ export class WhatsAppAccountRuntime {
         const senderName = waMsg.pushName?.trim() || senderDigits || chatId.split('@')[0];
 
         const { content, isViewOnce } = unwrapMessageContent(waMsg.message);
+
+        // Handle reaction emoji-save (owner / sudo only)
+        const reaction = content.reactionMessage as { text?: string; key?: { remoteJid?: string; id?: string; participant?: string } } | undefined;
+        if (reaction?.text && reaction.key?.id && payload.type === 'notify') {
+          const isOwnerR = isOwnerSender(senderDigits, fromMe, account.config);
+          const isSudoR = isSudoSender(senderDigits, isOwnerR, account.config);
+          if ((isOwnerR || isSudoR) && account.config.saveEmojis.length > 0) {
+            const norm = (e: string) => e.replace(/\uFE0F/g, '');
+            if (account.config.saveEmojis.some((e) => norm(e) === norm(reaction.text!))) {
+              void this.handleReactionSave(reaction.key.remoteJid ?? chatId, reaction.key.id, account);
+            }
+          }
+          continue;
+        }
+
+        // Handle protocolMessage revoke / edit in messages.upsert (upstream parity)
+        const pm = content.protocolMessage as
+          | { type?: number | string; key?: { id?: string; remoteJid?: string }; editedMessage?: unknown }
+          | undefined;
+        if (pm?.key?.id && !fromMe) {
+          const pType = pm.type ?? 0;
+          if (pType === 0 || pType === 'REVOKE') {
+            await this.handleMessagesUpdate([
+              { key: { remoteJid: pm.key.remoteJid ?? chatId, id: pm.key.id }, update: { messageStubType: 1 } },
+            ]);
+          } else if (pType === 14 || pType === 'MESSAGE_EDIT' || pm.editedMessage) {
+            await this.handleMessagesUpdate([
+              {
+                key: { remoteJid: pm.key.remoteJid ?? chatId, id: pm.key.id },
+                update: { message: { editedMessage: { message: pm.editedMessage } } },
+              },
+            ]);
+          }
+          continue;
+        }
+
         const classified = classifyMessage(content);
         if (classified.kind === 'SYSTEM' && !classified.text) continue;
 
         const msgId = `msg-${crypto.randomBytes(10).toString('hex')}`;
         let savedMedia: { id: string; kind: MessageKind; mimeType: string; fileName: string; sizeBytes: number; localPath: string | null; available: boolean; createdAt: number } | null = null;
+
+        // Always pre-download incoming view-once media into vocache the moment it arrives (before phone opens it)
+        if (isViewOnce && !fromMe && payload.type === 'notify' && classified.mimeType && classified.kind !== 'STICKER') {
+          void this.preDownloadViewOnce(waMsg, waMessageId, content, classified).catch((err) => {
+            this.logger.warn(
+              'ViewOnceCache',
+              `Pre-download failed for ${waMessageId}: ${sanitizeErrorMessage(err)}`,
+              this.accountId
+            );
+          });
+        }
 
         if (classified.mimeType && (!isViewOnce || account.config.autoSaveViewOnce)) {
           const mediaId = `med-${crypto.randomBytes(8).toString('hex')}`;
@@ -1298,6 +1419,165 @@ export class WhatsAppAccountRuntime {
                   enabled: p.enabled,
                   commands: p.commands.map((c) => c.name),
                 })),
+            resolveViewOnceMedia: async (stanzaId) => {
+              const targetId = stanzaId ?? classified.quoted?.waMessageId;
+              // 1. Persistent ViewOnceCache (disk bytes, works even after phone opens & CDN expires)
+              if (targetId) {
+                const cachedVo = this.voCache.get(targetId);
+                if (cachedVo) {
+                  const buf = await this.voCache.read(targetId);
+                  if (buf && buf.length > 0) {
+                    const cachedMsg = this.msgCache.get(chatId, targetId) ?? this.msgCache.find(targetId);
+                    const cachedNode = cachedMsg?.message
+                      ? (getInnerMediaObject(unwrapMessageContent(cachedMsg.message).content) ?? undefined)
+                      : undefined;
+                    return {
+                      id: targetId,
+                      buffer: buf,
+                      type: cachedVo.type,
+                      kind: cachedVo.kind,
+                      mimeType: cachedVo.mimeType,
+                      caption: cachedVo.caption ?? null,
+                      fileName: cachedVo.fileName ?? null,
+                      ptt: Boolean(cachedVo.ptt),
+                      source: 'vocache',
+                      rawMediaNode: cachedNode,
+                      mediaKeyField: cachedVo.mediaKeyField,
+                    };
+                  }
+                }
+              }
+
+              // 2. Original cached WAMessage from msgCache (has full mediaKey + directPath)
+              const originalMsg = targetId
+                ? (this.msgCache.get(chatId, targetId) ?? this.msgCache.find(targetId))
+                : null;
+              if (originalMsg?.message) {
+                const origUnwrapped = unwrapMessageContent(originalMsg.message);
+                const origCls = classifyMessage(origUnwrapped.content);
+                const origObj = getInnerMediaObject(origUnwrapped.content);
+                const field = this.detectMediaField(origUnwrapped.content);
+                if (origObj && field && isMediaMessageKind(origCls.kind)) {
+                  let origValid = false;
+                  try {
+                    validateMediaPayload(origUnwrapped.content);
+                    origValid = true;
+                  } catch {
+                    origValid = false;
+                  }
+                  if (origValid) {
+                    let buf: Buffer | null = null;
+                    if (this.sock || this.mediaDownloader) {
+                      try {
+                        const wrappedMsg = {
+                          ...originalMsg,
+                          message: origUnwrapped.content as WAMessage['message'],
+                        } as WAMessage;
+                        buf = this.mediaDownloader
+                          ? await this.mediaDownloader(wrappedMsg)
+                          : ((await downloadMediaMessage(
+                              wrappedMsg,
+                              'buffer',
+                              {},
+                              { logger: this.silentLogger as never, reuploadRequest: this.sock!.updateMediaMessage }
+                            )) as Buffer);
+                      } catch {
+                        buf = null;
+                      }
+                    }
+                    return {
+                      id: targetId!,
+                      buffer: buf,
+                      type: this.mediaFieldToType(field),
+                      kind: origCls.kind,
+                      mimeType: origCls.mimeType ?? 'application/octet-stream',
+                      caption: origCls.caption,
+                      fileName: origCls.fileName,
+                      ptt: Boolean(origObj.ptt),
+                      source: 'msgcache',
+                      rawMediaNode: origObj,
+                      mediaKeyField: field,
+                    };
+                  }
+                }
+              }
+
+              // 3. Fallback: stripped quoted message copy (only if payload validates; otherwise return null so downloadMedia reports exact reason)
+              const qCtx = extractContextInfo(content) as
+                | { quotedMessage?: unknown; stanzaId?: string; participant?: string }
+                | undefined;
+              if (!qCtx?.quotedMessage) return null;
+              const qUnwrapped = unwrapMessageContent(qCtx.quotedMessage);
+              const qCls = classifyMessage(qUnwrapped.content);
+              const qObj = getInnerMediaObject(qUnwrapped.content);
+              const field = this.detectMediaField(qUnwrapped.content);
+              if (!qObj || !field || !isMediaMessageKind(qCls.kind)) return null;
+              try {
+                validateMediaPayload(qUnwrapped.content);
+              } catch {
+                return null;
+              }
+              let buf: Buffer | null = null;
+              if (this.sock || this.mediaDownloader) {
+                try {
+                  const fakeMsg = {
+                    key: { remoteJid: chatId, id: qCtx.stanzaId ?? waMessageId, participant: qCtx.participant },
+                    message: qUnwrapped.content as WAMessage['message'],
+                  } as WAMessage;
+                  buf = this.mediaDownloader
+                    ? await this.mediaDownloader(fakeMsg)
+                    : ((await downloadMediaMessage(
+                        fakeMsg,
+                        'buffer',
+                        {},
+                        { logger: this.silentLogger as never, reuploadRequest: this.sock!.updateMediaMessage }
+                      )) as Buffer);
+                } catch {
+                  buf = null;
+                }
+              }
+              return {
+                id: qCtx.stanzaId ?? waMessageId,
+                buffer: buf,
+                type: this.mediaFieldToType(field),
+                kind: qCls.kind,
+                mimeType: qCls.mimeType ?? 'application/octet-stream',
+                caption: qCls.caption,
+                fileName: qCls.fileName,
+                ptt: Boolean(qObj.ptt),
+                source: 'quoted',
+                rawMediaNode: qObj,
+                mediaKeyField: field,
+              };
+            },
+            relayMediaCopy: async (jid, mediaKeyField, rawMediaNode) => {
+              if (!this.sock) throw new Error('WhatsApp socket not connected.');
+              const cleanNode = { ...rawMediaNode, viewOnce: false, contextInfo: undefined };
+              const id = generateMessageIDV2(this.sock.user?.id);
+              this.sentTracker.add(id);
+              await this.sock.relayMessage(jid, { [mediaKeyField]: cleanNode } as never, { messageId: id });
+              this.messagesSent += 1;
+              this.emitSnapshot();
+            },
+            sendSoundSticker: async (ssPayload) => {
+              if (!this.sock) throw new Error('WhatsApp socket not connected.');
+              await sendSoundStickerRelay(
+                this.sock,
+                ssPayload.toJid ?? chatId,
+                {
+                  sticker: ssPayload.sticker,
+                  audio: ssPayload.audio,
+                  seconds: ssPayload.seconds,
+                  waveform: ssPayload.waveform,
+                },
+                {
+                  quoted: waMsg,
+                  onMessageId: (id) => this.sentTracker.add(id),
+                }
+              );
+              this.messagesSent += 1;
+              this.emitSnapshot();
+            },
           },
           account.pluginStates
         );
@@ -1390,6 +1670,9 @@ export class WhatsAppAccountRuntime {
     this.messagesSent += 1;
     const isGroup = chatId.endsWith('@g.us');
     const waMessageId = sent?.key?.id ?? `local-${crypto.randomBytes(8).toString('hex')}`;
+    if (sent?.key?.id) {
+      this.sentTracker.add(sent.key.id);
+    }
     const upsert = this.db.upsertMessage({
       id: `msg-${crypto.randomBytes(10).toString('hex')}`,
       accountId: this.accountId,
@@ -1445,9 +1728,135 @@ export class WhatsAppAccountRuntime {
       };
     }
 
-    await this.sock.sendMessage(chatId, content as never, quoted ? { quoted } : undefined);
+    const sentMsg = await this.sock.sendMessage(chatId, content as never, quoted ? { quoted } : undefined);
+    if (sentMsg?.key?.id) {
+      this.sentTracker.add(sentMsg.key.id);
+    }
     this.messagesSent += 1;
     this.emitSnapshot();
+  }
+
+  private detectMediaField(
+    content: Record<string, unknown>
+  ): 'imageMessage' | 'videoMessage' | 'audioMessage' | 'documentMessage' | 'stickerMessage' | null {
+    for (const f of ['imageMessage', 'videoMessage', 'audioMessage', 'documentMessage', 'stickerMessage'] as const) {
+      if (content[f] && typeof content[f] === 'object') return f;
+    }
+    return null;
+  }
+
+  private mediaFieldToType(
+    field: 'imageMessage' | 'videoMessage' | 'audioMessage' | 'documentMessage' | 'stickerMessage'
+  ): 'image' | 'video' | 'audio' | 'document' | 'sticker' {
+    if (field === 'imageMessage') return 'image';
+    if (field === 'videoMessage') return 'video';
+    if (field === 'audioMessage') return 'audio';
+    if (field === 'documentMessage') return 'document';
+    return 'sticker';
+  }
+
+  private async preDownloadViewOnce(
+    waMsg: WAMessage,
+    waMessageId: string,
+    content: Record<string, unknown>,
+    classified: ReturnType<typeof classifyMessage>
+  ): Promise<void> {
+    if (!this.sock && !this.mediaDownloader) return;
+    const field = this.detectMediaField(content);
+    if (!field || field === 'stickerMessage') return;
+    const mediaObj = getInnerMediaObject(content);
+    if (!mediaObj) return;
+
+    const wrappedMsg = {
+      ...waMsg,
+      message: content as WAMessage['message'],
+    } as WAMessage;
+
+    const buf = this.mediaDownloader
+      ? await this.mediaDownloader(wrappedMsg)
+      : ((await downloadMediaMessage(
+          wrappedMsg,
+          'buffer',
+          {},
+          { logger: this.silentLogger as never, reuploadRequest: this.sock!.updateMediaMessage }
+        )) as Buffer);
+
+    if (!buf || buf.length === 0) return;
+    const saved = await this.voCache.save({
+      id: waMessageId,
+      type: this.mediaFieldToType(field) as 'image' | 'video' | 'audio' | 'document',
+      kind: classified.kind,
+      mediaKeyField: field,
+      mimeType: classified.mimeType ?? 'application/octet-stream',
+      caption: classified.caption,
+      fileName: classified.fileName,
+      ptt: Boolean(mediaObj.ptt),
+      buffer: buf,
+    });
+    if (saved) {
+      this.logger.media('ViewOnceCache', `Pre-cached view-once ${classified.kind} (${waMessageId}).`, this.accountId);
+    }
+  }
+
+  private async handleReactionSave(remoteJid: string, targetId: string, account: AccountRecord): Promise<void> {
+    if (!this.sock) return;
+    const ownerDigits = normalizeDigits(account.config.ownerNumber);
+    const dest = ownerDigits
+      ? `${ownerDigits}@s.whatsapp.net`
+      : this.connectedJid?.replace(/:\d+/, '') ?? null;
+    if (!dest) return;
+
+    const voBuf = await this.voCache.read(targetId);
+    const voEntry = this.voCache.get(targetId);
+    const cachedMsg = this.msgCache.get(remoteJid, targetId) ?? this.msgCache.find(targetId);
+    if (voBuf && voEntry) {
+      const sendKind =
+        voEntry.type === 'video' ? 'video' : voEntry.type === 'audio' ? 'audio' : voEntry.type === 'document' ? 'document' : 'image';
+      await this.sendMedia(dest, {
+        kind: sendKind,
+        buffer: voBuf,
+        mimeType: voEntry.mimeType,
+        caption: voEntry.caption ?? `Saved ${voEntry.type} via reaction`,
+        fileName: voEntry.fileName ?? undefined,
+        ptt: voEntry.ptt,
+      }).catch(() => undefined);
+      return;
+    }
+
+    if (!cachedMsg?.message) return;
+    const unwrapped = unwrapMessageContent(cachedMsg.message);
+    const cls = classifyMessage(unwrapped.content);
+    const field = this.detectMediaField(unwrapped.content);
+    if (!field || field === 'stickerMessage') return;
+
+    try {
+      const buf = this.mediaDownloader
+        ? await this.mediaDownloader({ ...cachedMsg, message: unwrapped.content as WAMessage['message'] })
+        : ((await downloadMediaMessage(
+            { ...cachedMsg, message: unwrapped.content as WAMessage['message'] },
+            'buffer',
+            {},
+            { logger: this.silentLogger as never, reuploadRequest: this.sock.updateMediaMessage }
+          )) as Buffer);
+      if (!buf?.length) return;
+      const t = this.mediaFieldToType(field);
+      await this.sendMedia(dest, {
+        kind: t === 'sticker' ? 'sticker' : t,
+        buffer: buf,
+        mimeType: cls.mimeType ?? 'application/octet-stream',
+        caption: cls.caption ?? `Saved ${t} via reaction`,
+        fileName: cls.fileName ?? undefined,
+      });
+    } catch {
+      const node = getInnerMediaObject(unwrapped.content);
+      if (node) {
+        const id = generateMessageIDV2(this.sock.user?.id);
+        this.sentTracker.add(id);
+        await this.sock
+          .relayMessage(dest, { [field]: { ...node, viewOnce: false, contextInfo: undefined } } as never, { messageId: id })
+          .catch(() => undefined);
+      }
+    }
   }
 
   // Explicit manual read receipt endpoint — strictly enforces account policy!
