@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import QRCode from 'qrcode';
 import { GoogleGenAI } from '@google/genai';
 import type { VortexPlugin } from '../types.ts';
+import type { VortexDatabase } from '../database.ts';
 import { normalizeDigits } from '../commandParser.ts';
 import { safeEvaluateArithmetic } from '../security.ts';
 
@@ -13,7 +14,7 @@ function formatUptime(sec: number): string {
   return [h, m, r].map((n) => String(n).padStart(2, '0')).join(':');
 }
 
-export function createCorePlugins(): VortexPlugin[] {
+export function createCorePlugins(db?: VortexDatabase): VortexPlugin[] {
   const general: VortexPlugin = {
     id: 'general',
     name: 'General & Menu',
@@ -400,11 +401,30 @@ export function createCorePlugins(): VortexPlugin[] {
             );
             return;
           }
-          if (ctx.isGroup && ctx.config.aiGroupMode === 'off') {
+          const allowList = db
+            ? (JSON.parse(db.getKv(`ai_allow:${ctx.accountId}`) || '[]') as string[])
+            : [];
+          const denyList = db
+            ? (JSON.parse(db.getKv(`ai_deny:${ctx.accountId}`) || '[]') as string[])
+            : [];
+          const isDenied =
+            !ctx.isOwner &&
+            (denyList.includes(ctx.chatId) ||
+              denyList.includes(ctx.senderJid) ||
+              denyList.includes(ctx.senderDigits));
+          if (isDenied) {
+            await ctx.reply('AI access is denied for this user/chat by owner settings.');
+            return;
+          }
+          const isAllowed =
+            allowList.includes(ctx.chatId) ||
+            allowList.includes(ctx.senderJid) ||
+            allowList.includes(ctx.senderDigits);
+          if (ctx.isGroup && ctx.config.aiGroupMode === 'off' && !ctx.isOwner && !isAllowed) {
             await ctx.reply('AI replies are disabled in groups by owner settings.');
             return;
           }
-          if (ctx.isGroup && ctx.config.aiGroupMode === 'private' && !ctx.isSudo) {
+          if (ctx.isGroup && ctx.config.aiGroupMode === 'private' && !ctx.isSudo && !isAllowed) {
             await ctx.reply('AI is restricted to owner/sudo inside groups.');
             return;
           }

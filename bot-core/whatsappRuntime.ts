@@ -216,6 +216,8 @@ export class WhatsAppAccountRuntime {
   private messagesSent = 0;
   private commandsExecuted = 0;
   private receiptsSent = 0;
+  private cachedStatuses = new Map<string, { jid: string; name: string; count: number; latestAt: number }>();
+  private readonly mediaDownloader?: (waMsg: WAMessage) => Promise<Buffer>;
 
   private readonly silentLogger = pino({ level: 'silent' });
 
@@ -226,6 +228,7 @@ export class WhatsAppAccountRuntime {
     plugins: PluginEngine;
     media: MediaEngine;
     events?: WhatsAppRuntimeEvents;
+    mediaDownloader?: (waMsg: WAMessage) => Promise<Buffer>;
   }) {
     this.accountId = deps.accountId;
     this.db = deps.db;
@@ -233,6 +236,22 @@ export class WhatsAppAccountRuntime {
     this.plugins = deps.plugins;
     this.media = deps.media;
     this.events = deps.events ?? {};
+    this.mediaDownloader = deps.mediaDownloader;
+  }
+
+  /**
+   * Attaches a boundary socket adapter (for automated integration tests only).
+   * Production runtimes always obtain the socket via start() / makeWASocket().
+   */
+  attachSocketForTesting(sock: WASocket | null, connectedJid: string | null = null): void {
+    this.sock = sock;
+    this.connectedJid = connectedJid;
+    this.state = sock ? 'CONNECTED' : 'STOPPED';
+    this.connectedAt = sock ? Date.now() : null;
+  }
+
+  getCachedStatuses(): Array<{ jid: string; name: string; count: number; latestAt: number }> {
+    return Array.from(this.cachedStatuses.values()).sort((a, b) => b.latestAt - a.latestAt);
   }
 
   private getAuthDir(): string {
@@ -584,15 +603,17 @@ export class WhatsAppAccountRuntime {
     }
 
     try {
-      const buffer = (await downloadMediaMessage(
-        waMsg,
-        'buffer',
-        {},
-        {
-          logger: this.silentLogger as never,
-          reuploadRequest: this.sock.updateMediaMessage,
-        }
-      )) as Buffer;
+      const buffer = this.mediaDownloader
+        ? await this.mediaDownloader(waMsg)
+        : ((await downloadMediaMessage(
+            waMsg,
+            'buffer',
+            {},
+            {
+              logger: this.silentLogger as never,
+              reuploadRequest: this.sock.updateMediaMessage,
+            }
+          )) as Buffer);
 
       if (!buffer || buffer.length === 0) return null;
       if (buffer.length > maxMb * 1024 * 1024) {
@@ -620,7 +641,7 @@ export class WhatsAppAccountRuntime {
     }
   }
 
-  private async handleMessagesUpsert(payload: { messages?: WAMessage[]; type?: string }): Promise<void> {
+  async handleMessagesUpsert(payload: { messages?: WAMessage[]; type?: string }): Promise<void> {
     const account = this.getAccount();
     if (!account || !payload.messages?.length) return;
 
@@ -630,8 +651,23 @@ export class WhatsAppAccountRuntime {
         const chatId = key?.remoteJid;
         const waMessageId = key?.id;
         if (!chatId || !waMessageId || chatId === 'status@broadcast') {
-          if (chatId === 'status@broadcast' && account.config.autoReadStatus && this.sock && key) {
-            await this.sock.readMessages([key]).catch(() => undefined);
+          if (chatId === 'status@broadcast' && key) {
+            const posterJid = key.participant || 'unknown@s.whatsapp.net';
+            const posterName = waMsg.pushName?.trim() || posterJid.split('@')[0];
+            const prev = this.cachedStatuses.get(posterJid);
+            this.cachedStatuses.set(posterJid, {
+              jid: posterJid,
+              name: posterName,
+              count: (prev?.count ?? 0) + 1,
+              latestAt: Date.now(),
+            });
+            if (this.cachedStatuses.size > 200) {
+              const oldest = this.cachedStatuses.keys().next().value;
+              if (oldest) this.cachedStatuses.delete(oldest);
+            }
+            if (account.config.autoReadStatus && this.sock) {
+              await this.sock.readMessages([key]).catch(() => undefined);
+            }
           }
           continue;
         }
@@ -954,7 +990,7 @@ export class WhatsAppAccountRuntime {
                 if (!this.sock) throw new Error('Not connected.');
                 await this.sock.updateBlockStatus(jid, action);
               },
-              listCachedStatuses: () => [],
+              listCachedStatuses: () => this.getCachedStatuses(),
             },
             updateConfig: (patch: Partial<AccountConfig>) => {
               const updated = this.db.updateAccount(this.accountId, { config: patch });
@@ -996,7 +1032,7 @@ export class WhatsAppAccountRuntime {
     }
   }
 
-  private async handleMessagesUpdate(
+  async handleMessagesUpdate(
     updates: Array<{ key?: { remoteJid?: string | null; id?: string | null }; update?: { message?: unknown; messageStubType?: number | null } }>
   ): Promise<void> {
     const account = this.getAccount();
@@ -1045,7 +1081,7 @@ export class WhatsAppAccountRuntime {
     }
   }
 
-  private async handleIncomingCalls(calls: Array<{ id: string; from: string; status: string }>): Promise<void> {
+  async handleIncomingCalls(calls: Array<{ id: string; from: string; status: string }>): Promise<void> {
     const account = this.getAccount();
     if (!account?.config.antiCallEnabled || !this.sock) return;
 

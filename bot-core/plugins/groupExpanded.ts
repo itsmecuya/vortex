@@ -79,10 +79,12 @@ export function createGroupExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
         category: 'Group',
         permission: 'group_admin',
         handler: async (ctx) => {
-          const minutes = Math.max(1, Math.min(60, Number(ctx.args[0]) || 0));
+          const parsedMin = Number(ctx.args[0]);
+          const validMin = Number.isFinite(parsedMin) && parsedMin >= 1 && parsedMin <= 60;
+          const minutes = validMin ? Math.floor(parsedMin) : 0;
           const digits = normalizeDigits(ctx.args.slice(1).join(''));
           const target = ctx.quoted?.senderJid || (digits.length >= 9 ? `${digits}@s.whatsapp.net` : '');
-          if (!minutes || !target) {
+          if (!validMin || !target) {
             await ctx.reply(`Usage: ${ctx.prefix}tempkick <1-60 min> <number or reply>`);
             return;
           }

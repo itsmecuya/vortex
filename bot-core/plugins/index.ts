@@ -14,9 +14,9 @@ export function buildAllVortexPlugins(deps: {
   media: MediaEngine;
 }): VortexPlugin[] {
   return [
-    ...createCorePlugins(),
+    ...createCorePlugins(deps.db),
     ...createGroupPlugins(deps.db),
-    ...createMediaPlugins(deps.media),
+    ...createMediaPlugins(deps.media, deps.db),
     ...createUtilityPlugins(deps.db),
     ...createToolsExpandedPlugins(deps.db),
     ...createGroupExpandedPlugins(deps.db),

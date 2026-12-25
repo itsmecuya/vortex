@@ -4,8 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { VortexPlugin } from '../types.ts';
+import type { VortexDatabase } from '../database.ts';
 import type { MediaEngine } from '../mediaEngine.ts';
 import { validateExternalHttpUrl } from '../security.ts';
+import { withDecryptedCookiesFile } from './cookiesHelper.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -22,7 +24,7 @@ function extFromMime(mimeType: string): string {
   return 'bin';
 }
 
-export function createMediaPlugins(media: MediaEngine): VortexPlugin[] {
+export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): VortexPlugin[] {
   const sticker: VortexPlugin = {
     id: 'sticker',
     name: 'Stickers & WebP EXIF',
@@ -358,18 +360,21 @@ export function createMediaPlugins(media: MediaEngine): VortexPlugin[] {
                 return;
               }
             }
-            const ytdlpArgs = [
-              '-x',
-              '--audio-format',
-              'mp3',
-              '--max-filesize',
-              `${ctx.config.maxMb}M`,
-              ...(ctx.capabilities.ffmpeg ? ['--ffmpeg-location', ctx.capabilities.ffmpeg] : []),
-              '-o',
-              outTpl,
-              target,
-            ];
-            await execFileAsync(ctx.capabilities.ytDlp, ytdlpArgs, { timeout: 90_000 });
+            await withDecryptedCookiesFile(db, ctx.accountId, async (cookiesPath) => {
+              const ytdlpArgs = [
+                '-x',
+                '--audio-format',
+                'mp3',
+                '--max-filesize',
+                `${ctx.config.maxMb}M`,
+                ...(ctx.capabilities.ffmpeg ? ['--ffmpeg-location', ctx.capabilities.ffmpeg] : []),
+                ...(cookiesPath ? ['--cookies', cookiesPath] : []),
+                '-o',
+                outTpl,
+                target,
+              ];
+              await execFileAsync(ctx.capabilities.ytDlp!, ytdlpArgs, { timeout: 90_000 });
+            });
             const file = fs.readdirSync(outDir)[0];
             if (!file) throw new Error('yt-dlp did not produce an output file.');
             const buffer = fs.readFileSync(path.join(outDir, file));
@@ -421,11 +426,22 @@ export function createMediaPlugins(media: MediaEngine): VortexPlugin[] {
           }
           const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vortex-dl-'));
           try {
-            await execFileAsync(
-              ctx.capabilities.ytDlp,
-              ['-f', 'mp4/best', '--max-filesize', `${ctx.config.maxMb}M`, '-o', path.join(outDir, 'video.%(ext)s'), check.url.toString()],
-              { timeout: 120_000 }
-            );
+            await withDecryptedCookiesFile(db, ctx.accountId, async (cookiesPath) => {
+              await execFileAsync(
+                ctx.capabilities.ytDlp!,
+                [
+                  '-f',
+                  'mp4/best',
+                  '--max-filesize',
+                  `${ctx.config.maxMb}M`,
+                  ...(cookiesPath ? ['--cookies', cookiesPath] : []),
+                  '-o',
+                  path.join(outDir, 'video.%(ext)s'),
+                  check.url.toString(),
+                ],
+                { timeout: 120_000 }
+              );
+            });
             const file = fs.readdirSync(outDir)[0];
             if (!file) throw new Error('No file downloaded.');
             const buffer = fs.readFileSync(path.join(outDir, file));

@@ -1,0 +1,438 @@
+{
+  "generatedAt": "2026-12-25T13:28:10.207Z",
+  "endpoint": "POST /api/preview/command",
+  "items": {
+    ".ping": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".ping",
+      "summary": "Pong! Runtime latency: 0.10 ms",
+      "testedAt": "2026-12-25T13:27:22.154Z",
+      "durationMs": 212
+    },
+    ".menu": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".menu",
+      "summary": "Menu rendered (2178 chars)",
+      "testedAt": "2026-12-25T13:27:22.178Z",
+      "durationMs": 23
+    },
+    ".alive": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".alive",
+      "summary": "*Vortex is online*\nUptime: 00:00:36\nMode: public | Receipts: never\nFFm",
+      "testedAt": "2026-12-25T13:27:22.199Z",
+      "durationMs": 20
+    },
+    ".runtime": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".runtime",
+      "summary": "Runtime uptime: 00:00:36",
+      "testedAt": "2026-12-25T13:27:22.214Z",
+      "durationMs": 14
+    },
+    ".calc": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".calc (12+8)*3",
+      "summary": "(12+8)*3 = *60*",
+      "testedAt": "2026-12-25T13:27:22.227Z",
+      "durationMs": 13
+    },
+    ".qr": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".qr https://github.com/itsmecuya/vortex",
+      "summary": "PNG QR returned (3192 B)",
+      "testedAt": "2026-12-25T13:27:22.386Z",
+      "durationMs": 159
+    },
+    ".base64": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".base64 enc vortex",
+      "summary": "dm9ydGV4",
+      "testedAt": "2026-12-25T13:27:22.398Z",
+      "durationMs": 12
+    },
+    ".dice": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".dice 20",
+      "summary": "Rolled d20: *5*",
+      "testedAt": "2026-12-25T13:27:22.424Z",
+      "durationMs": 26
+    },
+    ".flip": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".flip",
+      "summary": "Coin flip: *HEADS*",
+      "testedAt": "2026-12-25T13:27:22.460Z",
+      "durationMs": 36
+    },
+    ".pick": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".pick alpha | beta | gamma",
+      "summary": "Picked: *gamma*",
+      "testedAt": "2026-12-25T13:27:22.474Z",
+      "durationMs": 14
+    },
+    ".password": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".password 16",
+      "summary": "16-char password generated",
+      "testedAt": "2026-12-25T13:27:22.486Z",
+      "durationMs": 12
+    },
+    ".fancy": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".fancy bold Vortex",
+      "summary": "𝐕𝐨𝐫𝐭𝐞𝐱",
+      "testedAt": "2026-12-25T13:27:22.499Z",
+      "durationMs": 13
+    },
+    ".bal": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".bal",
+      "summary": "*Preview Owner*\nWallet: 500\nBank: 0\nItems: none",
+      "testedAt": "2026-12-25T13:27:22.530Z",
+      "durationMs": 29
+    },
+    ".daily": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".daily",
+      "summary": "Daily reward claimed: +500 coins (streak 1).",
+      "testedAt": "2026-12-25T13:27:22.554Z",
+      "durationMs": 24
+    },
+    ".work": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".work",
+      "summary": "You earned *297* coins! Wallet: 1297",
+      "testedAt": "2026-12-25T13:27:22.563Z",
+      "durationMs": 9
+    },
+    ".shop": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".shop",
+      "summary": "Shop catalog returned",
+      "testedAt": "2026-12-25T13:27:22.572Z",
+      "durationMs": 8
+    },
+    ".inv": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".inv",
+      "summary": "Inventory: empty",
+      "testedAt": "2026-12-25T13:27:22.580Z",
+      "durationMs": 8
+    },
+    ".lb": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".lb",
+      "summary": "Leaderboard returned",
+      "testedAt": "2026-12-25T13:27:22.590Z",
+      "durationMs": 10
+    },
+    ".rich": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".rich",
+      "summary": "Rich list returned",
+      "testedAt": "2026-12-25T13:27:22.607Z",
+      "durationMs": 17
+    },
+    ".games": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".games",
+      "summary": "Games list returned",
+      "testedAt": "2026-12-25T13:27:22.626Z",
+      "durationMs": 19
+    },
+    ".wcg": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".wcg",
+      "summary": "*Word Chain started!* Starting word: *sticker* (next letter: *R*). Use",
+      "testedAt": "2026-12-25T13:27:22.634Z",
+      "durationMs": 8
+    },
+    ".wordle": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".wordle",
+      "summary": "*Wordle started!* Hidden word has *6* letters. Guess with .wordle <wor",
+      "testedAt": "2026-12-25T13:27:22.644Z",
+      "durationMs": 10
+    },
+    ".hangman": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".hangman",
+      "summary": "*Hangman started!* _ _ _ _ _ _ _ _\nGuess with .hangman <letter>.",
+      "testedAt": "2026-12-25T13:27:22.655Z",
+      "durationMs": 11
+    },
+    ".trivia": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".trivia",
+      "summary": "*Trivia:* Which port does HTTPS use by default?\nReply with the answer!",
+      "testedAt": "2026-12-25T13:27:22.672Z",
+      "durationMs": 17
+    },
+    ".scramble": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".scramble",
+      "summary": "*Unscramble:* SCRTKEI",
+      "testedAt": "2026-12-25T13:27:22.680Z",
+      "durationMs": 8
+    },
+    ".rps": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".rps rock",
+      "summary": "You: rock | Bot: scissors\n*YOU WIN*",
+      "testedAt": "2026-12-25T13:27:22.689Z",
+      "durationMs": 9
+    },
+    ".ttt": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".ttt",
+      "summary": "Tic-tac-toe board returned",
+      "testedAt": "2026-12-25T13:27:22.696Z",
+      "durationMs": 7
+    },
+    ".8ball": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".8ball ok",
+      "summary": "Magic 8-Ball: *Ask again later.*",
+      "testedAt": "2026-12-25T13:27:22.703Z",
+      "durationMs": 7
+    },
+    ".animerec": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".animerec",
+      "summary": "Recommended anime: *Steins;Gate*",
+      "testedAt": "2026-12-25T13:27:22.711Z",
+      "durationMs": 8
+    },
+    ".genusername": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".genusername",
+      "summary": "crisp_atlas_74\nswift_pulse_49\nswift_prism_19\nswift_pulse_22",
+      "testedAt": "2026-12-25T13:27:22.723Z",
+      "durationMs": 12
+    },
+    ".sudolist": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".sudolist",
+      "summary": "No sudo numbers configured.",
+      "testedAt": "2026-12-25T13:27:22.729Z",
+      "durationMs": 6
+    },
+    ".listcmd": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".listcmd",
+      "summary": "No sticker commands bound yet.",
+      "testedAt": "2026-12-25T13:27:22.735Z",
+      "durationMs": 5
+    },
+    ".aiperms": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".aiperms",
+      "summary": "AI group mode: private\nAllowed (0): none\nDenied (0): none",
+      "testedAt": "2026-12-25T13:27:22.750Z",
+      "durationMs": 15
+    },
+    ".filters": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".filters",
+      "summary": "No filters configured in this group.",
+      "testedAt": "2026-12-25T13:27:22.765Z",
+      "durationMs": 15
+    },
+    ".reminders": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".reminders",
+      "summary": "No pending reminders in this chat.",
+      "testedAt": "2026-12-25T13:27:22.781Z",
+      "durationMs": 16
+    },
+    ".jid": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".jid",
+      "summary": "Chat JID: preview-group@g.us\nYour JID: 628000000000@s.whatsapp.net",
+      "testedAt": "2026-12-25T13:27:22.791Z",
+      "durationMs": 8
+    },
+    ".time": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".time",
+      "summary": "Friday, 25 December 2026 at 20:27:22 GMT+7 (Asia/Jakarta)",
+      "testedAt": "2026-12-25T13:27:22.819Z",
+      "durationMs": 28
+    },
+    ".afk": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".afk preview-test",
+      "summary": "Preview Owner is now AFK: preview-test",
+      "testedAt": "2026-12-25T13:27:22.829Z",
+      "durationMs": 10
+    },
+    ".dl": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".dl http://127.0.0.1/test",
+      "summary": "SSRF guard rejected loopback URL",
+      "testedAt": "2026-12-25T13:27:22.844Z",
+      "durationMs": 15
+    },
+    ".short": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".short http://127.0.0.1/test",
+      "summary": "SSRF guard rejected loopback URL",
+      "testedAt": "2026-12-25T13:27:22.864Z",
+      "durationMs": 16
+    },
+    ".ss": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".ss http://127.0.0.1/test",
+      "summary": "SSRF guard rejected loopback URL",
+      "testedAt": "2026-12-25T13:27:22.878Z",
+      "durationMs": 11
+    },
+    ".kick": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".kick 628123",
+      "summary": "Preview guard reported live group socket needed",
+      "testedAt": "2026-12-25T13:27:22.894Z",
+      "durationMs": 16
+    },
+    ".link": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".link",
+      "summary": "Alias .link->.linkgroup hit live group adapter guard",
+      "testedAt": "2026-12-25T13:27:22.901Z",
+      "durationMs": 7
+    },
+    ".warnings": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".warnings",
+      "summary": "Alias .warnings->.warns executed via SQLite",
+      "testedAt": "2026-12-25T13:27:22.914Z",
+      "durationMs": 13
+    },
+    ".ai": {
+      "status": "PARTIAL",
+      "httpStatus": 200,
+      "commandText": ".ai hello",
+      "summary": "Honest missing GEMINI_API_KEY message returned",
+      "testedAt": "2026-12-25T13:27:22.919Z",
+      "durationMs": 5
+    },
+    ".ask": {
+      "status": "PARTIAL",
+      "httpStatus": 200,
+      "commandText": ".ask hello",
+      "summary": "Alias .ask->.ai honest missing-key message",
+      "testedAt": "2026-12-25T13:27:22.942Z",
+      "durationMs": 23
+    },
+    ".exportsession": {
+      "status": "PARTIAL",
+      "httpStatus": 200,
+      "commandText": ".exportsession",
+      "summary": "Security redaction verified (no credentials echoed)",
+      "testedAt": "2026-12-25T13:27:22.947Z",
+      "durationMs": 5
+    },
+    ".tomp3": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".tomp3",
+      "summary": "WAV -> MP3 (10493 B)",
+      "testedAt": "2026-12-25T13:27:23.354Z",
+      "durationMs": 182
+    },
+    ".voice": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".voice",
+      "summary": "WAV -> OGG Opus PTT (5836 B)",
+      "testedAt": "2026-12-25T13:27:23.525Z",
+      "durationMs": 170
+    },
+    ".s+a": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".s+a",
+      "summary": "MP4 -> animated WebP (4168 B)",
+      "testedAt": "2026-12-25T13:27:24.029Z",
+      "durationMs": 504
+    },
+    ".toimg": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".toimg",
+      "summary": "WebP -> PNG (1487 B)",
+      "testedAt": "2026-12-25T13:27:24.152Z",
+      "durationMs": 123
+    },
+    ".take": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".take VortexTest|Audit",
+      "summary": "EXIF rewritten WebP (716 B)",
+      "testedAt": "2026-12-25T13:27:24.172Z",
+      "durationMs": 20
+    },
+    ".tovideo": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".tovideo",
+      "summary": "Animated WebP -> MP4 via ImageMagick coalesce + FFmpeg (1931 B)",
+      "testedAt": "2026-12-25T13:27:42.166Z",
+      "durationMs": 807
+    },
+    ".sticker": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".sticker",
+      "summary": "PNG -> 512px WebP sticker (718 B)",
+      "testedAt": "2026-12-25T13:28:10.206Z",
+      "durationMs": 429
+    }
+  }
+}

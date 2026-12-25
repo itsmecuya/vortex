@@ -210,9 +210,54 @@ export class MediaEngine {
     throw new Error('Neither ImageMagick nor FFmpeg is available to decode WebP stickers.');
   }
 
-  async stickerToMp4(input: Buffer): Promise<Buffer> {
+  async stickerToMp4(input: Buffer, fps = 12): Promise<Buffer> {
     const caps = this.getCapabilities();
     if (!caps.ffmpeg) throw new Error('FFmpeg binary not found on this runtime.');
+
+    // FFmpeg 4.x cannot decode animated WebP (ANIM/ANMF chunks).
+    // When ImageMagick is available, coalesce frames to PNGs first, then encode MP4.
+    if (caps.magick) {
+      const workDir = fs.mkdtempSync(path.join(this.tmpDir, 'stk2mp4-'));
+      try {
+        const inPath = path.join(workDir, 'input.webp');
+        const outPath = path.join(workDir, 'output.mp4');
+        const framePattern = path.join(workDir, 'frame_%04d.png');
+        fs.writeFileSync(inPath, input);
+        await execFileAsync(caps.magick, [inPath, '-coalesce', framePattern], { timeout: 30_000 });
+        const frames = fs.readdirSync(workDir).filter((f) => f.startsWith('frame_') && f.endsWith('.png'));
+        if (frames.length > 0) {
+          const safeFps = Math.max(6, Math.min(30, fps));
+          await execFileAsync(
+            caps.ffmpeg,
+            [
+              '-y',
+              '-framerate',
+              String(safeFps),
+              '-i',
+              framePattern,
+              '-movflags',
+              'faststart',
+              '-pix_fmt',
+              'yuv420p',
+              '-vf',
+              'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+              '-c:v',
+              'libx264',
+              '-crf',
+              '24',
+              outPath,
+            ],
+            { timeout: 60_000 }
+          );
+          return fs.readFileSync(outPath);
+        }
+      } catch {
+        // Fall through to direct FFmpeg attempt for static WebP/GIF
+      } finally {
+        fs.rmSync(workDir, { recursive: true, force: true });
+      }
+    }
+
     return this.withTempFiles('webp', input, 'mp4', async (inPath, outPath) => {
       await execFileAsync(
         caps.ffmpeg!,

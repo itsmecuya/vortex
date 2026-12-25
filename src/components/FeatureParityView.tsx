@@ -121,6 +121,9 @@ export function FeatureParityView({ language, onLog }: FeatureParityViewProps) {
         !item.name.toLowerCase().includes(q) &&
         !item.category.toLowerCase().includes(q) &&
         !item.upstreamSource.toLowerCase().includes(q) &&
+        !item.handler.toLowerCase().includes(q) &&
+        !(item.testId ?? '').toLowerCase().includes(q) &&
+        !item.assertionResult.toLowerCase().includes(q) &&
         !item.notes.toLowerCase().includes(q)
       ) {
         return false;
@@ -222,65 +225,115 @@ export function FeatureParityView({ language, onLog }: FeatureParityViewProps) {
         </GlassButton>
       </div>
 
-      {/* Summary Metrics */}
+      {/* Summary Metrics (strictly separated) */}
       {inventory && (
-        <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+        <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
           <GlassCard compact>
             <p className="text-[11px] font-medium uppercase tracking-wide text-[var(--md-on-surface-muted)]">
-              {isId ? 'Total Item' : 'Total Items'}
+              {isId ? 'Terdaftar' : 'Registered'}
             </p>
             <p className="mt-1 text-2xl font-bold tabular-nums text-[var(--md-on-surface)]">
-              {inventory.total}
+              {inventory.summary.registered}
+              <span className="text-xs font-normal text-[var(--md-on-surface-muted)]">/{inventory.total}</span>
             </p>
             <p className="text-[11px] text-[var(--md-on-surface-muted)]">
               {inventory.pluginCount} {isId ? 'plugin' : 'plugins'} · {inventory.uniqueCommandCount} cmd
             </p>
           </GlassCard>
           <GlassCard compact>
-            <p className="text-[11px] font-medium uppercase tracking-wide text-emerald-600 dark:text-emerald-400">
-              PASS (Logic)
+            <p className="text-[11px] font-medium uppercase tracking-wide text-[var(--md-primary)]">
+              {isId ? 'Diuji (Logic)' : 'Logic Tested'}
             </p>
             <p className="mt-1 text-2xl font-bold tabular-nums text-[var(--md-on-surface)]">
-              {inventory.summary.pass}
+              {inventory.summary.logicTested}
             </p>
             <p className="text-[11px] text-[var(--md-on-surface-muted)]">
-              {isId ? 'Handler & dep siap' : 'Handler & deps ready'}
+              {inventory.summary.notRun} NOT_RUN
+            </p>
+          </GlassCard>
+          <GlassCard compact>
+            <p className="text-[11px] font-medium uppercase tracking-wide text-emerald-600 dark:text-emerald-400">
+              {isId ? 'Logic Lolos' : 'Logic Passed'}
+            </p>
+            <p className="mt-1 text-2xl font-bold tabular-nums text-[var(--md-on-surface)]">
+              {inventory.summary.logicPassed}
+            </p>
+            <p className="text-[11px] text-[var(--md-on-surface-muted)]">
+              {isId ? 'Dengan bukti assertion' : 'With assertion proof'}
             </p>
           </GlassCard>
           <GlassCard compact>
             <p className="text-[11px] font-medium uppercase tracking-wide text-amber-600 dark:text-amber-400">
-              PARTIAL
+              Partial / Blocked
             </p>
             <p className="mt-1 text-2xl font-bold tabular-nums text-[var(--md-on-surface)]">
-              {inventory.summary.partial}
+              {inventory.summary.logicPartial}
+              <span className="text-base font-medium text-rose-600 dark:text-rose-400">
+                {' '}/ {inventory.summary.logicBlocked}
+              </span>
             </p>
             <p className="text-[11px] text-[var(--md-on-surface-muted)]">
               {isId ? 'Key opsional / redaksi' : 'Optional key / redacted'}
             </p>
           </GlassCard>
           <GlassCard compact>
-            <p className="text-[11px] font-medium uppercase tracking-wide text-rose-600 dark:text-rose-400">
-              BLOCKED
+            <p className="text-[11px] font-medium uppercase tracking-wide text-sky-600 dark:text-sky-400">
+              Preview Tested
             </p>
             <p className="mt-1 text-2xl font-bold tabular-nums text-[var(--md-on-surface)]">
-              {inventory.summary.blocked}
+              {inventory.summary.previewTested}
             </p>
             <p className="text-[11px] text-[var(--md-on-surface-muted)]">
-              {isId ? 'Handler hilang' : 'Missing handlers'}
+              {inventory.summary.previewPassed} PASS via HTTP
             </p>
           </GlassCard>
-          <GlassCard compact className="col-span-2 lg:col-span-1">
+          <GlassCard compact>
             <p className="text-[11px] font-medium uppercase tracking-wide text-[var(--md-on-surface-muted)]">
-              Live WA
+              Live WA Tested
             </p>
             <p className="mt-1 text-2xl font-bold tabular-nums text-[var(--md-on-surface)]">
-              {inventory.summary.notRun}
+              {inventory.summary.liveWaTested}
             </p>
             <p className="text-[11px] text-[var(--md-on-surface-muted)]">
-              {isId ? 'NOT_RUN (belum pair)' : 'NOT_RUN (unpaired)'}
+              {isId ? 'Belum dipair' : 'Unpaired (NOT_RUN)'}
             </p>
           </GlassCard>
         </div>
+      )}
+
+      {/* Mathematical Reconciliation & Evidence Timestamps */}
+      {inventory?.reconciliation && (
+        <GlassCard compact className="space-y-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold text-[var(--md-on-surface)]">
+              {isId ? 'Rekonsiliasi Inventaris (153 + 13 = 166 vs 164 Perintah Terdaftar)' : 'Inventory Reconciliation (153 + 13 = 166 vs 164 Registered Commands)'}
+            </span>
+            <span className="font-mono text-[11px] text-[var(--md-on-surface-muted)]">
+              {inventory.reconciliation.conflicts.length === 0
+                ? '0 conflicts'
+                : `${inventory.reconciliation.conflicts.length} conflicts`}
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-x-5 gap-y-1.5 font-mono text-[11px] text-[var(--md-on-surface-variant)]">
+            <span>
+              upstream: {inventory.reconciliation.upstreamPrimaryCommands} ({inventory.reconciliation.exactPrimaryMatches} exact + {inventory.reconciliation.aliasMappedUpstream.length} alias)
+            </span>
+            <span>passive/gov: {inventory.reconciliation.passiveRuntimeFeatures}</span>
+            <span>
+              registered: {inventory.reconciliation.uniqueRegisteredCommands} / {inventory.reconciliation.registeredPlugins} plugins (+{inventory.reconciliation.extraVortexCommands.length} VORTEX-added)
+            </span>
+          </div>
+          <p className="text-[11px] text-[var(--md-on-surface-muted)]">
+            {isId ? 'Alias upstream:' : 'Alias-mapped upstream:'}{' '}
+            {inventory.reconciliation.aliasMappedUpstream.map((a) => `.${a.upstream}→.${a.mappedTo}`).join(', ')}
+            {inventory.evidenceGeneratedAt
+              ? ` · Evidence: ${new Date(inventory.evidenceGeneratedAt).toLocaleString()}`
+              : ' · Evidence: missing'}
+            {inventory.previewGeneratedAt
+              ? ` · Preview: ${new Date(inventory.previewGeneratedAt).toLocaleString()}`
+              : ' · Preview: not run'}
+          </p>
+        </GlassCard>
       )}
 
       {/* Runtime Dependency Strip */}
@@ -521,6 +574,7 @@ export function FeatureParityView({ language, onLog }: FeatureParityViewProps) {
             <option value="PASS">PASS</option>
             <option value="PARTIAL">PARTIAL</option>
             <option value="BLOCKED">BLOCKED</option>
+            <option value="NOT_RUN">NOT_RUN</option>
           </select>
         </div>
 
@@ -532,46 +586,47 @@ export function FeatureParityView({ language, onLog }: FeatureParityViewProps) {
         )}
 
         <div className="overflow-x-auto border border-[var(--md-outline-variant)] rounded-2xl">
-          <table className="w-full text-left border-collapse text-xs min-w-[760px]">
+          <table className="w-full text-left border-collapse text-xs min-w-[960px]">
             <thead>
               <tr className="bg-[var(--md-surface-container-low)] text-[var(--md-on-surface-muted)] border-b border-[var(--md-outline-variant)]">
-                <th className="py-2.5 px-3 font-semibold w-12">#</th>
+                <th className="py-2.5 px-3 font-semibold w-11">#</th>
                 <th className="py-2.5 px-3 font-semibold">{isId ? 'Fitur / Command' : 'Feature / Command'}</th>
-                <th className="py-2.5 px-3 font-semibold">{isId ? 'Kategori' : 'Category'}</th>
-                <th className="py-2.5 px-3 font-semibold">{isId ? 'Sumber Referensi' : 'Upstream'}</th>
-                <th className="py-2.5 px-3 font-semibold">{isId ? 'Dep' : 'Deps'}</th>
+                <th className="py-2.5 px-3 font-semibold">Handler</th>
+                <th className="py-2.5 px-3 font-semibold">Test ID</th>
                 <th className="py-2.5 px-3 font-semibold">Logic</th>
                 <th className="py-2.5 px-3 font-semibold">Preview</th>
                 <th className="py-2.5 px-3 font-semibold">Live WA</th>
-                <th className="py-2.5 px-3 font-semibold">{isId ? 'Catatan' : 'Notes'}</th>
+                <th className="py-2.5 px-3 font-semibold">{isId ? 'Bukti Assertion & Catatan' : 'Assertion Evidence & Notes'}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--md-outline-variant)]">
               {filteredItems.map((item) => (
-                <tr key={item.id} className="hover:bg-[var(--md-surface-container-low)]/60">
+                <tr key={item.id} className="hover:bg-[var(--md-surface-container-low)]/60 align-top">
                   <td className="py-2 px-3 font-mono text-[var(--md-on-surface-muted)] tabular-nums">
                     {item.id}
                   </td>
-                  <td className="py-2 px-3 font-mono font-semibold text-[var(--md-on-surface)]">
+                  <td className="py-2 px-3">
                     {item.name.startsWith('.') ? (
                       <button
                         type="button"
                         onClick={() => setCommandText(item.name)}
-                        className="text-left hover:text-[var(--md-primary)] hover:underline cursor-pointer"
+                        className="font-mono font-semibold text-[var(--md-on-surface)] text-left hover:text-[var(--md-primary)] hover:underline cursor-pointer"
                         title={isId ? 'Muat ke Preview Runner' : 'Load into Preview Runner'}
                       >
                         {item.name}
                       </button>
                     ) : (
-                      <span className="font-sans font-medium">{item.name}</span>
+                      <span className="font-sans font-medium text-[var(--md-on-surface)]">{item.name}</span>
                     )}
+                    <div className="text-[10px] font-mono text-[var(--md-on-surface-muted)] mt-0.5">
+                      {item.category} · {item.upstreamSource}
+                    </div>
                   </td>
-                  <td className="py-2 px-3 text-[var(--md-on-surface-variant)]">{item.category}</td>
-                  <td className="py-2 px-3 font-mono text-[11px] text-[var(--md-on-surface-muted)]">
-                    {item.upstreamSource}
+                  <td className="py-2 px-3 font-mono text-[11px] text-[var(--md-on-surface-variant)] max-w-[180px] break-words">
+                    {item.handler}
                   </td>
-                  <td className="py-2 px-3 font-mono text-[11px] text-[var(--md-on-surface-muted)]">
-                    {item.dependencies.length > 0 ? item.dependencies.join(', ') : '—'}
+                  <td className="py-2 px-3 font-mono text-[11px] text-[var(--md-on-surface-muted)] whitespace-nowrap">
+                    {item.testId ?? '—'}
                   </td>
                   <td className="py-2 px-3">
                     <span className={`inline-block px-2 py-0.5 rounded-md border font-mono text-[10px] font-semibold ${statusStyle(item.logicStatus)}`}>
@@ -588,14 +643,15 @@ export function FeatureParityView({ language, onLog }: FeatureParityViewProps) {
                       {item.liveWaStatus}
                     </span>
                   </td>
-                  <td className="py-2 px-3 text-[var(--md-on-surface-variant)] max-w-xs">
-                    {item.notes}
+                  <td className="py-2 px-3 text-[var(--md-on-surface-variant)] max-w-md space-y-0.5">
+                    <p className="text-[var(--md-on-surface)] leading-snug">{item.assertionResult}</p>
+                    <p className="text-[11px] text-[var(--md-on-surface-muted)] leading-snug">{item.notes}</p>
                   </td>
                 </tr>
               ))}
               {!loading && filteredItems.length === 0 && (
                 <tr>
-                  <td colSpan={9} className="py-8 text-center text-[var(--md-on-surface-muted)]">
+                  <td colSpan={8} className="py-8 text-center text-[var(--md-on-surface-muted)]">
                     {isId ? 'Tidak ada fitur yang cocok dengan filter.' : 'No features match the current filter.'}
                   </td>
                 </tr>

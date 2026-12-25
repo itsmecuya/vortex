@@ -8,6 +8,7 @@ import type { VortexPlugin } from '../types.ts';
 import type { VortexDatabase } from '../database.ts';
 import { normalizeDigits } from '../commandParser.ts';
 import { validateExternalHttpUrl } from '../security.ts';
+import { withDecryptedCookiesFile } from './cookiesHelper.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -521,11 +522,24 @@ export function createToolsExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
           }
           const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vortex-sp-'));
           try {
-            await execFileAsync(
-              ctx.capabilities.ytDlp,
-              ['-x', '--audio-format', 'mp3', '--max-filesize', `${ctx.config.maxMb}M`, '-o', path.join(outDir, 'track.%(ext)s'), `ytsearch1:${query}`],
-              { timeout: 90_000 }
-            );
+            await withDecryptedCookiesFile(db, ctx.accountId, async (cookiesPath) => {
+              await execFileAsync(
+                ctx.capabilities.ytDlp!,
+                [
+                  '-x',
+                  '--audio-format',
+                  'mp3',
+                  '--max-filesize',
+                  `${ctx.config.maxMb}M`,
+                  ...(ctx.capabilities.ffmpeg ? ['--ffmpeg-location', ctx.capabilities.ffmpeg] : []),
+                  ...(cookiesPath ? ['--cookies', cookiesPath] : []),
+                  '-o',
+                  path.join(outDir, 'track.%(ext)s'),
+                  `ytsearch1:${query}`,
+                ],
+                { timeout: 90_000 }
+              );
+            });
             const file = fs.readdirSync(outDir)[0];
             if (!file) throw new Error('No audio file generated.');
             await ctx.sendMedia({

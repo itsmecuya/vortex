@@ -193,20 +193,61 @@ export type ParityStatusDto = 'PASS' | 'PARTIAL' | 'BLOCKED' | 'NOT_RUN';
 export interface ParityInventoryItemDto {
   id: number;
   name: string;
+  kind: 'command' | 'passive' | 'governance';
   category: string;
   upstreamSource: string;
-  vortexImpl: string;
+  pluginId: string;
+  handler: string;
+  mappingType: 'exact' | 'alias' | 'runtime' | 'governance';
+  mappedToCommand: string | null;
   dependencies: string[];
+  actualDeps: Record<string, boolean>;
   needsLiveWhatsApp: boolean;
+  registered: boolean;
+  logicTested: boolean;
   logicStatus: ParityStatusDto;
+  testId: string | null;
+  assertionResult: string;
+  previewTested: boolean;
   previewStatus: ParityStatusDto;
   liveWaStatus: ParityStatusDto;
   notes: string;
 }
 
+export interface ParitySummaryCountsDto {
+  total: number;
+  registered: number;
+  logicTested: number;
+  logicPassed: number;
+  logicPartial: number;
+  logicBlocked: number;
+  previewTested: number;
+  previewPassed: number;
+  liveWaTested: number;
+  notRun: number;
+  pass: number;
+  partial: number;
+  blocked: number;
+}
+
+export interface ParityReconciliationDto {
+  upstreamPrimaryCommands: number;
+  passiveRuntimeFeatures: number;
+  totalInventoryItems: number;
+  registeredPlugins: number;
+  uniqueRegisteredCommands: number;
+  exactPrimaryMatches: number;
+  aliasMappedUpstream: Array<{ upstream: string; mappedTo: string }>;
+  extraVortexCommands: Array<{ command: string; pluginId: string }>;
+  conflicts: string[];
+}
+
 export interface ParityInventoryResponseDto {
   total: number;
-  summary: { pass: number; partial: number; blocked: number; notRun: number };
+  evidenceGeneratedAt: string | null;
+  previewGeneratedAt: string | null;
+  summary: ParitySummaryCountsDto;
+  reconciliation: ParityReconciliationDto;
   items: ParityInventoryItemDto[];
   pluginCount: number;
   uniqueCommandCount: number;
