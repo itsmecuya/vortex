@@ -517,89 +517,16 @@ export interface PreviewCommandResponseDto {
   error?: string;
 }
 
-const SESSION_TOKEN_KEY = 'wa_agent_api_token';
-
-function readStoredSessionToken(): string {
-  if (typeof window === 'undefined') return '';
-  try {
-    return (window.sessionStorage.getItem(SESSION_TOKEN_KEY) ?? '').trim();
-  } catch {
-    return '';
-  }
-}
-
-// Stored strictly in sessionStorage (never localStorage, never URL query params)
-let sessionApiToken = readStoredSessionToken();
-const unauthorizedListeners = new Set<(code?: string, message?: string) => void>();
-
-export class ApiAuthError extends Error {
-  readonly status = 401;
-  readonly code?: string;
-  constructor(message: string, code?: string) {
-    super(message);
-    this.name = 'ApiAuthError';
-    this.code = code;
-  }
-}
-
-export function onApiUnauthorized(listener: (code?: string, message?: string) => void): () => void {
-  unauthorizedListeners.add(listener);
-  return () => {
-    unauthorizedListeners.delete(listener);
+export function getApiHeaders(extra?: Record<string, string>): Record<string, string> {
+  return {
+    'X-Requested-With': 'wa-agent',
+    ...(extra ?? {}),
   };
 }
 
-function notifyUnauthorized(code?: string, message?: string): void {
-  clearSessionApiToken();
-  for (const listener of unauthorizedListeners) {
-    listener(code, message);
-  }
-}
-
-export function setSessionApiToken(token: string): void {
-  const clean = token.trim();
-  sessionApiToken = clean;
-  if (typeof window !== 'undefined') {
-    try {
-      if (clean) {
-        window.sessionStorage.setItem(SESSION_TOKEN_KEY, clean);
-      } else {
-        window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
-      }
-    } catch {
-      // sessionStorage unavailable; keep in memory only
-    }
-  }
-}
-
-export function clearSessionApiToken(): void {
-  setSessionApiToken('');
-}
-
-export function getSessionApiToken(): string {
-  if (!sessionApiToken) {
-    sessionApiToken = readStoredSessionToken();
-  }
-  return sessionApiToken;
-}
-
-export function getAuthHeaders(extra?: Record<string, string>): Record<string, string> {
-  const headers: Record<string, string> = { ...(extra ?? {}) };
-  const token = getSessionApiToken();
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
-  }
-  return headers;
-}
-
-export async function fetchAuthorizedBlob(url: string, init?: RequestInit): Promise<Blob> {
-  const headers = getAuthHeaders(init?.headers as Record<string, string> | undefined);
+export async function fetchApiBlob(url: string, init?: RequestInit): Promise<Blob> {
+  const headers = getApiHeaders(init?.headers as Record<string, string> | undefined);
   const res = await fetch(url, { ...init, headers });
-  if (res.status === 401) {
-    const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
-    notifyUnauthorized(data.code, data.error);
-    throw new ApiAuthError(data.error || 'Unauthorized', data.code);
-  }
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(data.error || `HTTP ${res.status}`);
@@ -608,18 +535,12 @@ export async function fetchAuthorizedBlob(url: string, init?: RequestInit): Prom
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const headers = getAuthHeaders({
+  const headers = getApiHeaders({
     ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
     ...(init?.headers as Record<string, string> | undefined),
   });
   const res = await fetch(url, { ...init, headers });
   const data = (await res.json().catch(() => ({}))) as T & { error?: string; code?: string };
-  if (res.status === 401) {
-    if (url !== '/api/health') {
-      notifyUnauthorized(data.code, data.error);
-    }
-    throw new ApiAuthError(data.error || 'Unauthorized', data.code);
-  }
   if (!res.ok) {
     throw new Error(data.error || `HTTP ${res.status}`);
   }
@@ -632,14 +553,8 @@ export const vortexApi = {
       ok: boolean;
       appName: string;
       version: string;
-      authRequired: boolean;
-      authConfigured: boolean;
+      accessMode: 'local-only' | 'preview-proxy';
     }>('/api/health'),
-
-  verifyToken: () =>
-    requestJson<{ ok: boolean; authenticated: boolean }>('/api/auth/verify', {
-      method: 'POST',
-    }),
 
   systemStatus: () =>
     requestJson<{

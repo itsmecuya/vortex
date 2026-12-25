@@ -15,7 +15,6 @@ import {
   Inbox,
   Info,
   LayoutDashboard,
-  Lock,
   Menu,
   Moon,
   PanelLeftClose,
@@ -51,13 +50,8 @@ import {
   type WaAgentPreferences,
 } from './core/corePreferences';
 import {
-  ApiAuthError,
-  clearSessionApiToken,
-  fetchAuthorizedBlob,
-  getAuthHeaders,
-  getSessionApiToken,
-  onApiUnauthorized,
-  setSessionApiToken,
+  fetchApiBlob,
+  getApiHeaders,
   vortexApi,
   type AccountWithRuntimeDto,
   type DependencyHealthReportDto,
@@ -140,41 +134,9 @@ export default function App() {
   const [explorerTab, setExplorerTab] = useState<'plugins' | 'parity'>('plugins');
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [liveMessageTick, setLiveMessageTick] = useState(0);
-  const [authConfigured, setAuthConfigured] = useState<boolean | null>(null);
-  const [authError, setAuthError] = useState<string | null>(null);
-  const [authChecking, setAuthChecking] = useState(false);
-  const [tokenInput, setTokenInput] = useState('');
-  const [authUnlocked, setAuthUnlocked] = useState(false);
 
   const isId = state.language === 'id';
   const collapsed = state.sidebarCollapsed;
-
-  const lockConsole = useCallback((message?: string) => {
-    clearSessionApiToken();
-    setAuthUnlocked(false);
-    setTokenInput('');
-    setAccounts([]);
-    setCapacity(null);
-    setRealPlugins([]);
-    setLogs([]);
-    setSelectedAccountId(null);
-    setAuthError(message ?? null);
-  }, []);
-
-  useEffect(() => {
-    return onApiUnauthorized((code, message) => {
-      if (code === 'AUTH_NOT_CONFIGURED') {
-        setAuthConfigured(false);
-      }
-      lockConsole(
-        code === 'AUTH_NOT_CONFIGURED'
-          ? isId
-            ? 'Token akses API belum diatur di environment server.'
-            : 'API access token is not configured in server environment secrets.'
-          : message || (isId ? 'Sesi akses berakhir atau token tidak valid.' : 'Session expired or token invalid.')
-      );
-    });
-  }, [isId, lockConsole]);
 
   const appendLocalLog = useCallback((level: LogLevel, message: string) => {
     const time = new Date().toLocaleTimeString('en-GB', {
@@ -210,85 +172,24 @@ export default function App() {
           message: `[${l.component}${l.accountId ? `:${l.accountId}` : ''}] ${l.message}`,
         }))
       );
-      setAuthError(null);
-      setAuthUnlocked(true);
       void vortexApi
         .dependencyHealth(false)
         .then((rep) => setDependencyReport(rep))
         .catch(() => undefined);
-    } catch (err) {
-      if (err instanceof ApiAuthError || (err instanceof Error && err.message.toLowerCase().includes('unauthorized'))) {
-        setAuthUnlocked(false);
-      }
+    } catch {
+      // Backend still starting or transiently unavailable
     }
   }, []);
 
-  const handleUnlockSubmit = useCallback(
-    async (e: React.FormEvent) => {
-      e.preventDefault();
-      const candidate = tokenInput.trim();
-      if (!candidate) {
-        setAuthError(isId ? 'Masukkan API Access Token.' : 'Enter your API Access Token.');
-        return;
-      }
-      setAuthChecking(true);
-      setAuthError(null);
-      setSessionApiToken(candidate);
-      try {
-        await vortexApi.verifyToken();
-        setTokenInput('');
-        await refreshBackendState();
-      } catch (err) {
-        clearSessionApiToken();
-        setAuthUnlocked(false);
-        setAuthError(
-          err instanceof ApiAuthError
-            ? isId
-              ? 'Token tidak valid atau ditolak server.'
-              : 'Invalid token or rejected by server.'
-            : isId
-              ? 'Gagal menghubungi server autentikasi.'
-              : 'Failed to reach authentication server.'
-        );
-      } finally {
-        setAuthChecking(false);
-      }
-    },
-    [isId, refreshBackendState, tokenInput]
-  );
-
   useEffect(() => {
-    void (async () => {
-      try {
-        const health = await vortexApi.health();
-        setAuthConfigured(Boolean(health.authConfigured));
-        if (!health.authConfigured) {
-          clearSessionApiToken();
-          setAuthUnlocked(false);
-          return;
-        }
-        if (getSessionApiToken()) {
-          try {
-            await vortexApi.verifyToken();
-            await refreshBackendState();
-          } catch {
-            clearSessionApiToken();
-            setAuthUnlocked(false);
-          }
-        } else {
-          setAuthUnlocked(false);
-        }
-      } catch {
-        // Backend still starting
-      }
-    })();
+    void refreshBackendState();
   }, [refreshBackendState]);
 
   const selectedAccount = accounts.find((a) => a.id === selectedAccountId) ?? accounts[0] ?? null;
 
   // Fetch per-account real plugin SHA-256 digests and active automation count
   useEffect(() => {
-    if (!authUnlocked || !selectedAccount) {
+    if (!selectedAccount) {
       setRealPlugins([]);
       setActiveAutomationsCount(0);
       return;
@@ -302,11 +203,10 @@ export default function App() {
       .listAutomations(id)
       .then((res) => setActiveAutomationsCount(res.rules.filter((r) => r.enabled).length))
       .catch(() => undefined);
-  }, [authUnlocked, selectedAccount?.id, route]);
+  }, [selectedAccount?.id, route]);
 
-  // Real-time SSE subscription via fetch + Authorization Bearer header (never query param tokens)
+  // Real-time SSE subscription over same-origin fetch
   useEffect(() => {
-    if (!authUnlocked) return;
     const controller = new AbortController();
     let stopped = false;
 
@@ -347,13 +247,9 @@ export default function App() {
     const connectStream = async () => {
       try {
         const response = await fetch('/api/events', {
-          headers: getAuthHeaders({ Accept: 'text/event-stream' }),
+          headers: getApiHeaders({ Accept: 'text/event-stream' }),
           signal: controller.signal,
         });
-        if (response.status === 401) {
-          lockConsole(isId ? 'Sesi berakhir atau token ditolak.' : 'Session expired or token rejected.');
-          return;
-        }
         if (!response.ok || !response.body) return;
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
@@ -387,7 +283,7 @@ export default function App() {
       stopped = true;
       controller.abort();
     };
-  }, [authUnlocked, isId, lockConsole, refreshBackendState]);
+  }, [refreshBackendState]);
 
   // Apply Material You seed, Light/Dark class, and blur scale to <html>
   useEffect(() => {
@@ -447,7 +343,7 @@ export default function App() {
     if (exporting) return;
     setExporting(true);
     try {
-      const blob = await fetchAuthorizedBlob('/api/android/export', {
+      const blob = await fetchApiBlob('/api/android/export', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -642,78 +538,7 @@ export default function App() {
         ? 'text-[var(--lg-warning-text)]'
         : 'text-[var(--md-on-surface-muted)]';
 
-  if (!authUnlocked) {
-    return (
-      <div className="min-h-screen flex items-center justify-center p-6">
-        <div className="lg-surface-elevated rounded-3xl p-8 max-w-md w-full space-y-4">
-          <div className="flex items-center gap-3">
-            <Lock className="h-5 w-5 text-[var(--md-primary)]" />
-            <h1 className="text-lg font-bold text-[var(--md-on-surface)]">
-              {isId ? `Akses API ${APP_IDENTITY.appName} Dilindungi` : `${APP_IDENTITY.appName} API Protected`}
-            </h1>
-          </div>
-          {authConfigured === false ? (
-            <div className="space-y-3">
-              <p className="text-sm text-[var(--lg-warning-text)] font-medium">
-                {isId
-                  ? 'API dikunci: VORTEX_API_TOKEN belum dikonfigurasi pada environment server.'
-                  : 'API locked: VORTEX_API_TOKEN is not configured in server environment secrets.'}
-              </p>
-              <p className="text-xs text-[var(--md-on-surface-muted)] leading-relaxed">
-                {isId
-                  ? 'Tambahkan variabel environment VORTEX_API_TOKEN melalui Settings → Secrets di server, lalu muat ulang halaman ini. WA AGENT tidak pernah membuat token palsu atau membuka API tanpa autentikasi.'
-                  : 'Configure the VORTEX_API_TOKEN environment variable in Settings → Secrets on the server, then reload this page. WA AGENT never generates fake tokens or exposes APIs without authentication.'}
-              </p>
-              <button
-                type="button"
-                onClick={() => window.location.reload()}
-                className="w-full h-10 rounded-xl bg-[var(--md-secondary-container)] text-[var(--md-primary)] text-sm font-semibold cursor-pointer"
-              >
-                {isId ? 'Periksa Ulang Status Server' : 'Recheck Server Status'}
-              </button>
-            </div>
-          ) : (
-            <>
-              <p className="text-sm text-[var(--md-on-surface-muted)]">
-                {isId
-                  ? 'Masukkan API Access Token yang dikonfigurasi di server. Token hanya disimpan di sessionStorage tab ini dan dikirim melalui header Authorization.'
-                  : 'Enter the configured server API Access Token. It is stored only in this tab’s sessionStorage and sent via the Authorization header.'}
-              </p>
-              {authError && (
-                <p role="alert" className="text-xs font-medium text-[var(--lg-error-text)]">
-                  {authError}
-                </p>
-              )}
-              <form onSubmit={(e) => void handleUnlockSubmit(e)} className="space-y-3">
-                <input
-                  type="password"
-                  autoComplete="off"
-                  value={tokenInput}
-                  onChange={(e) => setTokenInput(e.target.value)}
-                  placeholder="API Access Token"
-                  disabled={authChecking}
-                  className="w-full h-11 px-4 rounded-xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-sm text-[var(--md-on-surface)]"
-                />
-                <button
-                  type="submit"
-                  disabled={authChecking}
-                  className="w-full h-11 rounded-xl bg-[var(--md-primary)] text-[var(--md-on-primary)] text-sm font-semibold disabled:opacity-60 cursor-pointer"
-                >
-                  {authChecking
-                    ? isId
-                      ? 'Memverifikasi…'
-                      : 'Verifying…'
-                    : isId
-                      ? 'Buka Studio'
-                      : 'Unlock Studio'}
-                </button>
-              </form>
-            </>
-          )}
-        </div>
-      </div>
-    );
-  }
+
 
   return (
     <div className="min-h-screen flex flex-col lg:flex-row">
@@ -835,17 +660,6 @@ export default function App() {
               ))}
             </div>
           )}
-          <button
-            type="button"
-            onClick={() => lockConsole()}
-            title={collapsed ? (isId ? 'Kunci Studio' : 'Lock Studio') : undefined}
-            className={`w-full flex items-center rounded-xl text-xs font-medium text-[var(--md-on-surface-variant)] hover:bg-[var(--md-surface-container-low)] hover:text-[var(--lg-error-text)] transition-colors cursor-pointer ${
-              collapsed ? 'justify-center p-2' : 'gap-2 px-2.5 py-1.5'
-            }`}
-          >
-            <Lock className="h-3.5 w-3.5 shrink-0" />
-            {!collapsed && <span>{isId ? 'Kunci Studio' : 'Lock Studio'}</span>}
-          </button>
           <p className={`text-[11px] font-mono tabular-nums text-[var(--md-on-surface-muted)] ${collapsed ? 'text-center' : ''}`}>
             {collapsed
               ? `v${APP_IDENTITY.versionName}`

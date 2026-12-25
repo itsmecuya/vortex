@@ -1,191 +1,337 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { timingSafeTokenEqual } from '../security.ts';
-import { createApp } from '../../server.ts';
+import {
+  createApp,
+  extractHostname,
+  isLoopbackAddress,
+  isLoopbackHostname,
+  resolveServerBindHost,
+} from '../../server.ts';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
 async function withServer(
-  envToken: string | undefined,
-  fn: (baseUrl: string, shutdown: () => Promise<void>) => Promise<void>
+  options: { allowedHosts?: string[]; previewProxyMode?: boolean },
+  fn: (baseUrl: string, port: number, dataDir: string) => Promise<void>
 ): Promise<void> {
-  const prev = process.env.VORTEX_API_TOKEN;
-  if (envToken === undefined) {
-    delete process.env.VORTEX_API_TOKEN;
-  } else {
-    process.env.VORTEX_API_TOKEN = envToken;
-  }
-
   const dataDir = makeTempDir('wa-agent-sec-');
-  const { app, manager } = await createApp({ dataDir, skipFrontend: true });
+  const { app, manager } = await createApp({
+    dataDir,
+    skipFrontend: true,
+    allowedHosts: options.allowedHosts,
+    previewProxyMode: options.previewProxyMode ?? false,
+  });
   const server = app.listen(0, '127.0.0.1');
   await new Promise<void>((resolve) => server.once('listening', resolve));
   const { port } = server.address() as AddressInfo;
   const baseUrl = `http://127.0.0.1:${port}`;
 
-  const shutdown = async () => {
-    await manager.shutdownAll();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  };
-
   try {
-    await fn(baseUrl, shutdown);
+    await fn(baseUrl, port, dataDir);
   } finally {
-    try {
-      await shutdown();
-    } catch {
-      // already closed
-    }
-    if (prev === undefined) {
-      delete process.env.VORTEX_API_TOKEN;
-    } else {
-      process.env.VORTEX_API_TOKEN = prev;
-    }
+    await manager.shutdownAll().catch(() => undefined);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 }
 
-const PROTECTED_ROUTE_PROBES: Array<{ method: string; path: string; body?: string }> = [
-  { method: 'POST', path: '/api/auth/verify' },
-  { method: 'GET', path: '/api/system/status' },
-  { method: 'GET', path: '/api/system/dependencies' },
-  { method: 'GET', path: '/api/parity/inventory' },
-  { method: 'GET', path: '/api/events' },
-  { method: 'GET', path: '/api/accounts' },
-  { method: 'POST', path: '/api/accounts', body: JSON.stringify({ label: 'Unauth' }) },
-  { method: 'POST', path: '/api/accounts/test/start' },
-  { method: 'POST', path: '/api/accounts/test/stop' },
-  { method: 'POST', path: '/api/accounts/test/pairing-code', body: JSON.stringify({ phoneNumber: '628123456789' }) },
-  { method: 'POST', path: '/api/accounts/test/logout' },
-  { method: 'DELETE', path: '/api/accounts/test' },
-  { method: 'GET', path: '/api/accounts/test/chats' },
-  { method: 'GET', path: '/api/accounts/test/media/item1' },
-  { method: 'GET', path: '/api/accounts/test/view-once-status' },
-  { method: 'GET', path: '/api/accounts/test/automations' },
-  { method: 'GET', path: '/api/accounts/test/plugins' },
-  { method: 'GET', path: '/api/accounts/test/channels' },
-  { method: 'POST', path: '/api/accounts/test/channels/inspect' },
-  { method: 'POST', path: '/api/accounts/test/channels/follow', body: JSON.stringify({ confirm: true }) },
-  { method: 'GET', path: '/api/channels/policy' },
-  { method: 'GET', path: '/api/accounts/test/contacts' },
-  { method: 'GET', path: '/api/accounts/test/sync-status' },
-  { method: 'GET', path: '/api/accounts/test/vault' },
-  { method: 'GET', path: '/api/logs' },
-  { method: 'DELETE', path: '/api/logs' },
-  { method: 'GET', path: '/api/android/manifest' },
-  { method: 'POST', path: '/api/android/export', body: '{}' },
-];
+function rawHttpRequest(params: {
+  port: number;
+  method?: string;
+  path: string;
+  headers?: Record<string, string>;
+  body?: string;
+}): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: params.port,
+        method: params.method ?? 'GET',
+        path: params.path,
+        headers: params.headers,
+      },
+      (res) => {
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          data += chunk;
+        });
+        res.on('end', () => {
+          resolve({ status: res.statusCode ?? 0, headers: res.headers, body: data });
+        });
+      }
+    );
+    req.on('error', reject);
+    if (params.body) {
+      req.write(params.body);
+    }
+    req.end();
+  });
+}
 
-test('Security: timingSafeTokenEqual compares safely across equal, unequal, and mismatched lengths', () => {
-  assert.equal(timingSafeTokenEqual('abc-123', 'abc-123'), true);
-  assert.equal(timingSafeTokenEqual('abc-123', 'abc-124'), false);
-  assert.equal(timingSafeTokenEqual('short', 'much-longer-secret-value'), false);
+test('Security: bind host defaults to loopback and refuses unauthenticated public mode outside preview proxy', () => {
+  assert.equal(isLoopbackHostname('127.0.0.1'), true);
+  assert.equal(isLoopbackHostname('localhost'), true);
+  assert.equal(isLoopbackHostname('::1'), true);
+  assert.equal(isLoopbackHostname('0.0.0.0'), false);
+  assert.equal(isLoopbackAddress('::ffff:127.0.0.1'), true);
+  assert.equal(isLoopbackAddress('192.168.1.50'), false);
+  assert.equal(extractHostname('[::1]:3000'), '::1');
+  assert.equal(extractHostname('localhost:3000'), 'localhost');
+
+  const localBind = resolveServerBindHost({}, ['node', 'server.ts']);
+  assert.deepEqual(localBind, { host: '127.0.0.1', previewProxyMode: false });
+
+  assert.throws(
+    () => resolveServerBindHost({ PUBLIC_MODE: 'true' }, ['node', 'server.ts']),
+    /Public network mode is blocked/i
+  );
+  assert.throws(
+    () => resolveServerBindHost({ WA_AGENT_PUBLIC: 'true' }, ['node', 'server.ts']),
+    /Public network mode is blocked/i
+  );
+  assert.throws(
+    () => resolveServerBindHost({ HOST: '0.0.0.0' }, ['node', 'server.ts']),
+    /Refusing to bind unauthenticated API/i
+  );
+  assert.throws(
+    () => resolveServerBindHost({}, ['node', 'server.ts', '--host', '0.0.0.0']),
+    /Refusing to bind unauthenticated API/i
+  );
+
+  const previewBind = resolveServerBindHost(
+    {
+      APP_URL: 'https://preview.example.run.app',
+      NG_ALLOWED_HOSTS: 'preview.example.run.app',
+      GOOGLE_RUNTIME: 'nodejs22',
+    },
+    ['node', 'server.ts', '--host', '0.0.0.0']
+  );
+  assert.deepEqual(previewBind, { host: '0.0.0.0', previewProxyMode: true });
 });
 
-test('Security: server fails closed with 401 on all protected routes when VORTEX_API_TOKEN is unset', async () => {
-  await withServer(undefined, async (baseUrl) => {
+test('API access: Dashboard and Studio Inbox routes work locally without VORTEX_API_TOKEN or /api/auth/verify', async () => {
+  await withServer({ previewProxyMode: false }, async (baseUrl, port) => {
     const healthRes = await fetch(`${baseUrl}/api/health`);
     assert.equal(healthRes.status, 200);
     assert.equal(healthRes.headers.get('cache-control'), 'no-store');
+    assert.equal(healthRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(healthRes.headers.get('access-control-allow-origin'), null);
     const health = (await healthRes.json()) as Record<string, unknown>;
-    assert.deepEqual(Object.keys(health).sort(), [
-      'appName',
-      'authConfigured',
-      'authRequired',
-      'ok',
-      'version',
-    ]);
-    assert.equal(health.ok, true);
-    assert.equal(health.authRequired, true);
-    assert.equal(health.authConfigured, false);
+    assert.deepEqual(health, {
+      ok: true,
+      appName: 'WA AGENT',
+      version: '1.0.0',
+      accessMode: 'local-only',
+    });
 
-    for (const probe of PROTECTED_ROUTE_PROBES) {
-      const res = await fetch(`${baseUrl}${probe.path}`, {
-        method: probe.method,
-        headers: probe.body ? { 'Content-Type': 'application/json' } : undefined,
-        body: probe.body,
-      });
-      assert.equal(res.status, 401, `Expected 401 for ${probe.method} ${probe.path} when unconfigured`);
-      assert.equal(res.headers.get('cache-control'), 'no-store');
-      const data = (await res.json()) as { code?: string };
-      assert.equal(data.code, 'AUTH_NOT_CONFIGURED');
-    }
+    // Legacy token verify endpoint is removed (pass same-origin header so it reaches routing)
+    const verifyRes = await fetch(`${baseUrl}/api/auth/verify`, {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'wa-agent' },
+    });
+    assert.equal(verifyRes.status, 404);
+
+    // Core Dashboard routes succeed without any Authorization header
+    const statusRes = await fetch(`${baseUrl}/api/system/status`);
+    assert.equal(statusRes.status, 200);
+    const statusText = await statusRes.text();
+    assert.equal(statusText.includes('AUTH_NOT_CONFIGURED'), false);
+
+    const accountsRes = await fetch(`${baseUrl}/api/accounts`);
+    assert.equal(accountsRes.status, 200);
+    assert.equal(accountsRes.headers.get('access-control-allow-origin'), null);
+
+    // Create an account and confirm Studio Inbox chats endpoint works without token
+    const createRes = await rawHttpRequest({
+      port,
+      method: 'POST',
+      path: '/api/accounts',
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        Origin: `http://127.0.0.1:${port}`,
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'wa-agent',
+      },
+      body: JSON.stringify({ label: 'Local Test Account' }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = JSON.parse(createRes.body) as { account: { id: string } };
+
+    const chatsRes = await fetch(`${baseUrl}/api/accounts/${created.account.id}/chats`);
+    assert.equal(chatsRes.status, 200);
+    const chatsData = (await chatsRes.json()) as { items: unknown[]; total: number };
+    assert.equal(chatsData.total, 0);
+    assert.deepEqual(chatsData.items, []);
+
+    const logsRes = await fetch(`${baseUrl}/api/logs`);
+    assert.equal(logsRes.status, 200);
+
+    const policyRes = await fetch(`${baseUrl}/api/channels/policy`);
+    assert.equal(policyRes.status, 200);
+
+    // SSE stream opens without token
+    const controller = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/api/events`, {
+      headers: { Accept: 'text/event-stream', 'X-Requested-With': 'wa-agent' },
+      signal: controller.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    assert.match(sseRes.headers.get('content-type') || '', /text\/event-stream/);
+    controller.abort();
   });
 });
 
-test('Security: Bearer-only enforcement rejects missing, query-param, x-vortex-token, and invalid tokens without leaking secrets', async () => {
-  const configured = crypto.randomBytes(24).toString('hex');
-  const badToken = 'wrong-token-value-never-echo';
-
-  await withServer(configured, async (baseUrl) => {
-    // Health reports configured without leaking token or sensitive data
-    const healthRes = await fetch(`${baseUrl}/api/health`);
-    assert.equal(healthRes.status, 200);
-    const healthText = await healthRes.text();
-    assert.equal(healthText.includes(configured), false);
-    const health = JSON.parse(healthText) as Record<string, unknown>;
-    assert.equal(health.authRequired, true);
-    assert.equal(health.authConfigured, true);
-    assert.equal('db' in health, false);
-    assert.equal('binaries' in health, false);
-    assert.equal('node' in health, false);
-
-    // Every sensitive route group rejects missing token with 401
-    for (const probe of PROTECTED_ROUTE_PROBES) {
-      const res = await fetch(`${baseUrl}${probe.path}`, {
-        method: probe.method,
-        headers: probe.body ? { 'Content-Type': 'application/json' } : undefined,
-        body: probe.body,
-      });
-      assert.equal(res.status, 401, `Expected 401 without token on ${probe.method} ${probe.path}`);
-    }
-
-    // Query param token MUST be rejected
-    const queryRes = await fetch(`${baseUrl}/api/accounts?token=${encodeURIComponent(configured)}`);
-    assert.equal(queryRes.status, 401);
-
-    // Legacy x-vortex-token header MUST be rejected
-    const legacyHeaderRes = await fetch(`${baseUrl}/api/accounts`, {
-      headers: { 'x-vortex-token': configured },
+test('Security: Host spoofing, cross-site Origin, null Origin, Referer mismatch, OPTIONS preflight, and CSRF probes are blocked', async () => {
+  await withServer({ previewProxyMode: false }, async (_baseUrl, port) => {
+    // Spoofed Host header (DNS rebinding protection)
+    const badHost = await rawHttpRequest({
+      port,
+      path: '/api/accounts',
+      headers: { Host: 'evil.example' },
     });
-    assert.equal(legacyHeaderRes.status, 401);
+    assert.equal(badHost.status, 403);
+    assert.equal((JSON.parse(badHost.body) as { code?: string }).code, 'HOST_NOT_ALLOWED');
 
-    // Invalid Bearer token MUST return 401 and never leak either token
-    const invalidRes = await fetch(`${baseUrl}/api/accounts`, {
-      headers: { Authorization: `Bearer ${badToken}` },
+    // Cross-site Origin on GET
+    const badOriginGet = await rawHttpRequest({
+      port,
+      path: '/api/accounts',
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        Origin: 'https://evil.example',
+      },
     });
-    assert.equal(invalidRes.status, 401);
-    const invalidText = await invalidRes.text();
-    assert.equal(invalidText.includes(configured), false);
-    assert.equal(invalidText.includes(badToken), false);
-    assert.equal((JSON.parse(invalidText) as { code?: string }).code, 'INVALID_TOKEN');
+    assert.equal(badOriginGet.status, 403);
+    assert.equal((JSON.parse(badOriginGet.body) as { code?: string }).code, 'ORIGIN_NOT_ALLOWED');
 
-    // Valid Bearer token succeeds across login verify and authorized API calls
-    const authHeaders = { Authorization: `Bearer ${configured}` };
-    const verifyRes = await fetch(`${baseUrl}/api/auth/verify`, { method: 'POST', headers: authHeaders });
-    assert.equal(verifyRes.status, 200);
-    assert.deepEqual(await verifyRes.json(), { ok: true, authenticated: true });
+    // Cross-site Origin on POST
+    const badOriginPost = await rawHttpRequest({
+      port,
+      method: 'POST',
+      path: '/api/accounts',
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        Origin: 'https://evil.example',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ label: 'Blocked' }),
+    });
+    assert.equal(badOriginPost.status, 403);
+    assert.equal((JSON.parse(badOriginPost.body) as { code?: string }).code, 'ORIGIN_NOT_ALLOWED');
 
-    const accRes = await fetch(`${baseUrl}/api/accounts`, { headers: authHeaders });
-    assert.equal(accRes.status, 200);
-    assert.equal(accRes.headers.get('cache-control'), 'no-store');
+    // Opaque null Origin
+    const nullOrigin = await rawHttpRequest({
+      port,
+      path: '/api/system/status',
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        Origin: 'null',
+      },
+    });
+    assert.equal(nullOrigin.status, 403);
+    assert.equal((JSON.parse(nullOrigin.body) as { code?: string }).code, 'ORIGIN_NOT_ALLOWED');
 
-    const statusRes = await fetch(`${baseUrl}/api/system/status`, { headers: authHeaders });
-    assert.equal(statusRes.status, 200);
+    // Sec-Fetch-Site: cross-site
+    const crossSiteFetch = await rawHttpRequest({
+      port,
+      path: '/api/accounts',
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        'Sec-Fetch-Site': 'cross-site',
+      },
+    });
+    assert.equal(crossSiteFetch.status, 403);
+    assert.equal((JSON.parse(crossSiteFetch.body) as { code?: string }).code, 'CROSS_SITE_BLOCKED');
 
-    const policyRes = await fetch(`${baseUrl}/api/channels/policy`, { headers: authHeaders });
-    assert.equal(policyRes.status, 200);
+    // Mismatched Referer without Origin on state-changing POST
+    const badReferer = await rawHttpRequest({
+      port,
+      method: 'POST',
+      path: '/api/accounts',
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        Referer: 'https://evil.example/form',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ label: 'Blocked' }),
+    });
+    assert.equal(badReferer.status, 403);
+    assert.equal((JSON.parse(badReferer.body) as { code?: string }).code, 'ORIGIN_NOT_ALLOWED');
 
-    // Token revocation / rotation invalidates previous session immediately
-    process.env.VORTEX_API_TOKEN = crypto.randomBytes(24).toString('hex');
-    const revokedRes = await fetch(`${baseUrl}/api/accounts`, { headers: authHeaders });
-    assert.equal(revokedRes.status, 401);
+    // Browser-initiated POST missing Origin, Referer, same-origin Sec-Fetch-Site, and X-Requested-With
+    const missingCsrfHeaders = await rawHttpRequest({
+      port,
+      method: 'POST',
+      path: '/api/accounts',
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        'Sec-Fetch-Mode': 'cors',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ label: 'Blocked' }),
+    });
+    assert.equal(missingCsrfHeaders.status, 403);
+    assert.equal((JSON.parse(missingCsrfHeaders.body) as { code?: string }).code, 'CSRF_CHECK_FAILED');
+
+    // OPTIONS preflight is rejected (no wildcard CORS)
+    const preflight = await rawHttpRequest({
+      port,
+      method: 'OPTIONS',
+      path: '/api/accounts',
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        'Access-Control-Request-Method': 'POST',
+      },
+    });
+    assert.equal(preflight.status, 403);
+    assert.equal(preflight.headers['access-control-allow-origin'], undefined);
+  });
+});
+
+test('Security: preview-proxy mode allows exact allowed host/origin while still rejecting third-party origins', async () => {
+  const allowedHost = 'ais-dev-test.asia-southeast1.run.app';
+  await withServer({ previewProxyMode: true, allowedHosts: [allowedHost] }, async (_baseUrl, port) => {
+    const okRes = await rawHttpRequest({
+      port,
+      path: '/api/health',
+      headers: {
+        Host: allowedHost,
+        'X-Forwarded-Host': allowedHost,
+        Origin: `https://${allowedHost}`,
+        'Sec-Fetch-Site': 'same-origin',
+      },
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal((JSON.parse(okRes.body) as { accessMode?: string }).accessMode, 'preview-proxy');
+
+    const badOrigin = await rawHttpRequest({
+      port,
+      path: '/api/accounts',
+      headers: {
+        Host: allowedHost,
+        'X-Forwarded-Host': allowedHost,
+        Origin: 'https://attacker.example',
+      },
+    });
+    assert.equal(badOrigin.status, 403);
+
+    const badForwardedHost = await rawHttpRequest({
+      port,
+      path: '/api/accounts',
+      headers: {
+        Host: allowedHost,
+        'X-Forwarded-Host': 'attacker.example',
+      },
+    });
+    assert.equal(badForwardedHost.status, 403);
   });
 });

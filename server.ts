@@ -16,7 +16,6 @@ import {
   resolveSafeSubpath,
   sanitizeAccountId,
   sanitizeErrorMessage,
-  timingSafeTokenEqual,
   VERIFIED_CUYARA_CHANNELS,
   type AccessListFeature,
   type AccessListType,
@@ -104,37 +103,243 @@ const accountConfigPatchSchema = z
   })
   .strict();
 
-function getConfiguredApiToken(): string {
-  return process.env.VORTEX_API_TOKEN?.trim() || '';
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
+const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+export function isLoopbackHostname(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return LOOPBACK_HOSTS.has(lower);
 }
 
-function requireApiToken(req: Request, res: Response, next: NextFunction): void {
-  res.setHeader('Cache-Control', 'no-store');
-  const configuredToken = getConfiguredApiToken();
-  if (!configuredToken) {
-    res.status(401).json({
-      error: 'Unauthorized: server API access token is not configured. Set VORTEX_API_TOKEN in environment secrets.',
-      code: 'AUTH_NOT_CONFIGURED',
-    });
-    return;
+export function isLoopbackAddress(addr: string | undefined): boolean {
+  if (!addr) return false;
+  const clean = addr.trim().toLowerCase();
+  return clean === '127.0.0.1' || clean === '::1' || clean === '::ffff:127.0.0.1';
+}
+
+export function extractHostname(rawHost: string | undefined): string | null {
+  if (!rawHost) return null;
+  const first = rawHost.split(',')[0]?.trim().toLowerCase();
+  if (!first || /\s/.test(first)) return null;
+  try {
+    // Wrap bare IPv6 literals if needed
+    const parsed = first.startsWith('[')
+      ? new URL(`http://${first}`)
+      : first.includes(':') && first.indexOf(':') !== first.lastIndexOf(':')
+        ? new URL(`http://[${first}]`)
+        : new URL(`http://${first}`);
+    return parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '') || null;
+  } catch {
+    return null;
   }
-  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
-  if (!authHeader.startsWith('Bearer ')) {
-    res.status(401).json({
-      error: 'Unauthorized: valid Authorization Bearer token required.',
-      code: 'AUTH_REQUIRED',
-    });
-    return;
+}
+
+export function isPreviewProxyRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(
+    env.APP_URL?.trim() &&
+      env.NG_ALLOWED_HOSTS?.trim() &&
+      env.GOOGLE_RUNTIME?.trim()
+  );
+}
+
+function collectAllowedHosts(extraAllowedHosts?: string[], env: NodeJS.ProcessEnv = process.env): Set<string> {
+  const allowed = new Set<string>(LOOPBACK_HOSTS);
+  for (const host of extraAllowedHosts ?? []) {
+    const parsed = extractHostname(host);
+    if (parsed) allowed.add(parsed);
   }
-  const supplied = authHeader.slice(7).trim();
-  if (!supplied || !timingSafeTokenEqual(supplied, configuredToken)) {
-    res.status(401).json({
-      error: 'Unauthorized: invalid API access token.',
-      code: 'INVALID_TOKEN',
-    });
-    return;
+  if (isPreviewProxyRuntime(env)) {
+    for (const entry of (env.NG_ALLOWED_HOSTS || '').split(',')) {
+      const parsed = extractHostname(entry);
+      if (parsed) allowed.add(parsed);
+    }
+    try {
+      const appUrlHost = new URL(env.APP_URL!.trim()).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      if (appUrlHost) allowed.add(appUrlHost);
+    } catch {
+      // Ignore malformed APP_URL
+    }
   }
-  next();
+  return allowed;
+}
+
+function readCliHostArg(argv: string[] = process.argv): string | undefined {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--host' && typeof argv[i + 1] === 'string') {
+      return argv[i + 1].trim();
+    }
+    if (arg.startsWith('--host=')) {
+      return arg.slice('--host='.length).trim();
+    }
+  }
+  return undefined;
+}
+
+export function resolveServerBindHost(
+  env: NodeJS.ProcessEnv = process.env,
+  argv: string[] = process.argv
+): { host: string; previewProxyMode: boolean } {
+  const previewProxyMode = isPreviewProxyRuntime(env);
+  const publicFlag =
+    env.PUBLIC_MODE?.trim().toLowerCase() === 'true' ||
+    env.WA_AGENT_PUBLIC?.trim().toLowerCase() === 'true';
+  if (publicFlag) {
+    throw new Error(
+      'Public network mode is blocked: WA AGENT runs without API token authentication and must not be exposed directly to the public internet without external authentication.'
+    );
+  }
+
+  const requestedHost = (env.HOST?.trim() || readCliHostArg(argv) || '').toLowerCase();
+  if (!requestedHost) {
+    return {
+      host: previewProxyMode ? '0.0.0.0' : '127.0.0.1',
+      previewProxyMode,
+    };
+  }
+
+  if (isLoopbackHostname(requestedHost)) {
+    return { host: requestedHost, previewProxyMode };
+  }
+
+  if (previewProxyMode && requestedHost === '0.0.0.0') {
+    return { host: '0.0.0.0', previewProxyMode: true };
+  }
+
+  throw new Error(
+    `Refusing to bind unauthenticated API to non-loopback host "${requestedHost}". Run locally on 127.0.0.1/localhost or place the server behind an authenticated reverse proxy.`
+  );
+}
+
+function createAccessGuardMiddleware(options: {
+  allowedHosts: Set<string>;
+  previewProxyMode: boolean;
+}) {
+  const { allowedHosts, previewProxyMode } = options;
+
+  return function requireLocalOrTrustedOrigin(req: Request, res: Response, next: NextFunction): void {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Vary', 'Origin, Host');
+
+    if (!previewProxyMode && !isLoopbackAddress(req.socket?.remoteAddress)) {
+      res.status(403).json({
+        error: 'Forbidden: WA AGENT API is restricted to localhost in local mode.',
+        code: 'LOCAL_ACCESS_ONLY',
+      });
+      return;
+    }
+
+    const requestHostname = extractHostname(req.headers.host);
+    const forwardedHostname = previewProxyMode
+      ? extractHostname(
+          typeof req.headers['x-forwarded-host'] === 'string'
+            ? req.headers['x-forwarded-host']
+            : undefined
+        )
+      : null;
+    const effectiveHost = forwardedHostname || requestHostname;
+
+    if (!requestHostname || !allowedHosts.has(requestHostname)) {
+      res.status(403).json({
+        error: 'Forbidden: request Host header is not allowed.',
+        code: 'HOST_NOT_ALLOWED',
+      });
+      return;
+    }
+    if (forwardedHostname && !allowedHosts.has(forwardedHostname)) {
+      res.status(403).json({
+        error: 'Forbidden: forwarded Host header is not allowed.',
+        code: 'HOST_NOT_ALLOWED',
+      });
+      return;
+    }
+
+    const secFetchSite =
+      typeof req.headers['sec-fetch-site'] === 'string'
+        ? req.headers['sec-fetch-site'].trim().toLowerCase()
+        : '';
+    if (secFetchSite === 'cross-site') {
+      res.status(403).json({
+        error: 'Forbidden: cross-site API requests are blocked.',
+        code: 'CROSS_SITE_BLOCKED',
+      });
+      return;
+    }
+
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    let validSameHostOrigin = false;
+    if (originHeader) {
+      if (originHeader.toLowerCase() === 'null') {
+        res.status(403).json({
+          error: 'Forbidden: opaque or null Origin is not allowed.',
+          code: 'ORIGIN_NOT_ALLOWED',
+        });
+        return;
+      }
+      let originHost: string | null = null;
+      try {
+        const parsedOrigin = new URL(originHeader);
+        if (parsedOrigin.protocol === 'http:' || parsedOrigin.protocol === 'https:') {
+          originHost = parsedOrigin.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+        }
+      } catch {
+        originHost = null;
+      }
+      if (!originHost || !allowedHosts.has(originHost) || originHost !== effectiveHost) {
+        res.status(403).json({
+          error: 'Forbidden: request Origin does not match allowed host.',
+          code: 'ORIGIN_NOT_ALLOWED',
+        });
+        return;
+      }
+      validSameHostOrigin = true;
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.status(403).json({
+        error: 'Forbidden: cross-origin preflight requests are not enabled.',
+        code: 'PREFLIGHT_BLOCKED',
+      });
+      return;
+    }
+
+    if (STATE_CHANGING_METHODS.has(req.method.toUpperCase()) && !validSameHostOrigin) {
+      const refererHeader = typeof req.headers.referer === 'string' ? req.headers.referer.trim() : '';
+      let validSameHostReferer = false;
+      if (refererHeader) {
+        let refHost: string | null = null;
+        try {
+          const parsedRef = new URL(refererHeader);
+          if (parsedRef.protocol === 'http:' || parsedRef.protocol === 'https:') {
+            refHost = parsedRef.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+          }
+        } catch {
+          refHost = null;
+        }
+        if (!refHost || !allowedHosts.has(refHost) || refHost !== effectiveHost) {
+          res.status(403).json({
+            error: 'Forbidden: request Referer does not match allowed host.',
+            code: 'ORIGIN_NOT_ALLOWED',
+          });
+          return;
+        }
+        validSameHostReferer = true;
+      }
+
+      const secFetchMode = typeof req.headers['sec-fetch-mode'] === 'string' ? req.headers['sec-fetch-mode'].trim() : '';
+      const requestedWith = typeof req.headers['x-requested-with'] === 'string' ? req.headers['x-requested-with'].trim().toLowerCase() : '';
+      if (secFetchMode && !validSameHostReferer && secFetchSite !== 'same-origin' && requestedWith !== 'wa-agent') {
+        res.status(403).json({
+          error: 'Forbidden: missing same-origin verification headers on state-changing request.',
+          code: 'CSRF_CHECK_FAILED',
+        });
+        return;
+      }
+    }
+
+    next();
+  };
 }
 
 function getGeminiClient(): GoogleGenAI | null {
@@ -183,37 +388,37 @@ function detectCategory(relPath: string): string {
 export async function createApp(options?: {
   dataDir?: string;
   skipFrontend?: boolean;
+  allowedHosts?: string[];
+  previewProxyMode?: boolean;
 }) {
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '8mb' }));
 
+  const previewProxyMode = options?.previewProxyMode ?? isPreviewProxyRuntime();
+  const allowedHosts = collectAllowedHosts(options?.allowedHosts);
+  const accessGuard = createAccessGuardMiddleware({ allowedHosts, previewProxyMode });
+
   const targetDataDir = options?.dataDir ? path.resolve(options.dataDir) : DATA_DIR;
   const manager = new MultiAccountManager(targetDataDir);
   manager.logger.info(
     'Server',
-    `WA AGENT booted (data dir initialized, API auth: ${getConfiguredApiToken() ? 'enforced' : 'locked-unconfigured'}).`
+    `WA AGENT booted (data dir initialized, access mode: ${previewProxyMode ? 'preview-proxy' : 'local-only'}).`
   );
 
-  // Public health endpoint (strictly non-sensitive status only)
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
+  // Public health endpoint (strictly non-sensitive status only, still protected against cross-site/host spoofing)
+  app.get('/api/health', accessGuard, (_req: Request, res: Response) => {
     res.json({
       ok: true,
       appName: 'WA AGENT',
       version: '1.0.0',
-      authRequired: true,
-      authConfigured: Boolean(getConfiguredApiToken()),
+      accessMode: previewProxyMode ? 'preview-proxy' : 'local-only',
     });
   });
 
-  // Protected API routes (ALL routes below require valid Authorization: Bearer token)
+  // Protected API routes (enforces localhost restriction in local mode + Host/Origin/Fetch-Metadata checks)
   const api = express.Router();
-  api.use(requireApiToken);
-
-  api.post('/auth/verify', (_req: Request, res: Response) => {
-    res.json({ ok: true, authenticated: true });
-  });
+  api.use(accessGuard);
 
   api.get('/system/status', (_req: Request, res: Response) => {
     const caps = manager.getCapabilities();
@@ -1994,10 +2199,20 @@ const isDirectEntry =
   path.resolve(process.argv[1]) === path.resolve(__filename);
 
 if (isDirectEntry) {
-  createApp()
+  let bind: { host: string; previewProxyMode: boolean };
+  try {
+    bind = resolveServerBindHost();
+  } catch (err) {
+    console.error('Refusing to start server:', sanitizeErrorMessage(err));
+    process.exit(1);
+  }
+
+  createApp({ previewProxyMode: bind.previewProxyMode })
     .then(({ app, manager }) => {
-      const server = app.listen(PORT, '0.0.0.0', () => {
-        console.log(`WA AGENT Console running at http://localhost:${PORT}`);
+      const server = app.listen(PORT, bind.host, () => {
+        console.log(
+          `WA AGENT Console running at http://${bind.host === '0.0.0.0' ? 'localhost' : bind.host}:${PORT} (mode: ${bind.previewProxyMode ? 'preview-proxy' : 'local-only'})`
+        );
       });
 
       const gracefulShutdown = async (signal: string) => {

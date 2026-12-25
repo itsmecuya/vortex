@@ -14,7 +14,7 @@
    ```bash
    npm install
    ```
-3. Copy `.env.example` to `.env` if you want optional Gemini AI (`GEMINI_API_KEY`) or API token auth (`VORTEX_API_TOKEN`, kept for backward compatibility with existing setups).
+3. Copy `.env.example` to `.env` if you want optional Gemini AI (`GEMINI_API_KEY`). No API access token is required for local use; the server binds to `127.0.0.1` by default.
 4. Build the dashboard UI:
    ```bash
    npm run build
@@ -34,7 +34,7 @@ For Windows, macOS, and Linux notes: ensure `ffmpeg`, `ffprobe`, and optionally 
 - **Automation Center & Protection**: Auto Like Status (default ON, `❤️`), Auto Download Status, centralized Whitelist/Blacklist precedence, Anti-Delete/Anti-Edit recovered copies, opt-in Auto Forward Private Chat, Contact & History Sync, Media Filters & Unlimited Mode, Story/Status HD publisher, and Official Channel Follow policy (`0/9` awaiting verified source `@newsletter` JIDs).
 - **Studio Inbox**: Real persisted WhatsApp chats (no mock/sample chats in production), media viewer/player, quoted replies, search, filters, and live composer.
 - **Read Receipt Governance**: Strict separation of `receivedAt`, `persistedAt`, `viewedInInboxAt`, and `receiptSentAt`. Default policy is `never`. Opening a chat in Studio Inbox **never** calls `sock.readMessages()`.
-- **Security**: `SecretVault` (AES-256-GCM), Android Keystore wrapper, redacted logs, outbound URL safety validation, strict path confinement, optional bearer token auth (`VORTEX_API_TOKEN`).
+- **Security**: `SecretVault` (AES-256-GCM), Android Keystore wrapper, redacted logs, outbound URL safety validation, strict path confinement, localhost-only default binding, and `Host`/`Origin`/`Sec-Fetch-Site` cross-site protection (unauthenticated public network binding is blocked).
 - **Optional AI**: Gemini integration is strictly optional; all core bot commands run with zero API key.
 
 ## Scripts

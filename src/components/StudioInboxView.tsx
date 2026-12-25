@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import type { Language } from '../core/designTokens';
 import {
-  fetchAuthorizedBlob,
+  fetchApiBlob,
   vortexApi,
   type AccountWithRuntimeDto,
   type ConversationSummaryDto,
@@ -23,7 +23,7 @@ import {
 } from '../core/apiClient';
 import { GlassCard } from './LiquidGlass';
 
-const AuthorizedMedia: React.FC<{
+const StoredMediaPreview: React.FC<{
   url: string;
   kind: StoredMessageDto['kind'];
   fileName: string;
@@ -36,7 +36,7 @@ const AuthorizedMedia: React.FC<{
     let created: string | null = null;
     setObjectUrl(null);
     setFailed(false);
-    fetchAuthorizedBlob(url)
+    fetchApiBlob(url)
       .then((blob) => {
         if (!active) return;
         created = URL.createObjectURL(blob);
@@ -467,7 +467,7 @@ export function StudioInboxView({
                       )}
 
                       {m.media && m.media.available && (
-                        <AuthorizedMedia
+                        <StoredMediaPreview
                           url={`/api/accounts/${encodeURIComponent(activeAccount.id)}/media/${encodeURIComponent(m.media.id)}`}
                           kind={m.kind}
                           fileName={m.media.fileName}
