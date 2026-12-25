@@ -8,8 +8,12 @@ import { fileURLToPath } from 'url';
 import {
   ANDROID_BUNDLE_META,
   buildAndroidProjectFiles,
-} from './src/core/androidBundle';
-import { VORTEX_PLUGINS } from './src/core/vortexCatalog';
+} from './src/core/androidBundle.ts';
+import { VORTEX_PLUGINS } from './src/core/vortexCatalog.ts';
+import {
+  buildVortexExportConfig,
+  type BuildVortexExportConfigInput,
+} from './src/utils/vortexCore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -87,7 +91,10 @@ async function createApp() {
     res.json(match);
   });
 
-  app.get('/api/android/export', async (req: Request, res: Response) => {
+  const sendAndroidZip = async (
+    res: Response,
+    exportInput: Omit<BuildVortexExportConfigInput, 'plugins' | 'meta'>
+  ) => {
     try {
       const zip = new JSZip();
       const files = buildAndroidProjectFiles();
@@ -95,38 +102,16 @@ async function createApp() {
         zip.file(file.path, file.content);
       }
 
-      const botName = typeof req.query.botName === 'string' ? req.query.botName.slice(0, 40) : 'Vortex';
-      const prefix = typeof req.query.prefix === 'string' ? req.query.prefix.slice(0, 3) : '.';
-      const mode = req.query.mode === 'public' ? 'public' : 'private';
-      const ownerNumber =
-        typeof req.query.ownerNumber === 'string'
-          ? req.query.ownerNumber.replace(/\D/g, '').slice(0, 15)
-          : '';
-      const aiName = typeof req.query.aiName === 'string' ? req.query.aiName.slice(0, 30) : 'Riri';
-      const stickerPack =
-        typeof req.query.stickerPack === 'string' ? req.query.stickerPack.slice(0, 40) : 'Vortex Core';
-      const stickerAuthor =
-        typeof req.query.stickerAuthor === 'string' ? req.query.stickerAuthor.slice(0, 40) : 'Vortex Android';
-
-      const generatedConfig = {
-        botName,
-        prefix,
-        mode,
-        ownerNumber,
-        aiName,
-        stickerPack,
-        stickerAuthor,
-        nodeVersion: ANDROID_BUNDLE_META.nodeVersion,
-        baileysVersion: ANDROID_BUNDLE_META.baileysVersion,
-        androidTargetSdk: ANDROID_BUNDLE_META.targetSdk,
-        abi: ANDROID_BUNDLE_META.abi,
-        plugins: VORTEX_PLUGINS.map((p) => ({
-          id: p.id,
-          file: p.file,
-          category: p.category,
-          commands: p.commands.map((c) => c.name),
-        })),
-      };
+      const generatedConfig = buildVortexExportConfig({
+        ...exportInput,
+        plugins: VORTEX_PLUGINS,
+        meta: {
+          nodeVersion: ANDROID_BUNDLE_META.nodeVersion,
+          baileysVersion: ANDROID_BUNDLE_META.baileysVersion,
+          targetSdk: ANDROID_BUNDLE_META.targetSdk,
+          abi: ANDROID_BUNDLE_META.abi,
+        },
+      });
 
       zip.file(
         'android/app/src/main/assets/bot-runtime/vortex.config.json',
@@ -149,6 +134,48 @@ async function createApp() {
       console.error('Export zip failed:', err);
       res.status(500).json({ error: 'Failed to generate Android project archive.' });
     }
+  };
+
+  app.post('/api/android/export', async (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      config?: Record<string, unknown>;
+      enabledPlugins?: Record<string, boolean>;
+      stickerBinds?: Array<{
+        id: string;
+        stickerHash: string;
+        label: string;
+        command: string;
+        createdAt: string;
+      }>;
+    };
+
+    const safeEnabled: Record<string, boolean> = {};
+    if (body.enabledPlugins && typeof body.enabledPlugins === 'object') {
+      for (const [k, v] of Object.entries(body.enabledPlugins)) {
+        if (typeof v === 'boolean') safeEnabled[k] = v;
+      }
+    }
+
+    await sendAndroidZip(res, {
+      config: (body.config && typeof body.config === 'object' ? body.config : {}) as Record<string, never>,
+      enabledPlugins: safeEnabled,
+      stickerBinds: Array.isArray(body.stickerBinds) ? body.stickerBinds : [],
+    });
+  });
+
+  app.get('/api/android/export', async (req: Request, res: Response) => {
+    await sendAndroidZip(res, {
+      config: {
+        botName: typeof req.query.botName === 'string' ? req.query.botName : 'Vortex',
+        prefix: typeof req.query.prefix === 'string' ? req.query.prefix : '.',
+        mode: req.query.mode === 'public' ? 'public' : 'private',
+        ownerNumber: typeof req.query.ownerNumber === 'string' ? req.query.ownerNumber : '',
+        aiName: typeof req.query.aiName === 'string' ? req.query.aiName : 'Riri',
+        stickerPack: typeof req.query.stickerPack === 'string' ? req.query.stickerPack : 'Vortex Core',
+        stickerAuthor:
+          typeof req.query.stickerAuthor === 'string' ? req.query.stickerAuthor : 'Vortex Android',
+      },
+    });
   });
 
   app.post('/api/ai/chat', async (req: Request, res: Response) => {

@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { Check, Copy, Film, Terminal } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Check, Copy, Download, Film, ImagePlus, Terminal, Trash2 } from 'lucide-react';
 import type { BotRuntimeConfig, Language } from '../core/designTokens';
 import {
   buildMediaCommand,
@@ -10,6 +10,7 @@ import { GlassButton, GlassCard } from './LiquidGlass';
 export interface MediaPipelineViewProps {
   language: Language;
   config: BotRuntimeConfig;
+  onUpdateConfig: (patch: Partial<BotRuntimeConfig>) => void;
   onLog: (level: 'FFMPEG' | 'INFO', message: string) => void;
 }
 
@@ -24,7 +25,12 @@ const PRESETS: Array<{ id: MediaPresetId; labelId: string; labelEn: string; cmd:
   { id: 'probe-info', labelId: 'Inspeksi FFprobe', labelEn: 'FFprobe Inspect', cmd: 'ffprobe' },
 ];
 
-export function MediaPipelineView({ language, config, onLog }: MediaPipelineViewProps) {
+export function MediaPipelineView({
+  language,
+  config,
+  onUpdateConfig,
+  onLog,
+}: MediaPipelineViewProps) {
   const isId = language === 'id';
   const [preset, setPreset] = useState<MediaPresetId>('sticker-fit');
   const [inputFile, setInputFile] = useState('clip_whatsapp.mp4');
@@ -35,6 +41,147 @@ export function MediaPipelineView({ language, config, onLog }: MediaPipelineView
   const [packName, setPackName] = useState(config.stickerPack);
   const [authorName, setAuthorName] = useState(config.stickerAuthor);
   const [copied, setCopied] = useState(false);
+  const [exifSaved, setExifSaved] = useState(false);
+
+  // In-browser 512x512 WebP Sticker Studio state
+  const stickerInputRef = useRef<HTMLInputElement>(null);
+  const [sourceImgUrl, setSourceImgUrl] = useState<string | null>(null);
+  const [sourceName, setSourceName] = useState<string>('');
+  const [sourceDims, setSourceDims] = useState<{ w: number; h: number } | null>(null);
+  const [fitMode, setFitMode] = useState<'contain' | 'cover'>('contain');
+  const [cornerRadius, setCornerRadius] = useState<number>(32);
+  const [webpUrl, setWebpUrl] = useState<string | null>(null);
+  const [webpSizeBytes, setWebpSizeBytes] = useState<number>(0);
+  const [webpError, setWebpError] = useState<string>('');
+  const [dragging, setDragging] = useState(false);
+
+  useEffect(() => {
+    setPackName(config.stickerPack);
+    setAuthorName(config.stickerAuthor);
+  }, [config.stickerAuthor, config.stickerPack]);
+
+  useEffect(() => {
+    return () => {
+      if (sourceImgUrl) URL.revokeObjectURL(sourceImgUrl);
+    };
+  }, [sourceImgUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (webpUrl) URL.revokeObjectURL(webpUrl);
+    };
+  }, [webpUrl]);
+
+  useEffect(() => {
+    if (!sourceImgUrl) {
+      setWebpUrl(null);
+      setWebpSizeBytes(0);
+      return;
+    }
+
+    let cancelled = false;
+    const img = new Image();
+    img.onload = () => {
+      if (cancelled) return;
+      setSourceDims({ w: img.naturalWidth, h: img.naturalHeight });
+      const canvas = document.createElement('canvas');
+      canvas.width = 512;
+      canvas.height = 512;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        setWebpError(isId ? 'Canvas tidak tersedia di browser ini.' : 'Canvas is unavailable in this browser.');
+        return;
+      }
+
+      ctx.clearRect(0, 0, 512, 512);
+      if (cornerRadius > 0) {
+        ctx.beginPath();
+        const r = Math.min(256, cornerRadius);
+        ctx.roundRect(0, 0, 512, 512, r);
+        ctx.clip();
+      }
+
+      const scale =
+        fitMode === 'cover'
+          ? Math.max(512 / img.naturalWidth, 512 / img.naturalHeight)
+          : Math.min(512 / img.naturalWidth, 512 / img.naturalHeight);
+      const drawW = img.naturalWidth * scale;
+      const drawH = img.naturalHeight * scale;
+      const dx = (512 - drawW) / 2;
+      const dy = (512 - drawH) / 2;
+      ctx.drawImage(img, dx, dy, drawW, drawH);
+
+      canvas.toBlob(
+        (blob) => {
+          if (cancelled) return;
+          if (!blob) {
+            setWebpError(
+              isId ? 'Gagal mengonversi gambar ke WebP.' : 'Failed to encode image as WebP.'
+            );
+            return;
+          }
+          setWebpError('');
+          setWebpSizeBytes(blob.size);
+          setWebpUrl((prev) => {
+            if (prev) URL.revokeObjectURL(prev);
+            return URL.createObjectURL(blob);
+          });
+        },
+        'image/webp',
+        Math.max(0.25, Math.min(1, quality / 100))
+      );
+    };
+    img.onerror = () => {
+      if (!cancelled) {
+        setWebpError(isId ? 'File gambar tidak dapat dibaca.' : 'Could not decode selected image.');
+      }
+    };
+    img.src = sourceImgUrl;
+
+    return () => {
+      cancelled = true;
+    };
+  }, [cornerRadius, fitMode, isId, quality, sourceImgUrl]);
+
+  const handleLoadStickerFile = (file?: File) => {
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setWebpError(
+        isId ? 'Pilih file gambar (PNG, JPG, WebP, atau GIF).' : 'Please select an image file (PNG, JPG, WebP, or GIF).'
+      );
+      return;
+    }
+    setWebpError('');
+    setSourceName(file.name);
+    setSourceImgUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return URL.createObjectURL(file);
+    });
+    setInputFile(file.name);
+    onLog('FFMPEG', `Loaded image "${file.name}" into in-browser 512×512 WebP Studio.`);
+  };
+
+  const handleDownloadSticker = () => {
+    if (!webpUrl) return;
+    const baseName = sourceName.replace(/\.[^.]+$/, '') || 'vortex_sticker';
+    const a = document.createElement('a');
+    a.href = webpUrl;
+    a.download = `${baseName}-512.webp`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    onLog('INFO', `Downloaded ${baseName}-512.webp (${(webpSizeBytes / 1024).toFixed(1)} KB).`);
+  };
+
+  const handleSyncExif = () => {
+    onUpdateConfig({
+      stickerPack: packName.trim() || 'Vortex Core',
+      stickerAuthor: authorName.trim() || 'Vortex Android',
+    });
+    setExifSaved(true);
+    onLog('INFO', `Saved sticker EXIF metadata to bot config: "${packName}" / "${authorName}".`);
+    window.setTimeout(() => setExifSaved(false), 1800);
+  };
 
   const result = useMemo(
     () =>
@@ -182,6 +329,16 @@ export function MediaPipelineView({ language, config, onLog }: MediaPipelineView
               </div>
             </div>
 
+            <GlassButton size="sm" variant="secondary" onClick={handleSyncExif}>
+              {exifSaved
+                ? isId
+                  ? 'EXIF Tersimpan'
+                  : 'EXIF Saved'
+                : isId
+                  ? 'Simpan Pack/Author ke Config'
+                  : 'Sync Pack/Author to Config'}
+            </GlassButton>
+
             <div>
               <div className="flex justify-between text-xs mb-1">
                 <label htmlFor="media-fps" className="text-[var(--md-on-surface-variant)]">
@@ -290,6 +447,216 @@ export function MediaPipelineView({ language, config, onLog }: MediaPipelineView
               <Film className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span className="font-mono truncate">{result.binaryPath}</span>
             </div>
+          </div>
+        </div>
+      </GlassCard>
+
+      {/* In-Browser 512x512 WebP Sticker Studio */}
+      <GlassCard className="space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-semibold text-[var(--md-on-surface)]">
+              {isId ? 'Studio Stiker WebP 512×512 (Browser)' : 'In-Browser 512×512 WebP Sticker Studio'}
+            </h3>
+            <p className="mt-0.5 text-xs text-[var(--md-on-surface-muted)]">
+              {isId
+                ? 'Ubah gambar langsung menjadi stiker WhatsApp 512×512 WebP di browser tanpa mengunggah ke server.'
+                : 'Convert any image directly into a 512×512 WhatsApp WebP sticker locally in your browser.'}
+            </p>
+          </div>
+          {sourceImgUrl && (
+            <div className="flex items-center gap-2">
+              <GlassButton
+                size="sm"
+                variant="primary"
+                icon={<Download className="h-3.5 w-3.5" />}
+                onClick={handleDownloadSticker}
+                disabled={!webpUrl}
+              >
+                {isId ? 'Unduh .webp' : 'Download .webp'}
+              </GlassButton>
+              <GlassButton
+                size="sm"
+                variant="ghost"
+                icon={<Trash2 className="h-3.5 w-3.5" />}
+                onClick={() => {
+                  setSourceImgUrl(null);
+                  setSourceName('');
+                  setSourceDims(null);
+                  setWebpUrl(null);
+                  setWebpSizeBytes(0);
+                  setWebpError('');
+                }}
+              >
+                {isId ? 'Hapus' : 'Clear'}
+              </GlassButton>
+            </div>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <div className="lg:col-span-5 space-y-4">
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragging(true);
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragging(false);
+                handleLoadStickerFile(e.dataTransfer.files?.[0]);
+              }}
+              onClick={() => stickerInputRef.current?.click()}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  stickerInputRef.current?.click();
+                }
+              }}
+              className={`rounded-2xl border border-dashed p-6 text-center transition-colors cursor-pointer ${
+                dragging
+                  ? 'border-[var(--md-primary)] bg-[var(--md-secondary-container)]'
+                  : 'border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] hover:bg-[var(--md-surface-container)]'
+              }`}
+            >
+              <input
+                ref={stickerInputRef}
+                type="file"
+                accept="image/*"
+                onChange={(e) => {
+                  handleLoadStickerFile(e.target.files?.[0]);
+                  e.target.value = '';
+                }}
+                className="hidden"
+                aria-label={isId ? 'Pilih gambar untuk stiker WebP' : 'Choose image for WebP sticker'}
+              />
+              <ImagePlus className="h-7 w-7 mx-auto text-[var(--md-primary)]" aria-hidden="true" />
+              <p className="mt-2 text-sm font-medium text-[var(--md-on-surface)]">
+                {sourceName || (isId ? 'Tarik gambar atau klik untuk memilih' : 'Drop an image or click to browse')}
+              </p>
+              <p className="mt-1 text-xs text-[var(--md-on-surface-muted)]">
+                {sourceDims
+                  ? `${sourceDims.w}×${sourceDims.h} → 512×512 WebP`
+                  : 'PNG · JPG · WebP · GIF'}
+              </p>
+            </div>
+
+            {webpError && (
+              <p className="text-xs text-[var(--lg-error-text)]" role="alert">
+                {webpError}
+              </p>
+            )}
+
+            <div className="space-y-3">
+              <div>
+                <p className="text-xs font-medium text-[var(--md-on-surface-variant)] mb-1.5">
+                  {isId ? 'Mode Skala' : 'Scale Mode'}
+                </p>
+                <div className="inline-flex w-full p-1 rounded-xl bg-[var(--md-surface-container)] border border-[var(--md-outline-variant)]">
+                  <button
+                    type="button"
+                    onClick={() => setFitMode('contain')}
+                    className={`flex-1 py-1.5 text-xs font-medium rounded-lg cursor-pointer ${
+                      fitMode === 'contain'
+                        ? 'bg-[var(--md-primary)] text-[var(--md-on-primary)]'
+                        : 'text-[var(--md-on-surface-variant)]'
+                    }`}
+                  >
+                    {isId ? 'Fit (Transparan)' : 'Fit (Transparent)'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFitMode('cover')}
+                    className={`flex-1 py-1.5 text-xs font-medium rounded-lg cursor-pointer ${
+                      fitMode === 'cover'
+                        ? 'bg-[var(--md-primary)] text-[var(--md-on-primary)]'
+                        : 'text-[var(--md-on-surface-variant)]'
+                    }`}
+                  >
+                    {isId ? 'Crop 1:1' : 'Center Crop 1:1'}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <div className="flex justify-between text-xs mb-1">
+                  <label htmlFor="sticker-radius" className="text-[var(--md-on-surface-variant)]">
+                    {isId ? 'Lengkungan Sudut' : 'Corner Radius'}
+                  </label>
+                  <span className="font-mono tabular-nums text-[var(--md-on-surface)]">{cornerRadius}px</span>
+                </div>
+                <input
+                  id="sticker-radius"
+                  type="range"
+                  min={0}
+                  max={256}
+                  step={8}
+                  value={cornerRadius}
+                  onChange={(e) => setCornerRadius(Number(e.target.value))}
+                  className="w-full accent-[var(--md-primary)]"
+                />
+              </div>
+
+              <div className="text-xs text-[var(--md-on-surface-muted)] flex items-center justify-between pt-1">
+                <span>
+                  EXIF: <strong className="text-[var(--md-on-surface)]">{packName}</strong> / {authorName}
+                </span>
+                <span className="font-mono tabular-nums">Q{quality}</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="lg:col-span-7 flex flex-col items-center justify-center rounded-2xl border border-[var(--md-outline-variant)] p-5 bg-[var(--md-surface-container-low)]">
+            <div
+              className="w-64 h-64 sm:w-72 sm:h-72 rounded-2xl overflow-hidden border border-[var(--lg-glass-border-strong)] flex items-center justify-center"
+              style={{
+                backgroundImage:
+                  'linear-gradient(45deg, rgba(128,128,128,0.14) 25%, transparent 25%), linear-gradient(-45deg, rgba(128,128,128,0.14) 25%, transparent 25%), linear-gradient(45deg, transparent 75%, rgba(128,128,128,0.14) 75%), linear-gradient(-45deg, transparent 75%, rgba(128,128,128,0.14) 75%)',
+                backgroundSize: '20px 20px',
+                backgroundPosition: '0 0, 0 10px, 10px -10px, -10px 0px',
+              }}
+            >
+              {webpUrl ? (
+                <img
+                  src={webpUrl}
+                  alt={isId ? 'Pratinjau stiker WebP 512×512' : '512×512 WebP sticker preview'}
+                  className="w-full h-full object-contain"
+                />
+              ) : (
+                <p className="text-xs text-[var(--md-on-surface-muted)] px-4 text-center">
+                  {isId
+                    ? 'Unggah gambar untuk melihat pratinjau stiker transparan 512×512.'
+                    : 'Upload an image to preview your transparent 512×512 sticker.'}
+                </p>
+              )}
+            </div>
+
+            {webpUrl && (
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-4 text-xs font-mono tabular-nums">
+                <span className="text-[var(--md-on-surface)]">512×512 px</span>
+                <span
+                  className={
+                    webpSizeBytes <= 100 * 1024
+                      ? 'text-[var(--lg-success-text)] font-semibold'
+                      : 'text-[var(--lg-warning-text)] font-semibold'
+                  }
+                >
+                  {(webpSizeBytes / 1024).toFixed(1)} KB
+                </span>
+                <span className="text-[var(--md-on-surface-muted)]">
+                  {webpSizeBytes <= 100 * 1024
+                    ? isId
+                      ? 'Siap WhatsApp (≤100 KB)'
+                      : 'WhatsApp Ready (≤100 KB)'
+                    : isId
+                      ? 'Turunkan kualitas agar ≤100 KB'
+                      : 'Lower quality to fit ≤100 KB'}
+                </span>
+              </div>
+            )}
           </div>
         </div>
       </GlassCard>

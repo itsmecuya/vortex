@@ -38,6 +38,7 @@ import { MediaPipelineView } from './components/MediaPipelineView';
 import { AndroidRuntimeView } from './components/AndroidRuntimeView';
 import { LogsView, type LogEntry, type LogLevel } from './components/LogsView';
 import { SettingsView } from './components/SettingsView';
+import type { VortexBackupPayload } from './utils/vortexCore';
 
 const STORAGE_KEY = 'vortex_core_state_v1';
 
@@ -87,22 +88,27 @@ function loadInitialState(): PersistedState {
 }
 
 function createInitialLogs(): LogEntry[] {
+  const now = new Date().toLocaleTimeString('en-GB', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
   return [
     {
       id: 'l-1',
-      time: '03:55:01',
+      time: now,
       level: 'INFO',
       message: 'Loaded Vortex-WhatsApp-AI-Bot schema (20 plugins, Node.js 22 target).',
     },
     {
       id: 'l-2',
-      time: '03:55:02',
+      time: now,
       level: 'WA',
       message: 'Baileys 7.0.2 socket adapter initialized for Android 16 (API 36 / arm64-v8a).',
     },
     {
       id: 'l-3',
-      time: '03:55:03',
+      time: now,
       level: 'FFMPEG',
       message: 'Media pipeline configured: ffmpeg, ffprobe, and magick (ImageMagick).',
     },
@@ -183,18 +189,17 @@ export default function App() {
   const handleExportAndroid = async () => {
     if (exporting) return;
     setExporting(true);
-    appendLog('INFO', 'Packaging Android 16 (API 36) arm64-v8a project archive…');
+    appendLog('INFO', 'Packaging Android 16 (API 36) arm64-v8a archive with full live config…');
     try {
-      const params = new URLSearchParams({
-        botName: state.config.botName,
-        prefix: state.config.prefix,
-        mode: state.config.mode,
-        ownerNumber: state.config.ownerNumber,
-        aiName: state.config.aiName,
-        stickerPack: state.config.stickerPack,
-        stickerAuthor: state.config.stickerAuthor,
+      const response = await fetch('/api/android/export', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          config: state.config,
+          enabledPlugins: state.enabledPlugins,
+          stickerBinds: state.stickerBinds,
+        }),
       });
-      const response = await fetch(`/api/android/export?${params.toString()}`);
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`);
       }
@@ -207,12 +212,56 @@ export default function App() {
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      appendLog('INFO', `Exported vortex-core-android16-arm64.zip (${Math.round(blob.size / 1024)} KB).`);
+      const enabledCount = VORTEX_PLUGINS.filter(
+        (p) => state.enabledPlugins[p.id] ?? p.enabledByDefault
+      ).length;
+      appendLog(
+        'INFO',
+        `Exported vortex-core-android16-arm64.zip (${Math.round(blob.size / 1024)} KB · ${enabledCount}/${VORTEX_PLUGINS.length} plugins · ${state.config.sudoNumbers.length} sudo).`
+      );
     } catch (err) {
       appendLog('ERROR', `Android ZIP export failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
     } finally {
       setExporting(false);
     }
+  };
+
+  const handleExportBackup = () => {
+    const payload: VortexBackupPayload = {
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      language: state.language,
+      themeMode: state.themeMode,
+      seed: state.seed,
+      blurScale: state.blurScale,
+      config: state.config,
+      enabledPlugins: state.enabledPlugins,
+      stickerBinds: state.stickerBinds,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `vortex-core-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    appendLog('INFO', 'Exported full Vortex Core configuration backup JSON.');
+  };
+
+  const handleImportBackup = (payload: VortexBackupPayload) => {
+    setState((prev) => ({
+      ...prev,
+      language: payload.language ?? prev.language,
+      themeMode: payload.themeMode ?? prev.themeMode,
+      seed: payload.seed ?? prev.seed,
+      blurScale: payload.blurScale ?? prev.blurScale,
+      config: { ...DEFAULT_BOT_CONFIG, ...prev.config, ...payload.config },
+      enabledPlugins: { ...prev.enabledPlugins, ...payload.enabledPlugins },
+      stickerBinds: payload.stickerBinds.length > 0 ? payload.stickerBinds : prev.stickerBinds,
+    }));
+    appendLog('INFO', `Restored Vortex Core backup (${payload.exportedAt.slice(0, 10)}).`);
   };
 
   const updateConfig = (patch: Partial<BotRuntimeConfig>) => {
@@ -439,6 +488,8 @@ export default function App() {
             <AiSandboxView
               language={state.language}
               config={state.config}
+              enabledPlugins={state.enabledPlugins}
+              stickerBinds={state.stickerBinds}
               onLog={(level, msg) => appendLog(level, msg)}
             />
           )}
@@ -484,6 +535,7 @@ export default function App() {
             <MediaPipelineView
               language={state.language}
               config={state.config}
+              onUpdateConfig={updateConfig}
               onLog={(level, msg) => appendLog(level, msg)}
             />
           )}
@@ -491,6 +543,9 @@ export default function App() {
           {route === 'android' && (
             <AndroidRuntimeView
               language={state.language}
+              config={state.config}
+              enabledPlugins={state.enabledPlugins}
+              stickerBinds={state.stickerBinds}
               onExportAndroid={handleExportAndroid}
               exporting={exporting}
               onLog={(level, msg) => appendLog(level, msg)}
@@ -517,6 +572,8 @@ export default function App() {
               onChangeSeed={(seed) => setState((prev) => ({ ...prev, seed }))}
               onChangeBlurScale={(blurScale) => setState((prev) => ({ ...prev, blurScale }))}
               onUpdateConfig={updateConfig}
+              onExportBackup={handleExportBackup}
+              onImportBackup={handleImportBackup}
               onResetDefaults={() => {
                 window.localStorage.removeItem(STORAGE_KEY);
                 setState(loadInitialState());

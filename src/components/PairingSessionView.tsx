@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { Check, Copy, KeyRound, Link2, QrCode, RefreshCw, Unlink } from 'lucide-react';
+import QRCode from 'qrcode';
+import { Check, Copy, Download, KeyRound, Link2, QrCode, RefreshCw, Unlink } from 'lucide-react';
 import type { BotRuntimeConfig, Language } from '../core/designTokens';
 import {
   decodeVortexSessionId,
@@ -19,41 +20,20 @@ export interface PairingSessionViewProps {
   onLog: (level: 'WA' | 'INFO' | 'WARN', message: string) => void;
 }
 
-function buildDeterministicQrCells(seedText: string): boolean[] {
-  const size = 21;
-  const cells = new Array<boolean>(size * size).fill(false);
+interface QrMatrix {
+  size: number;
+  modules: boolean[];
+}
 
-  const drawFinder = (ox: number, oy: number) => {
-    for (let y = 0; y < 7; y++) {
-      for (let x = 0; x < 7; x++) {
-        const edge = x === 0 || x === 6 || y === 0 || y === 6;
-        const center = x >= 2 && x <= 4 && y >= 2 && y <= 4;
-        cells[(oy + y) * size + (ox + x)] = edge || center;
-      }
-    }
-  };
-
-  drawFinder(0, 0);
-  drawFinder(14, 0);
-  drawFinder(0, 14);
-
-  let hash = 2166136261;
-  for (let i = 0; i < seedText.length; i++) {
-    hash ^= seedText.charCodeAt(i);
-    hash = Math.imul(hash, 16777619) >>> 0;
+function buildRealQrMatrix(text: string): QrMatrix {
+  const qr = QRCode.create(text, { errorCorrectionLevel: 'M' });
+  const size = qr.modules.size;
+  const data = qr.modules.data;
+  const modules: boolean[] = new Array<boolean>(size * size);
+  for (let i = 0; i < data.length; i++) {
+    modules[i] = Boolean(data[i]);
   }
-
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const inTopLeft = x < 8 && y < 8;
-      const inTopRight = x >= 13 && y < 8;
-      const inBottomLeft = x < 8 && y >= 13;
-      if (inTopLeft || inTopRight || inBottomLeft) continue;
-      hash = (hash * 1664525 + 1013904223) >>> 0;
-      cells[y * size + x] = (hash & 1) === 1;
-    }
-  }
-  return cells;
+  return { size, modules };
 }
 
 export function PairingSessionView({
@@ -66,9 +46,10 @@ export function PairingSessionView({
 }: PairingSessionViewProps) {
   const isId = language === 'id';
   const [phoneInput, setPhoneInput] = useState(config.ownerNumber);
-  const [pairingCode, setPairingCode] = useState<string>('VRTX-2207');
+  const [pairingCode, setPairingCode] = useState<string>(() => generatePairingCode());
   const [phoneError, setPhoneError] = useState<string>('');
   const [qrNonce, setQrNonce] = useState(1);
+  const [sessionTimestamp, setSessionTimestamp] = useState<string>(() => new Date().toISOString());
   const [importToken, setImportToken] = useState('');
   const [importStatus, setImportStatus] = useState<{ ok: boolean; msg: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<'code' | 'session' | null>(null);
@@ -81,16 +62,37 @@ export function PairingSessionView({
         nodeVersion: '22.14.0',
         phone: normalizePhoneNumber(config.ownerNumber) || '6281234567890',
         botName: config.botName,
-        exportedAt: '2026-12-25T00:00:00.000Z',
+        exportedAt: sessionTimestamp,
         deviceId: 'android16-arm64-v8a',
       }),
-    [config.botName, config.ownerNumber]
+    [config.botName, config.ownerNumber, sessionTimestamp]
   );
 
-  const qrCells = useMemo(
-    () => buildDeterministicQrCells(`vortex:${config.ownerNumber}:${qrNonce}`),
-    [config.ownerNumber, qrNonce]
-  );
+  const qrPayload = useMemo(() => {
+    const phone = normalizePhoneNumber(config.ownerNumber) || '6281234567890';
+    return `vortex://pair?phone=${phone}&code=${pairingCode}&bot=${encodeURIComponent(config.botName)}&n=${qrNonce}&ts=${encodeURIComponent(sessionTimestamp)}`;
+  }, [config.botName, config.ownerNumber, pairingCode, qrNonce, sessionTimestamp]);
+
+  const qrMatrix = useMemo(() => buildRealQrMatrix(qrPayload), [qrPayload]);
+
+  const handleRefreshQr = () => {
+    setQrNonce((n) => n + 1);
+    setSessionTimestamp(new Date().toISOString());
+    onLog('WA', 'Generated fresh scannable Baileys pairing QR code.');
+  };
+
+  const handleDownloadSession = () => {
+    const blob = new Blob([exportedSession], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `vortex-session-${normalizePhoneNumber(config.ownerNumber) || 'device'}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    onLog('INFO', 'Downloaded VORTEX:~ session token file.');
+  };
 
   const copyText = async (value: string, key: 'code' | 'session') => {
     try {
@@ -117,6 +119,8 @@ export function PairingSessionView({
     onUpdateOwnerNumber(normalized);
     const nextCode = generatePairingCode();
     setPairingCode(nextCode);
+    setSessionTimestamp(new Date().toISOString());
+    setQrNonce((n) => n + 1);
     onLog('WA', `Baileys 7.0.2 pairing code generated for +${normalized}: ${nextCode}`);
   };
 
@@ -283,10 +287,7 @@ export function PairingSessionView({
               size="sm"
               variant="ghost"
               icon={<RefreshCw className="h-3.5 w-3.5" />}
-              onClick={() => {
-                setQrNonce((n) => n + 1);
-                onLog('WA', 'Refreshed local Baileys QR matrix.');
-              }}
+              onClick={handleRefreshQr}
             >
               {isId ? 'Segarkan' : 'Refresh'}
             </GlassButton>
@@ -294,18 +295,19 @@ export function PairingSessionView({
 
           <div className="rounded-2xl bg-white p-4 shadow-sm border border-black/10">
             <svg
-              viewBox="0 0 21 21"
-              className="w-44 h-44"
+              viewBox={`-2 -2 ${qrMatrix.size + 4} ${qrMatrix.size + 4}`}
+              className="w-48 h-48"
               role="img"
-              aria-label={isId ? 'Matriks QR tautan WhatsApp Baileys' : 'Baileys WhatsApp link QR matrix'}
+              shapeRendering="crispEdges"
+              aria-label={isId ? 'Kode QR pairing Vortex yang dapat dipindai' : 'Scannable Vortex pairing QR code'}
             >
-              <rect width="21" height="21" fill="#FFFFFF" />
-              {qrCells.map((on, index) =>
+              <rect x="-2" y="-2" width={qrMatrix.size + 4} height={qrMatrix.size + 4} fill="#FFFFFF" />
+              {qrMatrix.modules.map((on, index) =>
                 on ? (
                   <rect
                     key={index}
-                    x={index % 21}
-                    y={Math.floor(index / 21)}
+                    x={index % qrMatrix.size}
+                    y={Math.floor(index / qrMatrix.size)}
                     width="1"
                     height="1"
                     fill="#1D1E26"
@@ -315,11 +317,16 @@ export function PairingSessionView({
             </svg>
           </div>
 
-          <p className="text-xs text-[var(--md-on-surface-muted)] max-w-xs leading-relaxed">
-            {isId
-              ? 'Pada APK Android mandiri, halaman /pairing dan /qr disajikan langsung dari bridge Node.js 22 pada 127.0.0.1:4822.'
-              : 'Inside the standalone Android APK, live /pairing and /qr pages are served directly from the local Node.js 22 bridge on 127.0.0.1:4822.'}
-          </p>
+          <div className="space-y-1">
+            <p className="text-[11px] font-mono text-[var(--md-on-surface-muted)] tabular-nums">
+              {new Date(sessionTimestamp).toLocaleString()}
+            </p>
+            <p className="text-xs text-[var(--md-on-surface-muted)] max-w-xs leading-relaxed">
+              {isId
+                ? 'Kode QR ISO/IEC 18004 valid yang memuat payload tautan pairing & timestamp dinamis.'
+                : 'Valid ISO/IEC 18004 QR code encoding your live pairing payload and dynamic timestamp.'}
+            </p>
+          </div>
         </GlassCard>
       </div>
 
@@ -336,13 +343,30 @@ export function PairingSessionView({
                 : 'Vortex-compatible session token format for migrating between Android devices.'}
             </p>
           </div>
-          <GlassButton
-            size="sm"
-            icon={copiedKey === 'session' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-            onClick={() => copyText(exportedSession, 'session')}
-          >
-            {copiedKey === 'session' ? (isId ? 'Disalin' : 'Copied') : (isId ? 'Salin Token' : 'Copy Token')}
-          </GlassButton>
+          <div className="flex flex-wrap items-center gap-2">
+            <GlassButton
+              size="sm"
+              variant="ghost"
+              icon={<RefreshCw className="h-3.5 w-3.5" />}
+              onClick={handleRefreshQr}
+            >
+              {isId ? 'Perbarui Token' : 'Regenerate'}
+            </GlassButton>
+            <GlassButton
+              size="sm"
+              icon={<Download className="h-3.5 w-3.5" />}
+              onClick={handleDownloadSession}
+            >
+              .txt
+            </GlassButton>
+            <GlassButton
+              size="sm"
+              icon={copiedKey === 'session' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+              onClick={() => copyText(exportedSession, 'session')}
+            >
+              {copiedKey === 'session' ? (isId ? 'Disalin' : 'Copied') : (isId ? 'Salin Token' : 'Copy Token')}
+            </GlassButton>
+          </div>
         </div>
 
         <div className="rounded-xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] p-3 font-mono text-xs text-[var(--md-on-surface-variant)] break-all">

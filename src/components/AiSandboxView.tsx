@@ -1,7 +1,11 @@
-import React, { useState } from 'react';
-import { Bot, Check, Send, ShieldAlert, X } from 'lucide-react';
-import type { BotRuntimeConfig, Language } from '../core/designTokens';
+import React, { useEffect, useState } from 'react';
+import { Bot, Check, Plus, Send, ShieldAlert, Trash2, X } from 'lucide-react';
+import type { BotRuntimeConfig, Language, StickerCommandBinding } from '../core/designTokens';
+import { VORTEX_PLUGINS } from '../core/vortexCatalog';
+import { simulateVortexCommand } from '../utils/vortexCore';
 import { GlassButton, GlassCard } from './LiquidGlass';
+
+const PERMISSIONS_STORAGE_KEY = 'vortex_core_permissions_v1';
 
 interface ChatMessage {
   id: string;
@@ -20,46 +24,91 @@ interface PendingPermissionRequest {
 export interface AiSandboxViewProps {
   language: Language;
   config: BotRuntimeConfig;
+  enabledPlugins: Record<string, boolean>;
+  stickerBinds: StickerCommandBinding[];
   onLog: (level: 'AI' | 'ERROR' | 'INFO', message: string) => void;
 }
 
-export function AiSandboxView({ language, config, onLog }: AiSandboxViewProps) {
-  const isId = language === 'id';
-  const [input, setInput] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [messages, setMessages] = useState<ChatMessage[]>([
-    {
-      id: 'welcome-1',
-      role: 'assistant',
-      text: isId
-        ? `Halo, saya ${config.aiName} dari ${config.botName} Core. Coba ketik perintah seperti "${config.prefix}menu", "${config.prefix}s+a", "${config.prefix}vv", atau ajukan pertanyaan bebas untuk menguji alur balasan AI Vortex.`
-        : `Hi, I am ${config.aiName} inside ${config.botName} Core. Try testing commands like "${config.prefix}menu", "${config.prefix}s+a", "${config.prefix}vv", or ask any question to test Vortex AI replies.`,
-      timestamp: '00:00',
-    },
-  ]);
-
-  const [permissions, setPermissions] = useState<PendingPermissionRequest[]>([
+function loadPermissions(prefix: string): PendingPermissionRequest[] {
+  const fallback: PendingPermissionRequest[] = [
     {
       id: '#104',
       sender: '+62 857-9910-4421',
-      request: `${config.prefix}play Calm Down Rema`,
+      request: `${prefix}play Calm Down Rema`,
       status: 'pending',
     },
     {
       id: '#105',
       sender: '+62 813-2209-8810',
-      request: `${config.prefix}dl https://vt.tiktok.com/...`,
+      request: `${prefix}dl https://vt.tiktok.com/...`,
       status: 'pending',
     },
-  ]);
+  ];
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const raw = window.localStorage.getItem(PERMISSIONS_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as PendingPermissionRequest[];
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function AiSandboxView({
+  language,
+  config,
+  enabledPlugins,
+  stickerBinds,
+  onLog,
+}: AiSandboxViewProps) {
+  const isId = language === 'id';
+  const [input, setInput] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [geminiConfigured, setGeminiConfigured] = useState<boolean | null>(null);
+  const buildWelcomeMessage = (): ChatMessage => ({
+    id: `welcome-${Date.now()}`,
+    role: 'assistant',
+    text: isId
+      ? `Halo, saya ${config.aiName} dari ${config.botName} Core. Coba ketik perintah seperti "${config.prefix}menu", "${config.prefix}alive", "${config.prefix}s+a", "${config.prefix}vv me", atau "${config.prefix}antidelete".`
+      : `Hi, I am ${config.aiName} inside ${config.botName} Core. Try testing commands like "${config.prefix}menu", "${config.prefix}alive", "${config.prefix}s+a", "${config.prefix}vv me", or "${config.prefix}antidelete".`,
+    timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+  });
+  const [messages, setMessages] = useState<ChatMessage[]>(() => [buildWelcomeMessage()]);
+  const [permissions, setPermissions] = useState<PendingPermissionRequest[]>(() =>
+    loadPermissions(config.prefix)
+  );
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/health')
+      .then((res) => (res.ok ? res.json() : { geminiConfigured: false }))
+      .then((data: { geminiConfigured?: boolean }) => {
+        if (active) setGeminiConfigured(Boolean(data.geminiConfigured));
+      })
+      .catch(() => {
+        if (active) setGeminiConfigured(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(PERMISSIONS_STORAGE_KEY, JSON.stringify(permissions));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [permissions]);
 
   const quickCommands = [
     `${config.prefix}menu`,
     `${config.prefix}alive`,
     `${config.prefix}s+a`,
     `${config.prefix}vv me`,
-    `${config.prefix}antidelete private`,
-    isId ? 'Jelaskan alur Node.js 22 & Baileys 7.0.2 di Android 16' : 'Explain how Node.js 22 & Baileys 7.0.2 run on Android 16',
+    `${config.prefix}antidelete`,
+    `${config.prefix}setcmd`,
   ];
 
   const sendMessage = async (textToSend?: string) => {
@@ -77,9 +126,26 @@ export function AiSandboxView({ language, config, onLog }: AiSandboxViewProps) {
     const nextHistory = [...messages, userMsg];
     setMessages(nextHistory);
     setInput('');
-    setLoading(true);
     onLog('AI', `Sent prompt to ${config.aiName}: ${prompt.slice(0, 80)}`);
 
+    // When GEMINI_API_KEY is not configured, run the local rule-based Vortex command simulator
+    if (geminiConfigured === false) {
+      const reply = simulateVortexCommand(prompt, {
+        config,
+        enabledPlugins,
+        stickerBinds,
+        plugins: VORTEX_PLUGINS,
+        language,
+      });
+      setMessages((prev) => [
+        ...prev,
+        { id: `sim-${Date.now()}`, role: 'assistant', text: reply, timestamp: now },
+      ]);
+      onLog('INFO', `Local command simulator handled "${prompt.slice(0, 48)}"`);
+      return;
+    }
+
+    setLoading(true);
     try {
       const response = await fetch('/api/ai/chat', {
         method: 'POST',
@@ -133,16 +199,44 @@ export function AiSandboxView({ language, config, onLog }: AiSandboxViewProps) {
     onLog('AI', `Executed owner gate ${cmd}`);
   };
 
+  const handleAddSampleRequest = () => {
+    const nextNum = 104 + permissions.length + Math.floor(Math.random() * 10);
+    const samples = [
+      `${config.prefix}s crop`,
+      `${config.prefix}tomp3 video.mp4`,
+      `${config.prefix}vv me`,
+      `${config.prefix}play Lathi Weird Genius`,
+    ];
+    const req: PendingPermissionRequest = {
+      id: `#${nextNum}`,
+      sender: `+62 812-${String(1000 + Math.floor(Math.random() * 8999))}-${String(1000 + Math.floor(Math.random() * 8999))}`,
+      request: samples[permissions.length % samples.length],
+      status: 'pending',
+    };
+    setPermissions((prev) => [req, ...prev]);
+    onLog('INFO', `Queued simulated permission request ${req.id}`);
+  };
+
   return (
     <div className="space-y-6">
       <div>
         <h2 className="text-xl sm:text-2xl font-bold text-[var(--md-on-surface)]">
-          {isId ? `Asisten AI ${config.aiName} & Uji Perintah` : `${config.aiName} AI Assistant & Sandbox`}
+          {geminiConfigured === false
+            ? isId
+              ? 'Simulator Perintah Vortex'
+              : 'Vortex Command Simulator'
+            : isId
+              ? `Asisten AI ${config.aiName} & Uji Perintah`
+              : `${config.aiName} AI Assistant & Sandbox`}
         </h2>
         <p className="mt-1 text-sm text-[var(--md-on-surface-variant)]">
-          {isId
-            ? 'Uji langsung respons Riri (Gemini) serta kelola antrean persetujuan pemilik (.allow / .deny) khas Vortex.'
-            : 'Test live Riri replies powered by Gemini and manage Vortex owner permission gates (.allow / .deny).'}
+          {geminiConfigured === false
+            ? isId
+              ? 'Mode simulator perintah lokal aktif karena GEMINI_API_KEY belum diatur di server. Uji perintah Vortex & gerbang izin pemilik secara instan.'
+              : 'Running in local command simulator mode because GEMINI_API_KEY is not configured. Test Vortex commands and owner permission gates instantly.'
+            : isId
+              ? 'Uji langsung respons Riri (Gemini) serta kelola antrean persetujuan pemilik (.allow / .deny) khas Vortex.'
+              : 'Test live Riri replies powered by Gemini and manage Vortex owner permission gates (.allow / .deny).'}
         </p>
       </div>
 
@@ -150,15 +244,30 @@ export function AiSandboxView({ language, config, onLog }: AiSandboxViewProps) {
         {/* Chat Sandbox */}
         <GlassCard className="lg:col-span-8 flex flex-col min-h-[480px]">
           <div className="flex items-center justify-between gap-2 pb-3 border-b border-[var(--md-outline-variant)]">
-            <div className="flex items-center gap-2">
-              <Bot className="h-4 w-4 text-[var(--md-primary)]" aria-hidden="true" />
-              <span className="text-sm font-semibold text-[var(--md-on-surface)]">
+            <div className="flex items-center gap-2 min-w-0">
+              <Bot className="h-4 w-4 text-[var(--md-primary)] shrink-0" aria-hidden="true" />
+              <span className="text-sm font-semibold text-[var(--md-on-surface)] truncate">
                 {config.aiName} · {config.botName} ({config.mode})
               </span>
             </div>
-            <span className="text-xs font-mono text-[var(--md-on-surface-muted)]">
-              gemini-helium
-            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="text-xs font-mono text-[var(--md-on-surface-muted)]">
+                {geminiConfigured === false
+                  ? isId
+                    ? 'Simulator Lokal'
+                    : 'Local Simulator'
+                  : 'gemini-helium'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setMessages([buildWelcomeMessage()])}
+                title={isId ? 'Bersihkan percakapan' : 'Clear chat'}
+                aria-label={isId ? 'Bersihkan percakapan' : 'Clear chat'}
+                className="p-1.5 rounded-lg text-[var(--md-on-surface-muted)] hover:text-[var(--md-on-surface)] hover:bg-[var(--md-secondary-container)] transition-colors cursor-pointer"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
 
           <div className="flex-1 overflow-y-auto py-4 space-y-3 max-h-[380px] pr-1">
@@ -238,11 +347,22 @@ export function AiSandboxView({ language, config, onLog }: AiSandboxViewProps) {
 
         {/* Owner Permission Gate (.allow / .deny) */}
         <GlassCard className="lg:col-span-4 flex flex-col">
-          <div className="flex items-center gap-2 pb-3 border-b border-[var(--md-outline-variant)]">
-            <ShieldAlert className="h-4 w-4 text-[var(--md-primary)]" aria-hidden="true" />
-            <h3 className="text-base font-semibold text-[var(--md-on-surface)]">
-              {isId ? 'Gerbang Izin Pemilik' : 'Owner Permission Gate'}
-            </h3>
+          <div className="flex items-center justify-between gap-2 pb-3 border-b border-[var(--md-outline-variant)]">
+            <div className="flex items-center gap-2">
+              <ShieldAlert className="h-4 w-4 text-[var(--md-primary)]" aria-hidden="true" />
+              <h3 className="text-base font-semibold text-[var(--md-on-surface)]">
+                {isId ? 'Gerbang Izin Pemilik' : 'Owner Permission Gate'}
+              </h3>
+            </div>
+            <button
+              type="button"
+              onClick={handleAddSampleRequest}
+              title={isId ? 'Tambah permintaan simulasi' : 'Add test request'}
+              aria-label={isId ? 'Tambah permintaan simulasi' : 'Add test request'}
+              className="p-1.5 rounded-lg text-[var(--md-primary)] hover:bg-[var(--md-secondary-container)] transition-colors cursor-pointer"
+            >
+              <Plus className="h-4 w-4" />
+            </button>
           </div>
           <p className="mt-2 text-xs text-[var(--md-on-surface-muted)] leading-relaxed">
             {isId

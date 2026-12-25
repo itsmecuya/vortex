@@ -1,11 +1,17 @@
-import React, { useEffect, useState } from 'react';
-import { Check, Copy, Download, FileCode2, Layers } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Check, Copy, Download, FileCode2, Layers, Search } from 'lucide-react';
 import {
   GENERATED_ASSETS,
+  type BotRuntimeConfig,
   type Language,
+  type StickerCommandBinding,
 } from '../core/designTokens';
 import type { AndroidBundleFile } from '../core/androidBundle';
+import { VORTEX_PLUGINS } from '../core/vortexCatalog';
+import { buildVortexExportConfig, isValidWhatsAppPhone } from '../utils/vortexCore';
 import { GlassButton, GlassCard } from './LiquidGlass';
+
+const LIVE_CONFIG_PATH = 'android/app/src/main/assets/bot-runtime/vortex.config.json';
 
 interface ManifestFileMeta {
   path: string;
@@ -36,6 +42,9 @@ interface ManifestResponse {
 
 export interface AndroidRuntimeViewProps {
   language: Language;
+  config: BotRuntimeConfig;
+  enabledPlugins: Record<string, boolean>;
+  stickerBinds: StickerCommandBinding[];
   onExportAndroid: () => void;
   exporting: boolean;
   onLog: (level: 'INFO' | 'ERROR', message: string) => void;
@@ -43,18 +52,73 @@ export interface AndroidRuntimeViewProps {
 
 export function AndroidRuntimeView({
   language,
+  config,
+  enabledPlugins,
+  stickerBinds,
   onExportAndroid,
   exporting,
   onLog,
 }: AndroidRuntimeViewProps) {
   const isId = language === 'id';
   const [manifest, setManifest] = useState<ManifestResponse | null>(null);
-  const [selectedPath, setSelectedPath] = useState<string>('android/app/build.gradle.kts');
+  const [selectedPath, setSelectedPath] = useState<string>(LIVE_CONFIG_PATH);
+  const [fileQuery, setFileQuery] = useState('');
   const [activeFile, setActiveFile] = useState<AndroidBundleFile | null>(null);
   const [loadingManifest, setLoadingManifest] = useState(true);
   const [loadingFile, setLoadingFile] = useState(false);
   const [error, setError] = useState('');
   const [copied, setCopied] = useState(false);
+
+  const liveConfigJson = useMemo(() => {
+    const built = buildVortexExportConfig({
+      config,
+      enabledPlugins,
+      stickerBinds,
+      plugins: VORTEX_PLUGINS,
+      meta: {
+        nodeVersion: manifest?.meta.nodeVersion ?? '22.14.0',
+        baileysVersion: manifest?.meta.baileysVersion ?? '7.0.2',
+        targetSdk: manifest?.meta.targetSdk ?? 36,
+        abi: manifest?.meta.abi ?? 'arm64-v8a',
+      },
+    });
+    return JSON.stringify(built, null, 2);
+  }, [config, enabledPlugins, manifest, stickerBinds]);
+
+  const liveConfigFile: AndroidBundleFile = useMemo(
+    () => ({
+      path: LIVE_CONFIG_PATH,
+      language: 'json',
+      category: 'nodejs',
+      summaryId: 'Konfigurasi langsung yang otomatis dimasukkan ke dalam arsip ZIP Android saat diekspor.',
+      summaryEn: 'Live configuration baked straight into the exported Android ZIP archive.',
+      content: liveConfigJson,
+    }),
+    [liveConfigJson]
+  );
+
+  const allFiles: ManifestFileMeta[] = useMemo(() => {
+    const liveMeta: ManifestFileMeta = {
+      path: LIVE_CONFIG_PATH,
+      language: 'json',
+      category: 'nodejs',
+      summaryId: liveConfigFile.summaryId,
+      summaryEn: liveConfigFile.summaryEn,
+      sizeBytes: new Blob([liveConfigJson]).size,
+    };
+    const q = fileQuery.trim().toLowerCase();
+    const combined = [liveMeta, ...(manifest?.files ?? [])];
+    if (!q) return combined;
+    return combined.filter(
+      (f) => f.path.toLowerCase().includes(q) || f.category.toLowerCase().includes(q)
+    );
+  }, [fileQuery, liveConfigFile.summaryEn, liveConfigFile.summaryId, liveConfigJson, manifest]);
+
+  const enabledPluginCount = useMemo(
+    () => VORTEX_PLUGINS.filter((p) => enabledPlugins[p.id] ?? p.enabledByDefault).length,
+    [enabledPlugins]
+  );
+  const ownerValid = isValidWhatsAppPhone(config.ownerNumber);
 
   useEffect(() => {
     let active = true;
@@ -83,6 +147,11 @@ export function AndroidRuntimeView({
 
   useEffect(() => {
     if (!selectedPath) return;
+    if (selectedPath === LIVE_CONFIG_PATH) {
+      setActiveFile(liveConfigFile);
+      setLoadingFile(false);
+      return;
+    }
     let active = true;
     setLoadingFile(true);
     fetch(`/api/android/file?path=${encodeURIComponent(selectedPath)}`)
@@ -104,7 +173,7 @@ export function AndroidRuntimeView({
     return () => {
       active = false;
     };
-  }, [onLog, selectedPath]);
+  }, [liveConfigFile, onLog, selectedPath]);
 
   const handleCopyFile = async () => {
     if (!activeFile) return;
@@ -217,25 +286,89 @@ export function AndroidRuntimeView({
         </div>
       </GlassCard>
 
+      {/* Export Readiness Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <GlassCard compact>
+          <p className="text-[11px] font-medium text-[var(--md-on-surface-muted)]">
+            {isId ? 'Nomor Pemilik' : 'Owner Number'}
+          </p>
+          <p
+            className={`mt-1 text-sm font-mono font-semibold truncate ${
+              ownerValid ? 'text-[var(--lg-success-text)]' : 'text-[var(--lg-warning-text)]'
+            }`}
+          >
+            {ownerValid ? `+${config.ownerNumber}` : isId ? 'Belum valid' : 'Needs phone'}
+          </p>
+        </GlassCard>
+        <GlassCard compact>
+          <p className="text-[11px] font-medium text-[var(--md-on-surface-muted)]">
+            {isId ? 'Plugin Aktif' : 'Active Plugins'}
+          </p>
+          <p className="mt-1 text-sm font-mono font-semibold text-[var(--md-on-surface)] tabular-nums">
+            {enabledPluginCount} / {VORTEX_PLUGINS.length}
+          </p>
+        </GlassCard>
+        <GlassCard compact>
+          <p className="text-[11px] font-medium text-[var(--md-on-surface-muted)]">
+            {isId ? 'Sudo & Ikatan Stiker' : 'Sudo & Sticker Binds'}
+          </p>
+          <p className="mt-1 text-sm font-mono font-semibold text-[var(--md-on-surface)] tabular-nums">
+            {config.sudoNumbers.length} sudo · {stickerBinds.length} binds
+          </p>
+        </GlassCard>
+        <GlassCard compact>
+          <p className="text-[11px] font-medium text-[var(--md-on-surface-muted)]">
+            {isId ? 'Anti-Delete / AI Grup' : 'Anti-Delete / AI Group'}
+          </p>
+          <p className="mt-1 text-sm font-mono font-semibold text-[var(--md-on-surface)]">
+            {config.antiDeleteMode} · {config.aiGroupMode}
+          </p>
+        </GlassCard>
+      </div>
+
       {/* File Explorer + Code Inspector */}
       <GlassCard noPadding className="overflow-hidden">
         {error ? (
           <div className="p-6 text-sm text-[var(--lg-error-text)]">{error}</div>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-12 items-stretch">
-            <div className="lg:col-span-4 border-b lg:border-b-0 lg:border-r border-[var(--md-outline-variant)] p-3 max-h-[520px] overflow-y-auto">
-              <p className="px-2 pb-2 text-xs font-semibold text-[var(--md-on-surface-muted)]">
-                {isId ? 'Berkas Proyek' : 'Project Files'} ({manifest?.files.length ?? 0})
-              </p>
+            <div className="lg:col-span-4 border-b lg:border-b-0 lg:border-r border-[var(--md-outline-variant)] p-3 max-h-[540px] overflow-y-auto space-y-2">
+              <div className="flex items-center justify-between px-1">
+                <p className="text-xs font-semibold text-[var(--md-on-surface-muted)]">
+                  {isId ? 'Berkas Proyek' : 'Project Files'} ({allFiles.length})
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setSelectedPath(LIVE_CONFIG_PATH)}
+                  className="text-[11px] font-medium text-[var(--md-primary)] hover:underline cursor-pointer"
+                >
+                  {isId ? 'Config Live' : 'Live Config'}
+                </button>
+              </div>
+              <div className="relative px-1">
+                <Search
+                  className="h-3.5 w-3.5 text-[var(--md-on-surface-muted)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  value={fileQuery}
+                  onChange={(e) => setFileQuery(e.target.value)}
+                  placeholder={isId ? 'Cari berkas…' : 'Filter files…'}
+                  aria-label={isId ? 'Cari berkas proyek Android' : 'Filter Android project files'}
+                  className="w-full rounded-lg border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] pl-8 pr-3 py-1.5 text-xs text-[var(--md-on-surface)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--md-primary)]"
+                />
+              </div>
               {loadingManifest ? (
                 <div className="px-2 py-4 text-xs text-[var(--md-on-surface-muted)]">
                   {isId ? 'Memuat daftar berkas…' : 'Loading file tree…'}
                 </div>
               ) : (
                 <div className="space-y-1">
-                  {manifest?.files.map((file) => {
+                  {allFiles.map((file) => {
                     const active = file.path === selectedPath;
                     const shortName = file.path.split('/').pop() || file.path;
+                    const isLive = file.path === LIVE_CONFIG_PATH;
                     return (
                       <button
                         key={file.path}
@@ -250,6 +383,7 @@ export function AndroidRuntimeView({
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-mono font-medium truncate">
                             {shortName}
+                            {isLive ? ' (live)' : ''}
                           </span>
                           <span className="text-[11px] font-mono tabular-nums text-[var(--md-on-surface-muted)] shrink-0">
                             {(file.sizeBytes / 1024).toFixed(1)} KB
