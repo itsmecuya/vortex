@@ -8,6 +8,7 @@ import type { VortexDatabase } from '../database.ts';
 import type { MediaEngine } from '../mediaEngine.ts';
 import { validateExternalHttpUrl } from '../security.ts';
 import { withDecryptedCookiesFile } from './cookiesHelper.ts';
+import { buildYtDlpBaseArgs, classifyYtDlpError } from './ytdlpHelper.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -113,26 +114,48 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
             return;
           }
           const ext = extFromMime(downloaded.mimeType);
-          const webp = await media.toStickerWebP(downloaded.buffer, {
-            inputExt: ext,
-            isAnimated: true,
-            fps: 12,
-            maxDurationSec: 12,
-            quality: 68,
-            packName: ctx.config.stickerPack,
-            authorName: ctx.config.stickerAuthor,
-          });
+          let webp: Buffer;
+          try {
+            webp = await media.toStickerWebP(downloaded.buffer, {
+              inputExt: ext,
+              isAnimated: true,
+              fps: 12,
+              maxDurationSec: 12,
+              quality: 68,
+              packName: ctx.config.stickerPack,
+              authorName: ctx.config.stickerAuthor,
+            });
+          } catch (err) {
+            await ctx.reply(
+              `Stage [sticker_webp] failed: ${err instanceof Error ? err.message : 'FFmpeg WebP encoding error.'}`
+            );
+            return;
+          }
+          if (!webp || webp.length === 0) {
+            await ctx.reply('Stage [sticker_webp] failed: generated WebP buffer is empty.');
+            return;
+          }
           await ctx.sendMedia({ kind: 'sticker', buffer: webp, mimeType: 'image/webp' });
           try {
             const ogg = await media.toVoiceNoteOpus(downloaded.buffer, ext);
+            if (!ogg || ogg.length === 0) {
+              await ctx.reply('Animated sticker sent, but stage [audio_opus] produced an empty buffer.');
+              return;
+            }
             await ctx.sendMedia({
               kind: 'audio',
               buffer: ogg,
               mimeType: 'audio/ogg; codecs=opus',
               ptt: true,
             });
-          } catch {
-            await ctx.reply('Animated sticker sent (no audio track extracted).');
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'unknown FFmpeg error';
+            const noAudio = /does not contain any stream|output file #0 does not contain/i.test(msg);
+            await ctx.reply(
+              noAudio
+                ? 'Animated sticker sent (source video has no audio track to extract).'
+                : `Animated sticker sent, but stage [audio_opus] failed: ${msg.slice(0, 180)}`
+            );
           }
         },
       },
@@ -439,24 +462,36 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
                 return;
               }
             }
-            await withDecryptedCookiesFile(db, ctx.accountId, async (cookiesPath) => {
-              const ytdlpArgs = [
-                '-x',
-                '--audio-format',
-                'mp3',
-                '--max-filesize',
-                `${ctx.config.maxMb}M`,
-                ...(ctx.capabilities.ffmpeg ? ['--ffmpeg-location', ctx.capabilities.ffmpeg] : []),
-                ...(cookiesPath ? ['--cookies', cookiesPath] : []),
-                '-o',
-                outTpl,
-                target,
-              ];
-              await execFileAsync(ctx.capabilities.ytDlp!, ytdlpArgs, { timeout: 90_000 });
-            });
+            try {
+              await withDecryptedCookiesFile(db, ctx.accountId, async (cookiesPath) => {
+                const ytdlpArgs = [
+                  ...buildYtDlpBaseArgs(ctx.capabilities, cookiesPath),
+                  '-x',
+                  '--audio-format',
+                  'mp3',
+                  '--max-filesize',
+                  `${ctx.config.maxMb}M`,
+                  '-o',
+                  outTpl,
+                  target,
+                ];
+                await execFileAsync(ctx.capabilities.ytDlp!, ytdlpArgs, { timeout: 90_000 });
+              });
+            } catch (err) {
+              const classified = classifyYtDlpError(err, { prefix: ctx.prefix, query: ctx.rawArgs });
+              await ctx.reply(`[${classified.category}] ${classified.userMessage}`);
+              return;
+            }
             const file = fs.readdirSync(outDir)[0];
-            if (!file) throw new Error('yt-dlp did not produce an output file.');
+            if (!file) {
+              await ctx.reply('yt-dlp completed without producing an output audio file.');
+              return;
+            }
             const buffer = fs.readFileSync(path.join(outDir, file));
+            if (buffer.length === 0) {
+              await ctx.reply('yt-dlp produced an empty audio file.');
+              return;
+            }
             await ctx.sendMedia({
               kind: ctx.command === 'playdoc' ? 'document' : 'audio',
               buffer,
@@ -505,25 +540,38 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
           }
           const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vortex-dl-'));
           try {
-            await withDecryptedCookiesFile(db, ctx.accountId, async (cookiesPath) => {
-              await execFileAsync(
-                ctx.capabilities.ytDlp!,
-                [
-                  '-f',
-                  'mp4/best',
-                  '--max-filesize',
-                  `${ctx.config.maxMb}M`,
-                  ...(cookiesPath ? ['--cookies', cookiesPath] : []),
-                  '-o',
-                  path.join(outDir, 'video.%(ext)s'),
-                  check.url.toString(),
-                ],
-                { timeout: 120_000 }
-              );
-            });
+            try {
+              await withDecryptedCookiesFile(db, ctx.accountId, async (cookiesPath) => {
+                await execFileAsync(
+                  ctx.capabilities.ytDlp!,
+                  [
+                    ...buildYtDlpBaseArgs(ctx.capabilities, cookiesPath),
+                    '-f',
+                    'mp4/best',
+                    '--max-filesize',
+                    `${ctx.config.maxMb}M`,
+                    '-o',
+                    path.join(outDir, 'video.%(ext)s'),
+                    check.url.toString(),
+                  ],
+                  { timeout: 120_000 }
+                );
+              });
+            } catch (err) {
+              const classified = classifyYtDlpError(err);
+              await ctx.reply(`[${classified.category}] ${classified.userMessage}`);
+              return;
+            }
             const file = fs.readdirSync(outDir)[0];
-            if (!file) throw new Error('No file downloaded.');
+            if (!file) {
+              await ctx.reply('yt-dlp completed without producing a downloaded file.');
+              return;
+            }
             const buffer = fs.readFileSync(path.join(outDir, file));
+            if (buffer.length === 0) {
+              await ctx.reply('Downloaded video file is empty.');
+              return;
+            }
             await ctx.sendMedia({ kind: 'video', buffer, mimeType: 'video/mp4', fileName: file });
           } finally {
             fs.rmSync(outDir, { recursive: true, force: true });

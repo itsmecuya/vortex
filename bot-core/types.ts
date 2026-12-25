@@ -237,6 +237,7 @@ export interface BotPlatformCapabilities {
   magick: string | null;
   ytDlp: string | null;
   geminiAvailable: boolean;
+  jsRuntime?: { runtime: 'deno' | 'node' | 'bun' | 'quickjs'; path: string } | null;
 }
 
 export interface PluginCommandContext {

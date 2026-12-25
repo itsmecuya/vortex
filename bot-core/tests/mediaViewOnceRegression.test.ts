@@ -12,12 +12,16 @@ import {
   RedactedLogger,
   VortexDatabase,
   buildAllVortexPlugins,
+  detectJsRuntime,
 } from '../index.ts';
+import { buildYtDlpBaseArgs, classifyYtDlpError } from '../plugins/ytdlpHelper.ts';
 import {
   MediaPayloadError,
   WhatsAppAccountRuntime,
   classifyMessage,
   extractContextInfo,
+  formatMediaDiagnostics,
+  inspectMessageMediaDiagnostics,
   unwrapMessageContent,
   validateMediaPayload,
 } from '../whatsappRuntime.ts';
@@ -610,6 +614,117 @@ describe('View Once (.vv) & Sticker+Audio (.s+a) Regression Suite', () => {
       const stk = h.sent.find((s) => Buffer.isBuffer(s.content.sticker));
       assert.ok(stk, 'Expected .s to succeed after prior .vv and .s+a failures');
       assert.equal((stk.content.sticker as Buffer).subarray(8, 12).toString('ascii'), 'WEBP');
+    } finally {
+      h.close();
+    }
+  });
+
+  it('R11: safe media diagnostics expose wrappers/flags/stage without leaking URL, directPath, or mediaKey', () => {
+    const secretUrl = 'https://mmg.whatsapp.net/o1/v/t62.7118-24/SUPER_SECRET_URL_TOKEN';
+    const secretPath = '/o1/v/t62.7118-24/SUPER_SECRET_PATH_TOKEN';
+    const secretKey = new Uint8Array(crypto.randomBytes(32));
+    const secretKeyB64 = Buffer.from(secretKey).toString('base64');
+
+    const diag = inspectMessageMediaDiagnostics(
+      {
+        ephemeralMessage: {
+          message: {
+            viewOnceMessageV2: {
+              message: {
+                imageMessage: {
+                  url: secretUrl,
+                  directPath: secretPath,
+                  mediaKey: secretKey,
+                  mimetype: 'image/jpeg',
+                },
+              },
+            },
+          },
+        },
+      },
+      'quoted'
+    );
+
+    assert.deepEqual(diag.wrappers, ['ephemeralMessage', 'viewOnceMessageV2']);
+    assert.equal(diag.isViewOnce, true);
+    assert.equal(diag.innerType, 'imageMessage');
+    assert.equal(diag.hasUrl, true);
+    assert.equal(diag.hasDirectPath, true);
+    assert.equal(diag.mediaKeyStatus, 'valid_32b');
+
+    const formatted = formatMediaDiagnostics(diag, 'baileys_download');
+    assert.match(formatted, /wrappers=ephemeralMessage>viewOnceMessageV2/);
+    assert.match(formatted, /stage=baileys_download/);
+    assert.ok(!formatted.includes(secretUrl), 'Diagnostic log must NEVER leak media URL');
+    assert.ok(!formatted.includes(secretPath), 'Diagnostic log must NEVER leak directPath');
+    assert.ok(!formatted.includes(secretKeyB64), 'Diagnostic log must NEVER leak mediaKey');
+  });
+
+  it('R12: detects JS runtime for yt-dlp --js-runtimes and classifies yt-dlp errors honestly', () => {
+    const jsRt = detectJsRuntime();
+    assert.ok(jsRt, 'Expected a real JS runtime (node/deno/bun) in this environment');
+    const args = buildYtDlpBaseArgs(
+      { ffmpeg: '/usr/bin/ffmpeg', ffprobe: null, magick: null, ytDlp: '/app/bin/yt-dlp', geminiAvailable: false, jsRuntime: jsRt },
+      null
+    );
+    assert.equal(args[0], '--js-runtimes');
+    assert.equal(args[1], `${jsRt.runtime}:${jsRt.path}`);
+    assert.equal(args[2], '--ffmpeg-location');
+    assert.equal(args[3], '/usr/bin/ffmpeg');
+
+    assert.equal(
+      classifyYtDlpError({ stderr: "ERROR: [youtube] jNQXAC9IVRw: Sign in to confirm you're not a bot." }).category,
+      'BOT_VERIFICATION'
+    );
+    assert.equal(
+      classifyYtDlpError({ stderr: 'WARNING: No supported JavaScript runtime could be found.' }).category,
+      'JS_RUNTIME'
+    );
+    assert.equal(
+      classifyYtDlpError({ stderr: 'ERROR: Video unavailable' }).category,
+      'UNAVAILABLE'
+    );
+    assert.equal(
+      classifyYtDlpError({ stderr: 'File is larger than max-filesize (62914560 bytes).' }).category,
+      'FILE_TOO_LARGE'
+    );
+    assert.equal(
+      classifyYtDlpError({ stderr: 'ERROR: Postprocessing: ffprobe and ffmpeg not found' }).category,
+      'FFMPEG_ERROR'
+    );
+    assert.equal(
+      classifyYtDlpError({ stderr: 'urlopen error timed out' }).category,
+      'NETWORK_ERROR'
+    );
+  });
+
+  it('R13: .s+a handles silent video (no audio track) with clear stage [audio_opus] notice after sending WebP', async () => {
+    const silentMp4Path = path.join(tmpDir, 'silent.mp4');
+    execFileSync(
+      'ffmpeg',
+      ['-y', '-f', 'lavfi', '-i', 'color=c=green:s=64x64:d=0.6', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', silentMp4Path],
+      { stdio: 'ignore' }
+    );
+    const silentMp4 = fs.readFileSync(silentMp4Path);
+
+    const h = createRuntimeHarness(tmpDir, 'reg-sa-silent', async () => silentMp4);
+    try {
+      await h.runtime.handleMessagesUpsert({
+        type: 'notify',
+        messages: [
+          makeReplyMsg('sa-silent-1', '.s+a', {
+            videoMessage: {
+              directPath: '/o1/v/t62.7161-24/silent',
+              mediaKey: validMediaKey(),
+              mimetype: 'video/mp4',
+            },
+          }),
+        ],
+      });
+      assert.ok(h.sent.find((s) => Buffer.isBuffer(s.content.sticker)), 'Animated WebP sticker must still be sent');
+      assert.equal(h.sent.some((s) => Buffer.isBuffer(s.content.audio)), false, 'No fake audio should be sent');
+      const note = h.sent.find((s) => typeof s.content.text === 'string')?.content.text as string;
+      assert.match(note, /no audio track/i);
     } finally {
       h.close();
     }

@@ -9,6 +9,7 @@ import type { VortexDatabase } from '../database.ts';
 import { normalizeDigits } from '../commandParser.ts';
 import { validateExternalHttpUrl } from '../security.ts';
 import { withDecryptedCookiesFile } from './cookiesHelper.ts';
+import { buildYtDlpBaseArgs, classifyYtDlpError } from './ytdlpHelper.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -534,24 +535,29 @@ export function createToolsExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
           }
           const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vortex-sp-'));
           try {
-            await withDecryptedCookiesFile(db, ctx.accountId, async (cookiesPath) => {
-              await execFileAsync(
-                ctx.capabilities.ytDlp!,
-                [
-                  '-x',
-                  '--audio-format',
-                  'mp3',
-                  '--max-filesize',
-                  `${ctx.config.maxMb}M`,
-                  ...(ctx.capabilities.ffmpeg ? ['--ffmpeg-location', ctx.capabilities.ffmpeg] : []),
-                  ...(cookiesPath ? ['--cookies', cookiesPath] : []),
-                  '-o',
-                  path.join(outDir, 'track.%(ext)s'),
-                  `ytsearch1:${query}`,
-                ],
-                { timeout: 90_000 }
-              );
-            });
+            try {
+              await withDecryptedCookiesFile(db, ctx.accountId, async (cookiesPath) => {
+                await execFileAsync(
+                  ctx.capabilities.ytDlp!,
+                  [
+                    ...buildYtDlpBaseArgs(ctx.capabilities, cookiesPath),
+                    '-x',
+                    '--audio-format',
+                    'mp3',
+                    '--max-filesize',
+                    `${ctx.config.maxMb}M`,
+                    '-o',
+                    path.join(outDir, 'track.%(ext)s'),
+                    `ytsearch1:${query}`,
+                  ],
+                  { timeout: 90_000 }
+                );
+              });
+            } catch (err) {
+              const classified = classifyYtDlpError(err, { prefix: ctx.prefix, query });
+              await ctx.reply(`[${classified.category}] ${classified.userMessage}`);
+              return;
+            }
             const file = fs.readdirSync(outDir)[0];
             if (!file) throw new Error('No audio file generated.');
             await ctx.sendMedia({

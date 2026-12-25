@@ -175,6 +175,76 @@ export function validateMediaPayload(content: Record<string, unknown>): {
   };
 }
 
+export interface MediaDiagnostics {
+  source: 'current' | 'quoted';
+  wrappers: string[];
+  isViewOnce: boolean;
+  innerType: string;
+  kind: MessageKind;
+  hasUrl: boolean;
+  hasDirectPath: boolean;
+  mediaKeyStatus: 'valid_32b' | 'missing' | 'invalid_length';
+  mediaKeyLength: number;
+}
+
+/**
+ * Safely summarizes message structure and media field presence without ever
+ * exposing URLs, directPaths, mediaKey bytes, captions, or tokens.
+ */
+export function inspectMessageMediaDiagnostics(
+  rawMsg: unknown,
+  source: 'current' | 'quoted'
+): MediaDiagnostics {
+  const wrappers: string[] = [];
+  let cursor = (rawMsg ?? {}) as Record<string, unknown>;
+  let isViewOnce = false;
+  for (let i = 0; i < 8; i++) {
+    let matched = false;
+    for (const w of [
+      'ephemeralMessage',
+      'viewOnceMessage',
+      'viewOnceMessageV2',
+      'viewOnceMessageV2Extension',
+      'documentWithCaptionMessage',
+    ]) {
+      const node = cursor[w];
+      if (node && typeof node === 'object') {
+        wrappers.push(w);
+        if (w.startsWith('viewOnce')) isViewOnce = true;
+        cursor = ((node as { message?: Record<string, unknown> }).message ?? {}) as Record<string, unknown>;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) break;
+  }
+
+  const classified = classifyMessage(cursor);
+  const innerKeys = Object.keys(cursor).filter((k) => k !== 'messageContextInfo');
+  const innerType = innerKeys[0] ?? 'none';
+  const mediaObject = getInnerMediaObject(cursor);
+  const rawUrl = mediaObject && typeof mediaObject.url === 'string' ? mediaObject.url.trim() : '';
+  const rawDirectPath = mediaObject && typeof mediaObject.directPath === 'string' ? mediaObject.directPath.trim() : '';
+  const keyLen = mediaObject ? getMediaKeyByteLength(mediaObject.mediaKey) : 0;
+
+  return {
+    source,
+    wrappers,
+    isViewOnce,
+    innerType,
+    kind: classified.kind,
+    hasUrl: /^https?:\/\//i.test(rawUrl),
+    hasDirectPath: rawDirectPath.startsWith('/'),
+    mediaKeyStatus: keyLen === 32 ? 'valid_32b' : keyLen === 0 ? 'missing' : 'invalid_length',
+    mediaKeyLength: keyLen,
+  };
+}
+
+export function formatMediaDiagnostics(diag: MediaDiagnostics, stage: string): string {
+  const wrap = diag.wrappers.length > 0 ? diag.wrappers.join('>') : 'none';
+  return `stage=${stage} source=${diag.source} wrappers=${wrap} viewOnce=${diag.isViewOnce} inner=${diag.innerType} kind=${diag.kind} hasUrl=${diag.hasUrl} hasDirectPath=${diag.hasDirectPath} mediaKey=${diag.mediaKeyStatus}${diag.mediaKeyStatus === 'invalid_length' ? `(${diag.mediaKeyLength}B)` : ''}`;
+}
+
 export function unwrapMessageContent(rawMsg: unknown): {
   content: Record<string, unknown>;
   isViewOnce: boolean;
@@ -1027,24 +1097,55 @@ export class WhatsAppAccountRuntime {
               await this.sock.sendMessage(chatId, { react: { text: emoji, key } });
             },
             downloadMedia: async (target) => {
-              if (!this.sock) return null;
+              if (!this.sock) {
+                this.logger.warn(
+                  'MediaDownload',
+                  `stage=socket_check source=${target} reason=socket_not_connected`,
+                  this.accountId
+                );
+                return null;
+              }
               if (target === 'current') {
+                const diag = inspectMessageMediaDiagnostics(waMsg.message, 'current');
                 // Plain text / non-media command messages must return null instead of crashing Baileys
-                if (!isMediaMessageKind(classified.kind)) return null;
-                const validated = validateMediaPayload(content);
+                if (!isMediaMessageKind(classified.kind)) {
+                  return null;
+                }
+                let validated: ReturnType<typeof validateMediaPayload>;
+                try {
+                  validated = validateMediaPayload(content);
+                } catch (err) {
+                  this.logger.warn(
+                    'MediaDownload',
+                    formatMediaDiagnostics(diag, err instanceof MediaPayloadError ? err.code.toLowerCase() : 'validate_error'),
+                    this.accountId
+                  );
+                  throw err;
+                }
                 const unwrappedWaMsg = {
                   ...waMsg,
                   message: content as WAMessage['message'],
                 } as WAMessage;
-                const buf = this.mediaDownloader
-                  ? await this.mediaDownloader(unwrappedWaMsg)
-                  : ((await downloadMediaMessage(
-                      unwrappedWaMsg,
-                      'buffer',
-                      {},
-                      { logger: this.silentLogger as never, reuploadRequest: this.sock.updateMediaMessage }
-                    )) as Buffer);
+                let buf: Buffer;
+                try {
+                  buf = this.mediaDownloader
+                    ? await this.mediaDownloader(unwrappedWaMsg)
+                    : ((await downloadMediaMessage(
+                        unwrappedWaMsg,
+                        'buffer',
+                        {},
+                        { logger: this.silentLogger as never, reuploadRequest: this.sock.updateMediaMessage }
+                      )) as Buffer);
+                } catch (err) {
+                  this.logger.warn(
+                    'MediaDownload',
+                    `${formatMediaDiagnostics(diag, 'baileys_download')} err=${sanitizeErrorMessage(err)}`,
+                    this.accountId
+                  );
+                  throw err;
+                }
                 if (!buf || buf.length === 0) {
+                  this.logger.warn('MediaDownload', formatMediaDiagnostics(diag, 'empty_buffer'), this.accountId);
                   throw new MediaPayloadError('EMPTY_BUFFER', 'Downloaded media buffer is empty.');
                 }
                 return { buffer: buf, mimeType: validated.mimeType, kind: validated.kind };
@@ -1054,24 +1155,53 @@ export class WhatsAppAccountRuntime {
                 | { quotedMessage?: unknown; stanzaId?: string; participant?: string }
                 | undefined;
               if (!qCtx?.quotedMessage) return null;
+              const diag = inspectMessageMediaDiagnostics(qCtx.quotedMessage, 'quoted');
               const qUnwrapped = unwrapMessageContent(qCtx.quotedMessage);
               const qClass = classifyMessage(qUnwrapped.content);
               // Quoted text / non-media replies return null so plugins can show clean usage prompts
-              if (!isMediaMessageKind(qClass.kind)) return null;
-              const validated = validateMediaPayload(qUnwrapped.content);
+              if (!isMediaMessageKind(qClass.kind)) {
+                this.logger.media(
+                  'MediaDownload',
+                  formatMediaDiagnostics(diag, 'non_media_quoted'),
+                  this.accountId
+                );
+                return null;
+              }
+              let validated: ReturnType<typeof validateMediaPayload>;
+              try {
+                validated = validateMediaPayload(qUnwrapped.content);
+              } catch (err) {
+                this.logger.warn(
+                  'MediaDownload',
+                  formatMediaDiagnostics(diag, err instanceof MediaPayloadError ? err.code.toLowerCase() : 'validate_error'),
+                  this.accountId
+                );
+                throw err;
+              }
               const fakeMsg = {
                 key: { remoteJid: chatId, id: qCtx.stanzaId ?? waMessageId, participant: qCtx.participant },
                 message: qUnwrapped.content as WAMessage['message'],
               } as WAMessage;
-              const buf = this.mediaDownloader
-                ? await this.mediaDownloader(fakeMsg)
-                : ((await downloadMediaMessage(
-                    fakeMsg,
-                    'buffer',
-                    {},
-                    { logger: this.silentLogger as never, reuploadRequest: this.sock.updateMediaMessage }
-                  )) as Buffer);
+              let buf: Buffer;
+              try {
+                buf = this.mediaDownloader
+                  ? await this.mediaDownloader(fakeMsg)
+                  : ((await downloadMediaMessage(
+                      fakeMsg,
+                      'buffer',
+                      {},
+                      { logger: this.silentLogger as never, reuploadRequest: this.sock.updateMediaMessage }
+                    )) as Buffer);
+              } catch (err) {
+                this.logger.warn(
+                  'MediaDownload',
+                  `${formatMediaDiagnostics(diag, 'baileys_download')} err=${sanitizeErrorMessage(err)}`,
+                  this.accountId
+                );
+                throw err;
+              }
               if (!buf || buf.length === 0) {
+                this.logger.warn('MediaDownload', formatMediaDiagnostics(diag, 'empty_buffer'), this.accountId);
                 throw new MediaPayloadError('EMPTY_BUFFER', 'Downloaded quoted media buffer is empty.');
               }
               return { buffer: buf, mimeType: validated.mimeType, kind: validated.kind };

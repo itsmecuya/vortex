@@ -464,6 +464,31 @@ export function FeatureParityView({ language, onLog }: FeatureParityViewProps) {
             <option value="quoted">target: quoted</option>
             <option value="current">target: current</option>
           </select>
+          {sampleMedia && (
+            <select
+              aria-label="Sample media kind"
+              value={sampleMedia.kind}
+              onChange={(e) =>
+                setSampleMedia((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        kind: e.target.value as typeof prev.kind,
+                      }
+                    : null
+                )
+              }
+              className="h-7 rounded-lg border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] px-2 text-[11px] font-mono text-[var(--md-on-surface)]"
+            >
+              <option value="IMAGE">kind: IMAGE</option>
+              <option value="VIDEO">kind: VIDEO</option>
+              <option value="GIF">kind: GIF</option>
+              <option value="AUDIO">kind: AUDIO</option>
+              <option value="VOICE_NOTE">kind: VOICE_NOTE</option>
+              <option value="STICKER">kind: STICKER</option>
+              <option value="DOCUMENT">kind: DOCUMENT</option>
+            </select>
+          )}
           <input
             type="text"
             value={quotedText}

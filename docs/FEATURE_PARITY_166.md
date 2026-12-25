@@ -1,11 +1,9 @@
 # VORTEX 166-Feature Evidence-Based Parity Audit
 
-> Overall Status: **PARTIAL** — Automated logic evidence covers **166/166** items (**163 PASS, 3 PARTIAL, 0 BLOCKED, 0 NOT_RUN**), real HTTP Preview Command Runner verified **55/166** commands (**51 PASS, 4 PARTIAL**), and Live WhatsApp end-to-end remains **0/166 NOT_RUN** (no paired WhatsApp device in Preview).
+> Overall Status: **PARTIAL** — Automated logic evidence covers **166/166** items (**163 PASS, 3 PARTIAL, 0 BLOCKED, 0 NOT_RUN**), real HTTP Preview Command Runner verified **57/166** commands (**52 PASS, 5 PARTIAL**), and Live WhatsApp end-to-end remains **0/166 NOT_RUN** (no paired WhatsApp device in Preview).
 
-- Evidence bundle generated: `2026-12-25T13:44:58.656Z` (`docs/parity-evidence.json`)
-- Preview evidence generated: `2026-12-25T13:45:27.903Z` (`docs/preview-evidence.json`)
-- Reference source: `teethaking/Vortex-WhatsApp-AI-Bot` (unlicensed — zero code copied; behavior reimplemented independently)
-- Authorized reuse: `itsmecuya/wa-agent` (Studio Inbox & read-receipt separation)
+- Evidence bundle generated: `2026-12-25T13:53:29.169Z` (`docs/parity-evidence.json`)
+- Preview evidence generated: `2026-12-25T13:54:08.241Z` (`docs/preview-evidence.json`)
 - Environment binaries: FFmpeg `ready`, FFprobe `ready`, ImageMagick `ready`, yt-dlp `ready`, Gemini API Key `unset (optional)`
 
 ## 1. Summary Metrics (Strictly Separated)
@@ -18,8 +16,8 @@
 | Logic Passed | 163 | Executed assertions matched expected behavior |
 | Logic Partial | 3 | Honest limitations (`.ai`, `.ask`, `.exportsession`) |
 | Logic Blocked | 0 | Missing handler or failed assertion |
-| Preview Tested (HTTP) | 55 | Executed live against `POST /api/preview/command` |
-| Preview Passed (HTTP) | 51 | Returned verified HTTP 200 behavior/media |
+| Preview Tested (HTTP) | 57 | Executed live against `POST /api/preview/command` |
+| Preview Passed (HTTP) | 52 | Returned verified HTTP 200 behavior/media |
 | Live WhatsApp Tested | 0 | Requires real paired WhatsApp device (QR recommended) |
 | Not Run (Logic) | 0 | Items lacking test evidence |
 
@@ -34,24 +32,12 @@
 | Unique registered commands | 164 | 148 exact upstream matches + 16 VORTEX-added primary commands |
 | Alias / name conflicts | 0 | Zero colliding names or aliases across all 30 plugins |
 
-### Alias-Mapped Upstream Commands (5)
-- `.ask` → `.ai:ai`
-- `.audio` → `.music:play`
-- `.link` → `.group:linkgroup`
-- `.warnings` → `.group-guard:warns`
-- `.playdoc` → `.music:play`
+## 3. Honest PARTIAL Items
 
-### VORTEX-Added Primary Commands (16)
-`.owner` (`general`), `.setprefix` (`admin`), `.blockcmd` (`admin`), `.receipts` (`privacy`), `.anticall` (`privacy`), `.hash` (`tools`), `.readmore` (`tools`), `.add` (`group`), `.mute` (`group`), `.unmute` (`group`), `.linkgroup` (`group`), `.antispam` (`group-guard`), `.antitoxic` (`group-guard`), `.warns` (`group-guard`), `.bass` (`media`), `.probe` (`media`).
-
-> Note: `linkgroup` and `warns` carry the upstream aliases `link` and `warnings`, leaving 14 strictly net-new commands beyond the 153 upstream command inventory.
-
-## 3. Honest PARTIAL Items (3 Logic, 4 Preview)
-
-1. **`.ai` (`PARTIAL`)**: Optional `GEMINI_API_KEY` is unset in this environment. Missing-key message, `ai_deny` enforcement, `ai_allow` override, and `aiGroupMode` gating are tested and verified.
-2. **`.ask` (`PARTIAL`)**: Alias mapped to `.ai`; same optional `GEMINI_API_KEY` limitation.
-3. **`.exportsession` (`PARTIAL`)**: Intentionally refuses to print raw WhatsApp credentials (`creds.json`, `noiseKey`, `signedIdentityKey`) into chats or logs for security.
-4. **`.vv` (Preview `PARTIAL`)**: Preview verified sample image/video passthrough and clean guards for missing/text quotes; real encrypted WhatsApp view-once download requires a live paired WhatsApp socket.
+1. **`.ai` / `.ask` (`PARTIAL`)**: Optional `GEMINI_API_KEY` is unset; access guards and missing-key handling are verified.
+2. **`.exportsession` (`PARTIAL`)**: Intentionally refuses to echo raw WhatsApp credentials into chat or logs.
+3. **`.vv` (Preview `PARTIAL`)**: Verified attached sample media passthrough and clean guards for missing/text quotes; real encrypted WhatsApp view-once retrieval requires a live paired WhatsApp socket.
+4. **`.play` (Preview `PARTIAL`)**: Verified real `yt-dlp` (`2026.12.12`) + `node-22.24.0` (`--js-runtimes`) + `yt_dlp_ejs-0.9.0` + FFmpeg `4.4.2` OGG→MP3 conversion on Archive.org (`87,818 B` MP3); YouTube URLs from this datacenter IP are honestly blocked by YouTube `LOGIN_REQUIRED` bot verification.
 
 ## 4. Full 166-Item Evidence Matrix
 
@@ -164,15 +150,15 @@
 | 105 | .voice | `media:voice` | `T07:voice` | PASS | PASS | NOT_RUN | ffmpeg:ok | Real FFmpeg WAV->Ogg/Opus PTT note verified | Preview HTTP 200: WAV -> OGG Opus PTT (5836 B) |
 | 106 | .tovideo | `sticker:tovideo` | `T07:tovideo` | PASS | PASS | NOT_RUN | ffmpeg:ok | Real FFmpeg WebP->MP4 faststart output verified | Preview HTTP 200: Animated WebP -> MP4 via ImageMagick coalesce + FFmpeg (1931 B) |
 | 107 | .take | `sticker:take` | `T07:take` | PASS | PASS | NOT_RUN | — | Rewrote WebP EXIF sticker-pack metadata with node-webpmux | Preview HTTP 200: EXIF rewritten WebP (716 B) |
-| 108 | .play | `music:play` | `T07:play` | PASS | NOT_RUN | NOT_RUN | yt-dlp:ok, ffmpeg:ok | Honest missing yt-dlp fallback + yt-dlp binary present in host | Live YouTube audio download not run in unit suite |
+| 108 | .play | `music:play` | `T07:play` | PASS | PARTIAL | NOT_RUN | yt-dlp:ok, ffmpeg:ok | Honest missing yt-dlp fallback + yt-dlp binary present in host | Live YouTube audio download not run in unit suite Preview HTTP 200: Real yt-dlp + node-22.24.0 + FFmpeg MP3 conversion verified on archive.org OGG->MP3 (87818 B); YouTube URL honestly blocked by LOGIN_REQUIRED bot verification |
 | 109 | .playdoc | `music:play (alias .playdoc)` | `T07:playdoc` | PASS | NOT_RUN | NOT_RUN | yt-dlp:ok, ffmpeg:ok | Alias mapped to .play; missing yt-dlp fallback verified | Mapped via alias to .play. Live YouTube audio download not run in unit suite |
-| 110 | .yts | `music:yts` | `T06:yts` | PASS | NOT_RUN | NOT_RUN | — | Real yt-search returned live YouTube video results with URLs | No additional limitations recorded. |
+| 110 | .yts | `music:yts` | `T06:yts` | PASS | PASS | NOT_RUN | — | Real yt-search returned live YouTube video results with URLs | Preview HTTP 200: Live YouTube search returned 5 results |
 | 111 | .lyrics | `music:lyrics` | `T06:lyrics` | PASS | NOT_RUN | NOT_RUN | — | Executed via dispatch with fetch boundary stub; verified parsing & output | External HTTP stubbed in unit test |
 | 112 | .remind | `remind:remind` | `T06:remind` | PASS | NOT_RUN | NOT_RUN | — | Rejected <5s duration and persisted 10m reminder in SQLite | No additional limitations recorded. |
 | 113 | .reminders | `remind:reminders` | `T06:reminders` | PASS | PASS | NOT_RUN | — | Listed persisted pending reminders | Preview HTTP 200: No pending reminders in this chat. |
 | 114 | .savestatus | `viewonce-extra:savestatus` | `T03:savestatus` | PASS | NOT_RUN | NOT_RUN | — | Listed cached status entries returned by accountOps adapter | Requires live WhatsApp socket for end-to-end delivery (tested via boundary adapter only). |
 | 115 | .sticker | `sticker:sticker` | `T07:sticker` | PASS | PASS | NOT_RUN | ffmpeg:ok | Real FFmpeg PNG->512x512 WebP + node-webpmux EXIF verified | Preview HTTP 200: PNG -> 512px WebP sticker (718 B) |
-| 116 | .s+a | `sticker:s+a` | `T07:s+a` | PASS | PASS | NOT_RUN | ffmpeg:ok | Real FFmpeg MP4->animated WebP sticker + paired Opus PTT voice note | Preview HTTP 200: MP4 -> animated WebP (4182 B) + Opus PTT (5993 B) verified for quoted & current targets; text/image/audio rejected cleanly |
+| 116 | .s+a | `sticker:s+a` | `T07:s+a` | PASS | PASS | NOT_RUN | ffmpeg:ok | Real FFmpeg MP4->animated WebP sticker + paired Opus PTT voice note | Preview HTTP 200: Quoted & current MP4 -> WebP (4182 B) + Opus PTT (5993 B); silent MP4 reports no audio track; text/image/audio rejected cleanly |
 | 117 | .toimg | `sticker:toimg` | `T07:toimg` | PASS | PASS | NOT_RUN | ffmpeg:ok | Real ImageMagick convert/FFmpeg WebP->PNG magic bytes verified | Preview HTTP 200: WebP -> PNG (1487 B) |
 | 118 | .alive | `general:alive` | `T02:alive` | PASS | PASS | NOT_RUN | — | Reported live binary readiness and receipt policy | Preview HTTP 200: *Vortex is online* Uptime: 00:00:36 Mode: public \| Receipts: never FFm |
 | 119 | .runtime | `general:runtime` | `T02:runtime` | PASS | PASS | NOT_RUN | — | Formatted runtime uptime HH:MM:SS | Preview HTTP 200: Runtime uptime: 00:00:36 |

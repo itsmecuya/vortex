@@ -27,6 +27,22 @@ function locateBinary(names: string[], envOverride?: string): string | null {
   return null;
 }
 
+export function detectJsRuntime(): { runtime: 'deno' | 'node' | 'bun' | 'quickjs'; path: string } | null {
+  const deno = locateBinary(['deno']);
+  if (deno) return { runtime: 'deno', path: deno };
+
+  const node = locateBinary(['node']) ?? (fs.existsSync(process.execPath) && /node(\.exe)?$/i.test(process.execPath) ? process.execPath : null);
+  if (node) return { runtime: 'node', path: node };
+
+  const bun = locateBinary(['bun']);
+  if (bun) return { runtime: 'bun', path: bun };
+
+  const quickjs = locateBinary(['qjs', 'quickjs']);
+  if (quickjs) return { runtime: 'quickjs', path: quickjs };
+
+  return null;
+}
+
 export function detectPlatformCapabilities(): BotPlatformCapabilities {
   const ffmpeg = locateBinary(['ffmpeg'], process.env.FFMPEG_PATH);
   const ffprobe = locateBinary(['ffprobe'], process.env.FFPROBE_PATH);
@@ -35,12 +51,14 @@ export function detectPlatformCapabilities(): BotPlatformCapabilities {
   const ytDlp =
     locateBinary(['yt-dlp'], process.env.YTDLP_PATH) ??
     (fs.existsSync(localYtDlp) ? localYtDlp : null);
+  const jsRuntime = detectJsRuntime();
   return {
     ffmpeg,
     ffprobe,
     magick,
     ytDlp,
     geminiAvailable: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    jsRuntime,
   };
 }
 

@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-25T13:45:27.903Z",
+  "generatedAt": "2026-12-25T13:54:08.241Z",
   "endpoint": "POST /api/preview/command",
   "items": {
     ".ping": {
@@ -398,9 +398,9 @@
       "status": "PASS",
       "httpStatus": 200,
       "commandText": ".s+a",
-      "summary": "MP4 -> animated WebP (4182 B) + Opus PTT (5993 B) verified for quoted & current targets; text/image/audio rejected cleanly",
-      "testedAt": "2026-12-25T13:45:27.903Z",
-      "durationMs": 410
+      "summary": "Quoted & current MP4 -> WebP (4182 B) + Opus PTT (5993 B); silent MP4 reports no audio track; text/image/audio rejected cleanly",
+      "testedAt": "2026-12-25T13:54:08.241Z",
+      "durationMs": 433
     },
     ".toimg": {
       "status": "PASS",
@@ -441,6 +441,22 @@
       "summary": "Preview sample media verified (IMAGE/VIDEO) + clean no-media/text-quote guards; live WA view-once decrypt requires paired socket",
       "testedAt": "2026-12-25T13:45:27.903Z",
       "durationMs": 7
+    },
+    ".yts": {
+      "status": "PASS",
+      "httpStatus": 200,
+      "commandText": ".yts lofi hip hop",
+      "summary": "Live YouTube search returned 5 results",
+      "testedAt": "2026-12-25T13:54:08.241Z",
+      "durationMs": 2903
+    },
+    ".play": {
+      "status": "PARTIAL",
+      "httpStatus": 200,
+      "commandText": ".play",
+      "summary": "Real yt-dlp + node-22.24.0 + FFmpeg MP3 conversion verified on archive.org OGG->MP3 (87818 B); YouTube URL honestly blocked by LOGIN_REQUIRED bot verification",
+      "testedAt": "2026-12-25T13:54:08.241Z",
+      "durationMs": 7331
     }
   }
 }
