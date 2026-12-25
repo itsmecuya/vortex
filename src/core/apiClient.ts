@@ -498,6 +498,8 @@ export const vortexApi = {
     sampleMediaBase64?: string;
     sampleMediaMimeType?: string;
     sampleMediaKind?: 'IMAGE' | 'VIDEO' | 'GIF' | 'AUDIO' | 'VOICE_NOTE' | 'STICKER' | 'DOCUMENT';
+    sampleTarget?: 'current' | 'quoted';
+    quotedText?: string;
   }) =>
     requestJson<PreviewCommandResponseDto>('/api/preview/command', {
       method: 'POST',

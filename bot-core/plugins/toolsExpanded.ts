@@ -280,7 +280,13 @@ export function createToolsExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
             await ctx.reply('Owner JID is not configured yet.');
             return;
           }
-          const media = await ctx.downloadMedia('quoted');
+          let media = null;
+          try {
+            media = await ctx.downloadMedia('quoted');
+          } catch (err) {
+            await ctx.reply(`Cannot download quoted media for ${ctx.prefix}save: ${err instanceof Error ? err.message : 'Download failed.'} No media was saved.`);
+            return;
+          }
           if (media) {
             const sendKind =
               media.kind === 'VIDEO'
@@ -417,7 +423,13 @@ export function createToolsExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
             await ctx.reply('Updating profile picture requires a live connected WhatsApp socket.');
             return;
           }
-          const media = (await ctx.downloadMedia('current')) ?? (await ctx.downloadMedia('quoted'));
+          let media = null;
+          try {
+            media = (await ctx.downloadMedia('current')) ?? (await ctx.downloadMedia('quoted'));
+          } catch (err) {
+            await ctx.reply(`Cannot download image for ${ctx.prefix}setpp: ${err instanceof Error ? err.message : 'Download failed.'}`);
+            return;
+          }
           if (!media || media.kind !== 'IMAGE') {
             await ctx.reply(`Reply to an image with ${ctx.prefix}setpp.`);
             return;

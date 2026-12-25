@@ -232,7 +232,13 @@ export function createGroupExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
             await ctx.reply('Updating group icon requires a live connected WhatsApp socket.');
             return;
           }
-          const media = (await ctx.downloadMedia('current')) ?? (await ctx.downloadMedia('quoted'));
+          let media = null;
+          try {
+            media = (await ctx.downloadMedia('current')) ?? (await ctx.downloadMedia('quoted'));
+          } catch (err) {
+            await ctx.reply(`Cannot download image for ${ctx.prefix}setgpp: ${err instanceof Error ? err.message : 'Download failed.'}`);
+            return;
+          }
           if (!media || media.kind !== 'IMAGE') {
             await ctx.reply(`Reply to an image with ${ctx.prefix}setgpp.`);
             return;

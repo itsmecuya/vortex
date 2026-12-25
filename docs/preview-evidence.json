@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-25T13:28:10.207Z",
+  "generatedAt": "2026-12-25T13:45:27.903Z",
   "endpoint": "POST /api/preview/command",
   "items": {
     ".ping": {
@@ -398,9 +398,9 @@
       "status": "PASS",
       "httpStatus": 200,
       "commandText": ".s+a",
-      "summary": "MP4 -> animated WebP (4168 B)",
-      "testedAt": "2026-12-25T13:27:24.029Z",
-      "durationMs": 504
+      "summary": "MP4 -> animated WebP (4182 B) + Opus PTT (5993 B) verified for quoted & current targets; text/image/audio rejected cleanly",
+      "testedAt": "2026-12-25T13:45:27.903Z",
+      "durationMs": 410
     },
     ".toimg": {
       "status": "PASS",
@@ -433,6 +433,14 @@
       "summary": "PNG -> 512px WebP sticker (718 B)",
       "testedAt": "2026-12-25T13:28:10.206Z",
       "durationMs": 429
+    },
+    ".vv": {
+      "status": "PARTIAL",
+      "httpStatus": 200,
+      "commandText": ".vv",
+      "summary": "Preview sample media verified (IMAGE/VIDEO) + clean no-media/text-quote guards; live WA view-once decrypt requires paired socket",
+      "testedAt": "2026-12-25T13:45:27.903Z",
+      "durationMs": 7
     }
   }
 }

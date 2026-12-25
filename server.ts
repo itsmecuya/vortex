@@ -217,6 +217,8 @@ async function createApp() {
       sampleMediaBase64: z.string().max(7_000_000).optional(),
       sampleMediaMimeType: z.string().max(120).optional(),
       sampleMediaKind: z.enum(['IMAGE', 'VIDEO', 'GIF', 'AUDIO', 'VOICE_NOTE', 'STICKER', 'DOCUMENT']).optional(),
+      sampleTarget: z.enum(['current', 'quoted']).optional(),
+      quotedText: z.string().max(2000).optional(),
     });
     const parsedBody = previewSchema.safeParse(req.body);
     if (!parsedBody.success) {
@@ -234,6 +236,8 @@ async function createApp() {
       sampleMediaBase64,
       sampleMediaMimeType,
       sampleMediaKind,
+      sampleTarget = 'quoted',
+      quotedText,
     } = parsedBody.data;
 
     let account = null;
@@ -294,9 +298,17 @@ async function createApp() {
     let sampleBuffer: Buffer | null = null;
     if (sampleMediaBase64) {
       const stripped = sampleMediaBase64.includes(',')
-        ? sampleMediaBase64.slice(sampleMediaBase64.indexOf(',') + 1)
-        : sampleMediaBase64;
+        ? sampleMediaBase64.slice(sampleMediaBase64.indexOf(',') + 1).trim()
+        : sampleMediaBase64.trim();
+      if (!stripped) {
+        res.status(400).json({ error: 'Sample media payload is empty.' });
+        return;
+      }
       sampleBuffer = Buffer.from(stripped, 'base64');
+      if (sampleBuffer.length === 0) {
+        res.status(400).json({ error: 'Sample media payload could not be decoded into bytes.' });
+        return;
+      }
       if (sampleBuffer.length > 5 * 1024 * 1024) {
         res.status(400).json({ error: 'Sample media exceeds 5 MB limit for Preview Runner.' });
         return;
@@ -374,14 +386,22 @@ async function createApp() {
       isGroupAdmin,
       isBotGroupAdmin: false,
       messageId: `prev-${Date.now()}`,
-      quoted: sampleBuffer
-        ? {
-            waMessageId: `prev-quoted-${Date.now()}`,
-            senderJid,
-            text: '',
-            kind: (sampleMediaKind ?? 'IMAGE') as MessageKind,
-          }
-        : null,
+      quoted:
+        sampleBuffer && sampleTarget === 'quoted'
+          ? {
+              waMessageId: `prev-quoted-${Date.now()}`,
+              senderJid,
+              text: quotedText ?? '',
+              kind: (sampleMediaKind ?? 'IMAGE') as MessageKind,
+            }
+          : quotedText
+            ? {
+                waMessageId: `prev-quoted-${Date.now()}`,
+                senderJid,
+                text: quotedText,
+                kind: 'TEXT',
+              }
+            : null,
       capabilities: caps,
       geminiApiKey,
       reply: async (text) => {
@@ -406,8 +426,8 @@ async function createApp() {
       react: async (emoji) => {
         reactions.push(emoji);
       },
-      downloadMedia: async () => {
-        if (!sampleBuffer) return null;
+      downloadMedia: async (target) => {
+        if (!sampleBuffer || target !== sampleTarget) return null;
         return {
           buffer: sampleBuffer,
           mimeType: sampleMediaMimeType || 'image/png',

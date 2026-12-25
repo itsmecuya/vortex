@@ -45,6 +45,8 @@ const QUICK_COMMANDS = [
   '.wordle',
   '.yts lofi hip hop',
   '.dl http://127.0.0.1/test',
+  '.vv',
+  '.s+a',
   '.kick 628123',
 ];
 
@@ -84,6 +86,8 @@ export function FeatureParityView({ language, onLog }: FeatureParityViewProps) {
     kind: 'IMAGE' | 'VIDEO' | 'GIF' | 'AUDIO' | 'VOICE_NOTE' | 'STICKER' | 'DOCUMENT';
     base64: string;
   } | null>(null);
+  const [sampleTarget, setSampleTarget] = useState<'quoted' | 'current'>('quoted');
+  const [quotedText, setQuotedText] = useState('');
   const fileRef = useRef<HTMLInputElement>(null);
 
   const loadInventory = useCallback(async () => {
@@ -174,8 +178,10 @@ export function FeatureParityView({ language, onLog }: FeatureParityViewProps) {
               sampleMediaBase64: sampleMedia.base64,
               sampleMediaMimeType: sampleMedia.mimeType,
               sampleMediaKind: sampleMedia.kind,
+              sampleTarget,
             }
           : {}),
+        ...(quotedText.trim() ? { quotedText: quotedText.trim() } : {}),
       });
       const entry: RunnerHistoryItem = {
         id: `run-${Date.now()}`,
@@ -449,6 +455,22 @@ export function FeatureParityView({ language, onLog }: FeatureParityViewProps) {
             <input type="checkbox" checked={isGroupAdmin} onChange={(e) => setIsGroupAdmin(e.target.checked)} />
             <span>isGroupAdmin</span>
           </label>
+          <select
+            aria-label="Sample media target"
+            value={sampleTarget}
+            onChange={(e) => setSampleTarget(e.target.value as 'quoted' | 'current')}
+            className="h-7 rounded-lg border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] px-2 text-[11px] font-mono text-[var(--md-on-surface)]"
+          >
+            <option value="quoted">target: quoted</option>
+            <option value="current">target: current</option>
+          </select>
+          <input
+            type="text"
+            value={quotedText}
+            onChange={(e) => setQuotedText(e.target.value)}
+            placeholder={isId ? 'quotedText (uji balas teks)…' : 'quotedText (test text reply)…'}
+            className="h-7 px-2.5 rounded-lg border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] text-[11px] font-mono text-[var(--md-on-surface)] min-w-[180px]"
+          />
         </div>
 
         <div className="flex flex-wrap gap-1.5">

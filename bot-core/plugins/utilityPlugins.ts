@@ -99,15 +99,46 @@ export function createUtilityPlugins(db: VortexDatabase): VortexPlugin[] {
         category: 'Privacy',
         permission: 'sudo',
         handler: async (ctx) => {
-          const downloaded = await ctx.downloadMedia('quoted');
-          if (!downloaded) {
-            await ctx.reply(`Reply to a view-once photo/video/voice note with ${ctx.prefix}vv.`);
+          let downloaded: { buffer: Buffer; mimeType: string; kind: string } | null = null;
+          try {
+            downloaded = await ctx.downloadMedia('quoted');
+          } catch (err) {
+            const reason = err instanceof Error ? err.message : 'Unable to download quoted media.';
+            await ctx.reply(
+              `Cannot retrieve view-once media: ${reason} No media was saved.`
+            );
             return;
           }
+
+          if (!downloaded) {
+            if (ctx.quoted) {
+              await ctx.reply(
+                `The quoted message (${ctx.quoted.kind}) does not contain downloadable view-once media. Reply to a view-once photo, video, or voice note with ${ctx.prefix}vv.`
+              );
+              return;
+            }
+            await ctx.reply(
+              `Reply to a view-once photo, video, or voice note with ${ctx.prefix}vv.`
+            );
+            return;
+          }
+
+          if (!downloaded.buffer || downloaded.buffer.length === 0) {
+            await ctx.reply('Cannot save view-once media: downloaded media buffer is empty.');
+            return;
+          }
+
+          if (!['IMAGE', 'VIDEO', 'GIF', 'AUDIO', 'VOICE_NOTE'].includes(downloaded.kind)) {
+            await ctx.reply(
+              `Unsupported view-once media type (${downloaded.kind}). ${ctx.prefix}vv supports photos, videos, GIFs, audio, and voice notes.`
+            );
+            return;
+          }
+
           const toOwner = ctx.args[0]?.toLowerCase() === 'me';
           const target = toOwner ? ctx.getOwnerJid() ?? ctx.chatId : ctx.chatId;
           const sendKind =
-            downloaded.kind === 'VIDEO'
+            downloaded.kind === 'VIDEO' || downloaded.kind === 'GIF'
               ? 'video'
               : downloaded.kind === 'AUDIO' || downloaded.kind === 'VOICE_NOTE'
                 ? 'audio'
@@ -145,7 +176,13 @@ export function createUtilityPlugins(db: VortexDatabase): VortexPlugin[] {
             await ctx.reply(`Reply to a sticker with ${ctx.prefix}setcmd <command>.`);
             return;
           }
-          const downloaded = await ctx.downloadMedia('quoted');
+          let downloaded = null;
+          try {
+            downloaded = await ctx.downloadMedia('quoted');
+          } catch (err) {
+            await ctx.reply(`Cannot download sticker for ${ctx.prefix}setcmd: ${err instanceof Error ? err.message : 'Download failed.'}`);
+            return;
+          }
           if (!downloaded || downloaded.kind !== 'STICKER') {
             await ctx.reply(`Reply to a sticker to bind "${ctx.rawArgs}".`);
             return;

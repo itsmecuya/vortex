@@ -1,9 +1,9 @@
 # VORTEX 166-Feature Evidence-Based Parity Audit
 
-> Overall Status: **PARTIAL** — Automated logic evidence covers **166/166** items (**163 PASS, 3 PARTIAL, 0 BLOCKED, 0 NOT_RUN**), real HTTP Preview Command Runner verified **54/166** commands (**51 PASS, 3 PARTIAL**), and Live WhatsApp end-to-end remains **0/166 NOT_RUN** (no paired WhatsApp device in Preview).
+> Overall Status: **PARTIAL** — Automated logic evidence covers **166/166** items (**163 PASS, 3 PARTIAL, 0 BLOCKED, 0 NOT_RUN**), real HTTP Preview Command Runner verified **55/166** commands (**51 PASS, 4 PARTIAL**), and Live WhatsApp end-to-end remains **0/166 NOT_RUN** (no paired WhatsApp device in Preview).
 
-- Evidence bundle generated: `2026-12-25T13:25:42.380Z` (`docs/parity-evidence.json`)
-- Preview evidence generated: `2026-12-25T13:28:10.207Z` (`docs/preview-evidence.json`)
+- Evidence bundle generated: `2026-12-25T13:44:58.656Z` (`docs/parity-evidence.json`)
+- Preview evidence generated: `2026-12-25T13:45:27.903Z` (`docs/preview-evidence.json`)
 - Reference source: `teethaking/Vortex-WhatsApp-AI-Bot` (unlicensed — zero code copied; behavior reimplemented independently)
 - Authorized reuse: `itsmecuya/wa-agent` (Studio Inbox & read-receipt separation)
 - Environment binaries: FFmpeg `ready`, FFprobe `ready`, ImageMagick `ready`, yt-dlp `ready`, Gemini API Key `unset (optional)`
@@ -18,7 +18,7 @@
 | Logic Passed | 163 | Executed assertions matched expected behavior |
 | Logic Partial | 3 | Honest limitations (`.ai`, `.ask`, `.exportsession`) |
 | Logic Blocked | 0 | Missing handler or failed assertion |
-| Preview Tested (HTTP) | 54 | Executed live against `POST /api/preview/command` |
+| Preview Tested (HTTP) | 55 | Executed live against `POST /api/preview/command` |
 | Preview Passed (HTTP) | 51 | Returned verified HTTP 200 behavior/media |
 | Live WhatsApp Tested | 0 | Requires real paired WhatsApp device (QR recommended) |
 | Not Run (Logic) | 0 | Items lacking test evidence |
@@ -46,11 +46,12 @@
 
 > Note: `linkgroup` and `warns` carry the upstream aliases `link` and `warnings`, leaving 14 strictly net-new commands beyond the 153 upstream command inventory.
 
-## 3. Honest PARTIAL Items (3)
+## 3. Honest PARTIAL Items (3 Logic, 4 Preview)
 
 1. **`.ai` (`PARTIAL`)**: Optional `GEMINI_API_KEY` is unset in this environment. Missing-key message, `ai_deny` enforcement, `ai_allow` override, and `aiGroupMode` gating are tested and verified.
 2. **`.ask` (`PARTIAL`)**: Alias mapped to `.ai`; same optional `GEMINI_API_KEY` limitation.
 3. **`.exportsession` (`PARTIAL`)**: Intentionally refuses to print raw WhatsApp credentials (`creds.json`, `noiseKey`, `signedIdentityKey`) into chats or logs for security.
+4. **`.vv` (Preview `PARTIAL`)**: Preview verified sample image/video passthrough and clean guards for missing/text quotes; real encrypted WhatsApp view-once download requires a live paired WhatsApp socket.
 
 ## 4. Full 166-Item Evidence Matrix
 
@@ -171,7 +172,7 @@
 | 113 | .reminders | `remind:reminders` | `T06:reminders` | PASS | PASS | NOT_RUN | — | Listed persisted pending reminders | Preview HTTP 200: No pending reminders in this chat. |
 | 114 | .savestatus | `viewonce-extra:savestatus` | `T03:savestatus` | PASS | NOT_RUN | NOT_RUN | — | Listed cached status entries returned by accountOps adapter | Requires live WhatsApp socket for end-to-end delivery (tested via boundary adapter only). |
 | 115 | .sticker | `sticker:sticker` | `T07:sticker` | PASS | PASS | NOT_RUN | ffmpeg:ok | Real FFmpeg PNG->512x512 WebP + node-webpmux EXIF verified | Preview HTTP 200: PNG -> 512px WebP sticker (718 B) |
-| 116 | .s+a | `sticker:s+a` | `T07:s+a` | PASS | PASS | NOT_RUN | ffmpeg:ok | Real FFmpeg MP4->animated WebP sticker + paired Opus PTT voice note | Preview HTTP 200: MP4 -> animated WebP (4168 B) |
+| 116 | .s+a | `sticker:s+a` | `T07:s+a` | PASS | PASS | NOT_RUN | ffmpeg:ok | Real FFmpeg MP4->animated WebP sticker + paired Opus PTT voice note | Preview HTTP 200: MP4 -> animated WebP (4182 B) + Opus PTT (5993 B) verified for quoted & current targets; text/image/audio rejected cleanly |
 | 117 | .toimg | `sticker:toimg` | `T07:toimg` | PASS | PASS | NOT_RUN | ffmpeg:ok | Real ImageMagick convert/FFmpeg WebP->PNG magic bytes verified | Preview HTTP 200: WebP -> PNG (1487 B) |
 | 118 | .alive | `general:alive` | `T02:alive` | PASS | PASS | NOT_RUN | — | Reported live binary readiness and receipt policy | Preview HTTP 200: *Vortex is online* Uptime: 00:00:36 Mode: public \| Receipts: never FFm |
 | 119 | .runtime | `general:runtime` | `T02:runtime` | PASS | PASS | NOT_RUN | — | Formatted runtime uptime HH:MM:SS | Preview HTTP 200: Runtime uptime: 00:00:36 |
@@ -205,7 +206,7 @@
 | 147 | .base64 | `tools:base64` | `T06:base64` | PASS | PASS | NOT_RUN | — | Round-tripped Base64 encode/decode | Preview HTTP 200: dm9ydGV4 |
 | 148 | .tts | `tts:tts` | `T06:tts` | PASS | NOT_RUN | NOT_RUN | ffmpeg:ok | Executed via dispatch with fetch boundary stub; verified parsing & output | External HTTP stubbed in unit test |
 | 149 | .update | `general-extra:update` | `T02:update` | PASS | NOT_RUN | NOT_RUN | — | Parsed GitHub releases/latest payload via HTTP boundary stub | External API mocked in unit test |
-| 150 | .vv | `viewonce:vv` | `T03:vv` | PASS | NOT_RUN | NOT_RUN | — | Recovered quoted media and routed .vv me to owner DM via adapter | Requires live WhatsApp socket for end-to-end delivery (tested via boundary adapter only). |
+| 150 | .vv | `viewonce:vv` | `T03:vv` | PASS | PARTIAL | NOT_RUN | — | Recovered quoted media and routed .vv me to owner DM via adapter | Requires live WhatsApp socket for end-to-end delivery (tested via boundary adapter only). Preview HTTP 200: Preview sample media verified (IMAGE/VIDEO) + clean no-media/text-quote guards; live WA view-once decrypt requires paired socket |
 | 151 | .save | `viewonce-extra:save` | `T03:save` | PASS | NOT_RUN | NOT_RUN | — | Handled missing owner, quoted text, and quoted media forwarding | Requires live WhatsApp socket for end-to-end delivery (tested via boundary adapter only). |
 | 152 | .reactsave | `viewonce-extra:reactsave` | `T03:reactsave` | PASS | NOT_RUN | NOT_RUN | — | Persisted reaction-save toggle in SQLite KV | No additional limitations recorded. |
 | 153 | .setreact | `viewonce-extra:setreact` | `T03:setreact` | PASS | NOT_RUN | NOT_RUN | — | Validated and persisted saveEmojis list | No additional limitations recorded. |

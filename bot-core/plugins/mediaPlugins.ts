@@ -42,10 +42,19 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
         permission: 'all',
         requires: ['ffmpeg'],
         handler: async (ctx) => {
-          const downloaded =
-            (await ctx.downloadMedia('current')) ?? (await ctx.downloadMedia('quoted'));
+          let downloaded = null;
+          try {
+            downloaded = (await ctx.downloadMedia('current')) ?? (await ctx.downloadMedia('quoted'));
+          } catch (err) {
+            await ctx.reply(`Cannot download media for ${ctx.prefix}s: ${err instanceof Error ? err.message : 'Download failed.'}`);
+            return;
+          }
           if (!downloaded) {
-            await ctx.reply(`Reply to or attach an image/video/GIF with ${ctx.prefix}s.`);
+            await ctx.reply(`Reply to or attach an image, video, or GIF with ${ctx.prefix}s.`);
+            return;
+          }
+          if (!['IMAGE', 'VIDEO', 'GIF', 'STICKER'].includes(downloaded.kind)) {
+            await ctx.reply(`Unsupported media type (${downloaded.kind}). Reply to or attach an image, video, or GIF with ${ctx.prefix}s.`);
             return;
           }
           const lowerArgs = ctx.rawArgs.toLowerCase();
@@ -80,10 +89,27 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
         permission: 'all',
         requires: ['ffmpeg'],
         handler: async (ctx) => {
-          const downloaded =
-            (await ctx.downloadMedia('current')) ?? (await ctx.downloadMedia('quoted'));
-          if (!downloaded || (downloaded.kind !== 'VIDEO' && downloaded.kind !== 'GIF')) {
-            await ctx.reply(`Reply to a short video with ${ctx.prefix}s+a.`);
+          let downloaded = null;
+          try {
+            downloaded = (await ctx.downloadMedia('current')) ?? (await ctx.downloadMedia('quoted'));
+          } catch (err) {
+            await ctx.reply(`Cannot download media for ${ctx.prefix}s+a: ${err instanceof Error ? err.message : 'Download failed.'}`);
+            return;
+          }
+          if (!downloaded) {
+            if (ctx.quoted) {
+              await ctx.reply(
+                `The quoted message (${ctx.quoted.kind}) is not a video or GIF. Reply to a short video or GIF with ${ctx.prefix}s+a.`
+              );
+              return;
+            }
+            await ctx.reply(`Reply to a short video or GIF with ${ctx.prefix}s+a (or send one with caption ${ctx.prefix}s+a).`);
+            return;
+          }
+          if (downloaded.kind !== 'VIDEO' && downloaded.kind !== 'GIF') {
+            await ctx.reply(
+              `Unsupported media type (${downloaded.kind}). ${ctx.prefix}s+a requires a short video or GIF to create both an animated WebP sticker and a paired Opus voice note.`
+            );
             return;
           }
           const ext = extFromMime(downloaded.mimeType);
@@ -117,8 +143,13 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
         permission: 'all',
         requires: ['ffmpeg'],
         handler: async (ctx) => {
-          const downloaded =
-            (await ctx.downloadMedia('quoted')) ?? (await ctx.downloadMedia('current'));
+          let downloaded = null;
+          try {
+            downloaded = (await ctx.downloadMedia('quoted')) ?? (await ctx.downloadMedia('current'));
+          } catch (err) {
+            await ctx.reply(`Cannot download sticker for ${ctx.prefix}toimg: ${err instanceof Error ? err.message : 'Download failed.'}`);
+            return;
+          }
           if (!downloaded || downloaded.kind !== 'STICKER') {
             await ctx.reply(`Reply to a sticker with ${ctx.prefix}toimg.`);
             return;
@@ -134,10 +165,19 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
         permission: 'all',
         requires: ['ffmpeg'],
         handler: async (ctx) => {
-          const downloaded =
-            (await ctx.downloadMedia('quoted')) ?? (await ctx.downloadMedia('current'));
+          let downloaded = null;
+          try {
+            downloaded = (await ctx.downloadMedia('quoted')) ?? (await ctx.downloadMedia('current'));
+          } catch (err) {
+            await ctx.reply(`Cannot download media for ${ctx.prefix}tovideo: ${err instanceof Error ? err.message : 'Download failed.'}`);
+            return;
+          }
           if (!downloaded) {
             await ctx.reply(`Reply to a sticker or GIF with ${ctx.prefix}tovideo.`);
+            return;
+          }
+          if (!['STICKER', 'GIF', 'IMAGE', 'VIDEO'].includes(downloaded.kind)) {
+            await ctx.reply(`Unsupported media type (${downloaded.kind}). Reply to a sticker or GIF with ${ctx.prefix}tovideo.`);
             return;
           }
           const mp4 = await media.stickerToMp4(downloaded.buffer);
@@ -151,7 +191,13 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
         category: 'Sticker',
         permission: 'all',
         handler: async (ctx) => {
-          const downloaded = await ctx.downloadMedia('quoted');
+          let downloaded = null;
+          try {
+            downloaded = await ctx.downloadMedia('quoted');
+          } catch (err) {
+            await ctx.reply(`Cannot download sticker for ${ctx.prefix}take: ${err instanceof Error ? err.message : 'Download failed.'}`);
+            return;
+          }
           if (!downloaded || downloaded.kind !== 'STICKER') {
             await ctx.reply(`Reply to a sticker with ${ctx.prefix}take Pack|Author.`);
             return;
@@ -182,10 +228,19 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
         permission: 'all',
         requires: ['ffmpeg'],
         handler: async (ctx) => {
-          const downloaded =
-            (await ctx.downloadMedia('quoted')) ?? (await ctx.downloadMedia('current'));
+          let downloaded = null;
+          try {
+            downloaded = (await ctx.downloadMedia('quoted')) ?? (await ctx.downloadMedia('current'));
+          } catch (err) {
+            await ctx.reply(`Cannot download media for ${ctx.prefix}tomp3: ${err instanceof Error ? err.message : 'Download failed.'}`);
+            return;
+          }
           if (!downloaded) {
             await ctx.reply(`Reply to a video or voice note with ${ctx.prefix}tomp3.`);
+            return;
+          }
+          if (!['VIDEO', 'GIF', 'AUDIO', 'VOICE_NOTE'].includes(downloaded.kind)) {
+            await ctx.reply(`Unsupported media type (${downloaded.kind}). Reply to a video, audio, or voice note with ${ctx.prefix}tomp3.`);
             return;
           }
           const mp3 = await media.extractAudioMp3(downloaded.buffer, extFromMime(downloaded.mimeType));
@@ -200,10 +255,19 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
         permission: 'all',
         requires: ['ffmpeg'],
         handler: async (ctx) => {
-          const downloaded =
-            (await ctx.downloadMedia('quoted')) ?? (await ctx.downloadMedia('current'));
+          let downloaded = null;
+          try {
+            downloaded = (await ctx.downloadMedia('quoted')) ?? (await ctx.downloadMedia('current'));
+          } catch (err) {
+            await ctx.reply(`Cannot download media for ${ctx.prefix}voice: ${err instanceof Error ? err.message : 'Download failed.'}`);
+            return;
+          }
           if (!downloaded) {
-            await ctx.reply(`Reply to audio/video with ${ctx.prefix}voice.`);
+            await ctx.reply(`Reply to audio or video with ${ctx.prefix}voice.`);
+            return;
+          }
+          if (!['VIDEO', 'GIF', 'AUDIO', 'VOICE_NOTE'].includes(downloaded.kind)) {
+            await ctx.reply(`Unsupported media type (${downloaded.kind}). Reply to audio or video with ${ctx.prefix}voice.`);
             return;
           }
           const ogg = await media.toVoiceNoteOpus(downloaded.buffer, extFromMime(downloaded.mimeType));
@@ -222,9 +286,19 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
         permission: 'all',
         requires: ['ffmpeg'],
         handler: async (ctx) => {
-          const downloaded = await ctx.downloadMedia('quoted');
+          let downloaded = null;
+          try {
+            downloaded = await ctx.downloadMedia('quoted');
+          } catch (err) {
+            await ctx.reply(`Cannot download audio for ${ctx.prefix}bass: ${err instanceof Error ? err.message : 'Download failed.'}`);
+            return;
+          }
           if (!downloaded) {
             await ctx.reply(`Reply to audio with ${ctx.prefix}bass.`);
+            return;
+          }
+          if (!['VIDEO', 'GIF', 'AUDIO', 'VOICE_NOTE'].includes(downloaded.kind)) {
+            await ctx.reply(`Unsupported media type (${downloaded.kind}). Reply to audio or video with ${ctx.prefix}bass.`);
             return;
           }
           const ogg = await media.toVoiceNoteOpus(
@@ -242,8 +316,13 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
         permission: 'all',
         requires: ['ffprobe'],
         handler: async (ctx) => {
-          const downloaded =
-            (await ctx.downloadMedia('quoted')) ?? (await ctx.downloadMedia('current'));
+          let downloaded = null;
+          try {
+            downloaded = (await ctx.downloadMedia('quoted')) ?? (await ctx.downloadMedia('current'));
+          } catch (err) {
+            await ctx.reply(`Cannot download media for ${ctx.prefix}probe: ${err instanceof Error ? err.message : 'Download failed.'}`);
+            return;
+          }
           if (!downloaded) {
             await ctx.reply(`Reply to a media message with ${ctx.prefix}probe.`);
             return;
