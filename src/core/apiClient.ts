@@ -144,7 +144,12 @@ export interface VaultItemDto {
 
 export interface ViewOnceStatusResponseDto {
   accountId: string;
-  destination: { jid: string | null; mode: 'OWNER_DM' | 'SELF_CHAT' | 'CUSTOM_JID'; error: string | null };
+  destination: {
+    jid: string | null;
+    mode: 'OWNER_DM' | 'SELF_CHAT' | 'CUSTOM_JID';
+    status?: 'READY' | 'BLOCKED_CONFIG';
+    error: string | null;
+  };
   config: {
     autoSaveViewOnce: boolean;
     viewOnceAutoReaction: boolean;
@@ -512,33 +517,109 @@ export interface PreviewCommandResponseDto {
   error?: string;
 }
 
-// Held in memory only (never stored in localStorage)
-let sessionApiToken = '';
+const SESSION_TOKEN_KEY = 'wa_agent_api_token';
+
+function readStoredSessionToken(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return (window.sessionStorage.getItem(SESSION_TOKEN_KEY) ?? '').trim();
+  } catch {
+    return '';
+  }
+}
+
+// Stored strictly in sessionStorage (never localStorage, never URL query params)
+let sessionApiToken = readStoredSessionToken();
+const unauthorizedListeners = new Set<(code?: string, message?: string) => void>();
+
+export class ApiAuthError extends Error {
+  readonly status = 401;
+  readonly code?: string;
+  constructor(message: string, code?: string) {
+    super(message);
+    this.name = 'ApiAuthError';
+    this.code = code;
+  }
+}
+
+export function onApiUnauthorized(listener: (code?: string, message?: string) => void): () => void {
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
+}
+
+function notifyUnauthorized(code?: string, message?: string): void {
+  clearSessionApiToken();
+  for (const listener of unauthorizedListeners) {
+    listener(code, message);
+  }
+}
 
 export function setSessionApiToken(token: string): void {
-  sessionApiToken = token.trim();
+  const clean = token.trim();
+  sessionApiToken = clean;
+  if (typeof window !== 'undefined') {
+    try {
+      if (clean) {
+        window.sessionStorage.setItem(SESSION_TOKEN_KEY, clean);
+      } else {
+        window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
+      }
+    } catch {
+      // sessionStorage unavailable; keep in memory only
+    }
+  }
+}
+
+export function clearSessionApiToken(): void {
+  setSessionApiToken('');
 }
 
 export function getSessionApiToken(): string {
+  if (!sessionApiToken) {
+    sessionApiToken = readStoredSessionToken();
+  }
   return sessionApiToken;
 }
 
-export function withApiTokenQuery(url: string): string {
-  if (!sessionApiToken) return url;
-  const sep = url.includes('?') ? '&' : '?';
-  return `${url}${sep}token=${encodeURIComponent(sessionApiToken)}`;
+export function getAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra ?? {}) };
+  const token = getSessionApiToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+export async function fetchAuthorizedBlob(url: string, init?: RequestInit): Promise<Blob> {
+  const headers = getAuthHeaders(init?.headers as Record<string, string> | undefined);
+  const res = await fetch(url, { ...init, headers });
+  if (res.status === 401) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
+    notifyUnauthorized(data.code, data.error);
+    throw new ApiAuthError(data.error || 'Unauthorized', data.code);
+  }
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return res.blob();
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const headers: Record<string, string> = {
+  const headers = getAuthHeaders({
     ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
     ...(init?.headers as Record<string, string> | undefined),
-  };
-  if (sessionApiToken) {
-    headers.Authorization = `Bearer ${sessionApiToken}`;
-  }
+  });
   const res = await fetch(url, { ...init, headers });
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string; code?: string };
+  if (res.status === 401) {
+    if (url !== '/api/health') {
+      notifyUnauthorized(data.code, data.error);
+    }
+    throw new ApiAuthError(data.error || 'Unauthorized', data.code);
+  }
   if (!res.ok) {
     throw new Error(data.error || `HTTP ${res.status}`);
   }
@@ -549,13 +630,16 @@ export const vortexApi = {
   health: () =>
     requestJson<{
       ok: boolean;
-      service: string;
-      node: string;
+      appName: string;
+      version: string;
       authRequired: boolean;
-      geminiConfigured: boolean;
-      binaries: { ffmpeg: boolean; ffprobe: boolean; magick: boolean; ytDlp: boolean };
-      db: { accounts: number; conversations: number; messages: number; mediaItems: number; sizeBytes: number };
+      authConfigured: boolean;
     }>('/api/health'),
+
+  verifyToken: () =>
+    requestJson<{ ok: boolean; authenticated: boolean }>('/api/auth/verify', {
+      method: 'POST',
+    }),
 
   systemStatus: () =>
     requestJson<{
@@ -1040,6 +1124,8 @@ export const vortexApi = {
       policy: {
         lockedEnabled: boolean;
         uiToggleAllowed: boolean;
+        automaticOnConnect?: boolean;
+        explicitConfirmationRequired?: boolean;
         expectedChannelCount: number;
         verifiedChannelCount: number;
         sourceStatus: string;

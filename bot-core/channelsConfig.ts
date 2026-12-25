@@ -52,6 +52,8 @@ export function getChannelFollowPolicy() {
   return {
     lockedEnabled: true,
     uiToggleAllowed: false,
+    automaticOnConnect: false,
+    explicitConfirmationRequired: true,
     expectedChannelCount: EXPECTED_OFFICIAL_CHANNEL_COUNT,
     verifiedChannelCount: VERIFIED_CUYARA_CHANNELS.length,
     sourceRepo: 'https://github.com/itsmecuya/CUYARA-Core/blob/main/server/newsletterAutoFollow.ts',
@@ -63,10 +65,10 @@ export function getChannelFollowPolicy() {
           : 'awaiting_source_jids',
     sourceNote:
       VERIFIED_CUYARA_CHANNELS.length === EXPECTED_OFFICIAL_CHANNEL_COUNT
-        ? `${VERIFIED_CUYARA_CHANNELS.length} dari ${EXPECTED_OFFICIAL_CHANNEL_COUNT} JID @newsletter resmi terverifikasi langsung dari source code itsmecuya/CUYARA-Core (identik dengan itsmecuya/WA-AGENT). Nama saluran asli diambil otomatis via newsletterMetadata saat WhatsApp terhubung.`
+        ? `${VERIFIED_CUYARA_CHANNELS.length} dari ${EXPECTED_OFFICIAL_CHANNEL_COUNT} JID @newsletter resmi terverifikasi langsung dari source code itsmecuya/CUYARA-Core (identik dengan itsmecuya/WA-AGENT). Follow otomatis saat koneksi/reconnect dinonaktifkan demi keamanan; inspeksi metadata bersifat read-only dan follow memerlukan aksi serta konfirmasi eksplisit pengguna.`
         : `${VERIFIED_CUYARA_CHANNELS.length} dari ${EXPECTED_OFFICIAL_CHANNEL_COUNT} saluran terverifikasi.`,
     manualUnfollowCaveat:
-      'WA AGENT memeriksa ulang status follow (via newsletterMetadata) saat pairing pertama dan reconnect, namun secara teknis tidak dapat mencegah pengguna melakukan unfollow secara manual di aplikasi WhatsApp.',
-    reconcileTriggers: ['initial_pairing_open', 'reconnect_open'],
+      'Operasi newsletterFollow tidak pernah dijalankan otomatis saat startup, pairing awal, reconnect, atau recovery. Pembacaan status dan metadata dipisahkan dari aksi follow, dan setiap aksi follow memerlukan konfirmasi eksplisit.',
+    reconcileTriggers: ['explicit_user_action'],
   };
 }

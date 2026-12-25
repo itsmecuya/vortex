@@ -48,6 +48,7 @@ import { installSoundStickerSupport, sendSoundSticker as sendSoundStickerRelay }
 import {
   evaluateAccessList,
   evaluateAutomationRules,
+  isPlaceholderOwnerNumber,
   isSingleGraphemeTrigger,
   isWithinBusinessHours,
   normalizeBareJid,
@@ -1370,8 +1371,8 @@ export class WhatsAppAccountRuntime {
         await this.syncReadReceiptsPrivacy(account.config.readReceiptsPrivacySync).catch(() => undefined);
       }
 
-      // Reconcile official channel auto-follow strictly against verified CUYARA-Core catalog (never fabricates JIDs)
-      await this.reconcileOfficialChannelFollows().catch(() => undefined);
+      // Safety: Never auto-follow WhatsApp channels on startup, initial pairing, reconnect, or recovery.
+      // Official channel metadata inspection and newsletterFollow require explicit user action + confirmation.
       return;
     }
 
@@ -2537,12 +2538,15 @@ export class WhatsAppAccountRuntime {
             blacklistEnabled: Boolean(account.config.antiDeleteBlacklistEnabled),
           });
           if (allowed.allowed) {
+            const validOwnerDigits = !isPlaceholderOwnerNumber(account.config.ownerNumber)
+              ? normalizeDigits(account.config.ownerNumber)
+              : '';
             const target =
               account.config.antiDeleteMode === 'chat'
                 ? chatId
-                : account.config.ownerNumber
-                  ? `${normalizeDigits(account.config.ownerNumber)}@s.whatsapp.net`
-                  : this.connectedJid;
+                : validOwnerDigits
+                  ? `${validOwnerDigits}@s.whatsapp.net`
+                  : null;
             if (target) {
               await this.sendText(
                 target,
@@ -2560,7 +2564,10 @@ export class WhatsAppAccountRuntime {
         const cls = classifyMessage(content);
         if (cls.text) {
           const diff = this.db.recordMessageEdit(this.accountId, chatId, waMessageId, cls.text);
-          if (diff && this.sock && account.config.ownerNumber && !diff.message.fromMe) {
+          const validOwnerDigits = !isPlaceholderOwnerNumber(account.config.ownerNumber)
+            ? normalizeDigits(account.config.ownerNumber)
+            : '';
+          if (diff && this.sock && validOwnerDigits && !diff.message.fromMe) {
             const lists = this.db.getEffectiveAccessLists(this.accountId, 'anti_edit');
             const allowed = evaluateAccessList({
               target: diff.message.senderJid || chatId,
@@ -2570,7 +2577,7 @@ export class WhatsAppAccountRuntime {
               blacklistEnabled: Boolean(account.config.antiEditBlacklistEnabled),
             });
             if (allowed.allowed) {
-              const ownerJid = `${normalizeDigits(account.config.ownerNumber)}@s.whatsapp.net`;
+              const ownerJid = `${validOwnerDigits}@s.whatsapp.net`;
               await this.sendText(
                 ownerJid,
                 `Anti-Edit [Version Diff] (${diff.message.senderName})\nBefore: ${diff.before}\nAfter: ${diff.after}`
@@ -3395,7 +3402,130 @@ export class WhatsAppAccountRuntime {
     });
   }
 
-  async reconcileOfficialChannelFollows(options?: { delayMs?: number }): Promise<void> {
+  /** Read-only local subscription state inspection (never hits WhatsApp network). */
+  getOfficialChannelSubscriptionStates() {
+    return this.db.listChannelFollowStates(this.accountId);
+  }
+
+  /** Read-only newsletterMetadata inspection (NEVER calls newsletterFollow). */
+  async inspectOfficialChannelsMetadata(): Promise<
+    Array<{
+      jid: string;
+      channelName: string;
+      viewerRole: string | null;
+      status: 'subscribed' | 'not_subscribed' | 'error';
+      error: string | null;
+    }>
+  > {
+    if (!this.sock || this.state !== 'CONNECTED') {
+      throw new Error('WhatsApp account must be CONNECTED to inspect channel metadata.');
+    }
+    const sock = this.sock;
+    const gen = this.socketGeneration;
+    const isActive = () =>
+      !this.stopping &&
+      gen === this.socketGeneration &&
+      this.sock === sock &&
+      this.state === 'CONNECTED';
+
+    const existing = new Map(
+      this.db.listChannelFollowStates(this.accountId).map((s) => [s.channelJid, s])
+    );
+    const sockAny = sock as unknown as {
+      newsletterMetadata?: (
+        type: 'jid' | 'invite',
+        key: string
+      ) => Promise<{
+        id?: string | null;
+        thread_metadata?: { name?: { text?: string | null } | null } | null;
+        viewer_metadata?: { role?: string | null } | null;
+        errors?: Array<{ message?: string; extensions?: { error_code?: number } }>;
+      } | null | undefined>;
+    };
+
+    const results: Array<{
+      jid: string;
+      channelName: string;
+      viewerRole: string | null;
+      status: 'subscribed' | 'not_subscribed' | 'error';
+      error: string | null;
+    }> = [];
+
+    for (const ch of VERIFIED_CUYARA_CHANNELS) {
+      if (!isActive()) break;
+      const prev = existing.get(ch.jid);
+      let channelName = prev?.channelName || ch.name;
+      if (typeof sockAny.newsletterMetadata !== 'function') {
+        results.push({
+          jid: ch.jid,
+          channelName,
+          viewerRole: null,
+          status: 'error',
+          error: 'newsletterMetadata API unavailable in current Baileys socket.',
+        });
+        continue;
+      }
+      try {
+        const meta = await sockAny.newsletterMetadata('jid', ch.jid);
+        const firstErr = Array.isArray(meta?.errors) ? meta.errors[0] : undefined;
+        if (firstErr) {
+          throw new Error(String(firstErr.message || `GraphQL error ${firstErr.extensions?.error_code ?? ''}`).trim());
+        }
+        const fetchedName = meta?.thread_metadata?.name?.text?.trim();
+        if (fetchedName) channelName = fetchedName;
+        const viewerRole = String(meta?.viewer_metadata?.role ?? '').trim().toUpperCase() || null;
+        const subscribed = viewerRole === 'SUBSCRIBER' || viewerRole === 'ADMIN' || viewerRole === 'OWNER';
+        results.push({
+          jid: ch.jid,
+          channelName,
+          viewerRole,
+          status: subscribed ? 'subscribed' : 'not_subscribed',
+          error: null,
+        });
+      } catch (err) {
+        results.push({
+          jid: ch.jid,
+          channelName,
+          viewerRole: null,
+          status: 'error',
+          error: sanitizeErrorMessage(err),
+        });
+      }
+    }
+
+    return results;
+  }
+
+  /**
+   * Explicitly confirmed newsletterFollow execution.
+   * NEVER invoked automatically on startup, initial pairing, reconnect, or recovery.
+   */
+  async followOfficialChannels(options: {
+    explicitUserConfirmation: boolean;
+    delayMs?: number;
+  }): Promise<void> {
+    if (options?.explicitUserConfirmation !== true) {
+      throw new Error('Explicit user confirmation is required before executing newsletterFollow.');
+    }
+    return this.reconcileOfficialChannelFollows({
+      explicitUserConfirmation: true,
+      delayMs: options.delayMs,
+    });
+  }
+
+  async reconcileOfficialChannelFollows(options?: {
+    explicitUserConfirmation?: boolean;
+    delayMs?: number;
+  }): Promise<void> {
+    // Hard safety gate: never execute newsletterFollow unless explicitly confirmed by the user.
+    if (options?.explicitUserConfirmation !== true) {
+      this.logger.warn(
+        'WhatsAppRuntime',
+        'Skipped reconcileOfficialChannelFollows(): explicit user confirmation required.',
+        this.accountId
+      );
+      return;
+    }
     if (this.channelFollowInFlight) return this.channelFollowInFlight;
     if (!this.sock || this.state !== 'CONNECTED') return;
     if (VERIFIED_CUYARA_CHANNELS.length === 0) return;
@@ -3481,7 +3611,6 @@ export class WhatsAppAccountRuntime {
               continue;
             }
             if (prev?.status === 'followed') {
-              // Transient metadata error on previously followed channel: keep followed state
               continue;
             }
           }
@@ -3489,7 +3618,6 @@ export class WhatsAppAccountRuntime {
           continue;
         }
 
-        // If metadata proves user is already subscribed/admin/owner, record followed without calling follow again
         if (metaResolved && (viewerRole === 'SUBSCRIBER' || viewerRole === 'ADMIN' || viewerRole === 'OWNER')) {
           this.db.upsertChannelFollowState({
             accountId: this.accountId,

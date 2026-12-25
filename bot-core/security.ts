@@ -130,10 +130,9 @@ export class SecretVault {
 }
 
 export function timingSafeTokenEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a);
-  const bufB = Buffer.from(b);
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+  const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(hashA, hashB);
 }
 
 export function safeEvaluateArithmetic(expression: string): { ok: true; value: number } | { ok: false; error: string } {

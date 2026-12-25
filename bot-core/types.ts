@@ -473,7 +473,12 @@ export interface PluginCommandContext {
   };
   updateConfig: (patch: Partial<AccountConfig>) => AccountConfig;
   getOwnerJid: () => string | null;
-  resolveViewOnceDestination?: () => { jid: string | null; mode: ViewOnceDestinationMode; error: string | null };
+  resolveViewOnceDestination?: () => {
+    jid: string | null;
+    mode: ViewOnceDestinationMode;
+    status?: 'READY' | 'BLOCKED_CONFIG';
+    error: string | null;
+  };
   getUptimeSeconds: () => number;
   getPluginSummaries: () => Array<{ id: string; name: string; enabled: boolean; commands: string[] }>;
   resolveViewOnceMedia?: (stanzaId?: string) => Promise<{

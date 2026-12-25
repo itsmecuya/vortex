@@ -35,7 +35,6 @@ const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 const DATA_DIR = path.resolve(process.env.VORTEX_DATA_DIR || path.join(__dirname, 'data'));
 const ANDROID_DIR = path.resolve(__dirname, 'android');
-const API_TOKEN = process.env.VORTEX_API_TOKEN?.trim() || '';
 
 const readReceiptPolicySchema = z.enum(['never', 'manual', 'auto_commands', 'auto_all']);
 
@@ -105,18 +104,34 @@ const accountConfigPatchSchema = z
   })
   .strict();
 
+function getConfiguredApiToken(): string {
+  return process.env.VORTEX_API_TOKEN?.trim() || '';
+}
+
 function requireApiToken(req: Request, res: Response, next: NextFunction): void {
-  if (!API_TOKEN) {
-    next();
+  res.setHeader('Cache-Control', 'no-store');
+  const configuredToken = getConfiguredApiToken();
+  if (!configuredToken) {
+    res.status(401).json({
+      error: 'Unauthorized: server API access token is not configured. Set VORTEX_API_TOKEN in environment secrets.',
+      code: 'AUTH_NOT_CONFIGURED',
+    });
     return;
   }
-  const authHeader = req.headers.authorization || '';
-  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  const headerToken = typeof req.headers['x-vortex-token'] === 'string' ? req.headers['x-vortex-token'].trim() : '';
-  const queryToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
-  const supplied = bearer || headerToken || queryToken;
-  if (!supplied || !timingSafeTokenEqual(supplied, API_TOKEN)) {
-    res.status(401).json({ error: 'Unauthorized: valid WA AGENT API token required.' });
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+  if (!authHeader.startsWith('Bearer ')) {
+    res.status(401).json({
+      error: 'Unauthorized: valid Authorization Bearer token required.',
+      code: 'AUTH_REQUIRED',
+    });
+    return;
+  }
+  const supplied = authHeader.slice(7).trim();
+  if (!supplied || !timingSafeTokenEqual(supplied, configuredToken)) {
+    res.status(401).json({
+      error: 'Unauthorized: invalid API access token.',
+      code: 'INVALID_TOKEN',
+    });
     return;
   }
   next();
@@ -165,42 +180,40 @@ function detectCategory(relPath: string): string {
   return 'config';
 }
 
-async function createApp() {
+export async function createApp(options?: {
+  dataDir?: string;
+  skipFrontend?: boolean;
+}) {
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '8mb' }));
 
-  const manager = new MultiAccountManager(DATA_DIR);
+  const targetDataDir = options?.dataDir ? path.resolve(options.dataDir) : DATA_DIR;
+  const manager = new MultiAccountManager(targetDataDir);
   manager.logger.info(
     'Server',
-    `WA AGENT booted on Node ${process.version} (data dir initialized, API auth: ${API_TOKEN ? 'enabled' : 'local-open'}).`
+    `WA AGENT booted (data dir initialized, API auth: ${getConfiguredApiToken() ? 'enforced' : 'locked-unconfigured'}).`
   );
 
-  // Public health endpoint (non-sensitive summary)
+  // Public health endpoint (strictly non-sensitive status only)
   app.get('/api/health', (_req: Request, res: Response) => {
-    const caps = manager.getCapabilities();
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
       appName: 'WA AGENT',
-      packageId: 'wa.agent.cuya',
       version: '1.0.0',
-      service: 'wa-agent-runtime',
-      node: process.version,
-      authRequired: Boolean(API_TOKEN),
-      geminiConfigured: caps.geminiAvailable,
-      binaries: {
-        ffmpeg: Boolean(caps.ffmpeg),
-        ffprobe: Boolean(caps.ffprobe),
-        magick: Boolean(caps.magick),
-        ytDlp: Boolean(caps.ytDlp),
-      },
-      db: manager.db.getDatabaseStats(),
+      authRequired: true,
+      authConfigured: Boolean(getConfiguredApiToken()),
     });
   });
 
-  // Protected API routes
+  // Protected API routes (ALL routes below require valid Authorization: Bearer token)
   const api = express.Router();
   api.use(requireApiToken);
+
+  api.post('/auth/verify', (_req: Request, res: Response) => {
+    res.json({ ok: true, authenticated: true });
+  });
 
   api.get('/system/status', (_req: Request, res: Response) => {
     const caps = manager.getCapabilities();
@@ -1556,6 +1569,54 @@ async function createApp() {
     }
   });
 
+  // Read-only channel metadata inspection (never invokes newsletterFollow)
+  api.post('/accounts/:id/channels/inspect', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const rt = manager.getRuntime(accountId);
+      if (!rt) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const metadata = await rt.inspectOfficialChannelsMetadata();
+      res.json({ accountId, metadata, states: rt.getOfficialChannelSubscriptionStates() });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  // Explicit user-triggered follow endpoint (strictly requires { confirm: true })
+  api.post('/accounts/:id/channels/follow', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const confirmSchema = z.object({ confirm: z.literal(true) }).strict();
+      const parsed = confirmSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Explicit user confirmation ({ "confirm": true }) is required to execute newsletterFollow.',
+        });
+        return;
+      }
+      const rt = manager.getRuntime(accountId);
+      if (!rt) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const snap = rt.getSnapshot();
+      if (snap.state !== 'CONNECTED') {
+        res.status(409).json({ error: 'Account must be CONNECTED before executing channel follow.' });
+        return;
+      }
+      await rt.followOfficialChannels({ explicitUserConfirmation: true });
+      res.json({
+        accountId,
+        states: rt.getOfficialChannelSubscriptionStates(),
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
   api.get('/accounts/:id/contacts', (req: Request, res: Response) => {
     try {
       const accountId = sanitizeAccountId(String(req.params.id));
@@ -1903,42 +1964,54 @@ async function createApp() {
 
   app.use('/api', api);
 
-  if (!isProduction) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req: Request, res: Response) => {
-      const indexFile = path.join(distPath, 'index.html');
-      if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
-      } else {
-        res.status(404).send('Build output not found. Run npm run build first.');
-      }
-    });
+  if (!options?.skipFrontend) {
+    if (!isProduction) {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distPath = path.resolve(__dirname, 'dist');
+      app.use(express.static(distPath));
+      app.get('*', (_req: Request, res: Response) => {
+        const indexFile = path.join(distPath, 'index.html');
+        if (fs.existsSync(indexFile)) {
+          res.sendFile(indexFile);
+        } else {
+          res.status(404).send('Build output not found. Run npm run build first.');
+        }
+      });
+    }
   }
 
-  const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`WA AGENT Console running at http://localhost:${PORT}`);
-  });
-
-  const gracefulShutdown = async (signal: string) => {
-    console.log(`Received ${signal}; shutting down WA AGENT runtimes cleanly...`);
-    await manager.shutdownAll();
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 5000).unref();
-  };
-
-  process.on('SIGINT', () => void gracefulShutdown('SIGINT'));
-  process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
+  return { app, manager };
 }
 
-createApp().catch((err) => {
-  console.error('Failed to start server:', sanitizeErrorMessage(err));
-  process.exit(1);
-});
+const isDirectEntry =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isDirectEntry) {
+  createApp()
+    .then(({ app, manager }) => {
+      const server = app.listen(PORT, '0.0.0.0', () => {
+        console.log(`WA AGENT Console running at http://localhost:${PORT}`);
+      });
+
+      const gracefulShutdown = async (signal: string) => {
+        console.log(`Received ${signal}; shutting down WA AGENT runtimes cleanly...`);
+        await manager.shutdownAll();
+        server.close(() => process.exit(0));
+        setTimeout(() => process.exit(0), 5000).unref();
+      };
+
+      process.on('SIGINT', () => void gracefulShutdown('SIGINT'));
+      process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
+    })
+    .catch((err) => {
+      console.error('Failed to start server:', sanitizeErrorMessage(err));
+      process.exit(1);
+    });
+}

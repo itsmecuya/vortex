@@ -450,12 +450,25 @@ export function SettingsView({
 
                 {voStatus && (
                   <div className="rounded-xl border border-[var(--md-outline-variant)] bg-[var(--md-surface-container-low)] p-3 text-xs space-y-1">
-                    <p className="font-semibold text-[var(--md-on-surface)]">
-                      {isId ? 'Tujuan Terverifikasi:' : 'Resolved Destination:'}{' '}
-                      <span className="font-mono text-[var(--md-primary)]">
-                        {voStatus.destination.jid ?? (isId ? 'Belum siap' : 'Unresolved')}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="font-semibold text-[var(--md-on-surface)]">
+                        {isId ? 'Tujuan Terverifikasi:' : 'Resolved Destination:'}{' '}
+                        <span className="font-mono text-[var(--md-primary)]">
+                          {voStatus.destination.jid ?? (isId ? 'Belum siap' : 'Unresolved')}
+                        </span>
+                      </p>
+                      <span
+                        className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold font-mono border ${
+                          voStatus.destination.status === 'BLOCKED_CONFIG' || !voStatus.destination.jid
+                            ? 'bg-[color-mix(in_srgb,var(--lg-warning)_14%,transparent)] text-[var(--lg-warning-text)] border-[color-mix(in_srgb,var(--lg-warning)_32%,transparent)]'
+                            : 'bg-[color-mix(in_srgb,var(--lg-success)_14%,transparent)] text-[var(--lg-success-text)] border-[color-mix(in_srgb,var(--lg-success)_32%,transparent)]'
+                        }`}
+                      >
+                        {voStatus.destination.status === 'BLOCKED_CONFIG' || !voStatus.destination.jid
+                          ? 'BLOCKED_CONFIG'
+                          : 'READY'}
                       </span>
-                    </p>
+                    </div>
                     {voStatus.destination.error && (
                       <p className="text-[var(--lg-warning-text)]">{voStatus.destination.error}</p>
                     )}
@@ -641,7 +654,33 @@ export function SettingsView({
             </div>
           </div>
 
-          <div className="pt-3 border-t border-[var(--md-outline-variant)] grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="pt-3 border-t border-[var(--md-outline-variant)] grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div>
+              <p className="text-xs font-medium text-[var(--md-on-surface-variant)] mb-1.5">
+                {isId ? 'Mode Akses Bot' : 'Bot Access Mode'}
+              </p>
+              <div
+                className="inline-flex w-full p-1 rounded-xl bg-[var(--md-surface-container)] border border-[var(--md-outline-variant)]"
+                role="group"
+                aria-label={isId ? 'Mode akses bot' : 'Bot access mode'}
+              >
+                {(['private', 'public'] as const).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => onUpdateConfig({ mode: m })}
+                    className={`flex-1 px-2 py-1.5 text-xs font-medium rounded-lg capitalize transition-colors cursor-pointer ${
+                      config.mode === m
+                        ? 'bg-[var(--md-primary)] text-[var(--md-on-primary)]'
+                        : 'text-[var(--md-on-surface-variant)] hover:text-[var(--md-on-surface)]'
+                    }`}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <div>
               <p className="text-xs font-medium text-[var(--md-on-surface-variant)] mb-1.5">
                 {isId ? 'Mode Anti-Hapus Pesan' : 'Anti-Delete Mode'}

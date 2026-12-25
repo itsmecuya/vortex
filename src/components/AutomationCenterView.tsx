@@ -836,8 +836,8 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
           <div className="inline-flex items-center gap-2 text-xs text-[var(--md-on-surface-muted)]">
             <CheckCircle2 className="h-3.5 w-3.5 text-[var(--md-primary)]" />
             {isId
-              ? 'Kebijakan fitur ini terkunci aktif (tidak dapat dinonaktifkan dari UI WA AGENT).'
-              : 'This policy is locked ON and cannot be disabled from the WA AGENT UI.'}
+              ? 'Daftar 9 saluran terkunci terverifikasi. Follow otomatis saat koneksi/reconnect dinonaktifkan; newsletterFollow hanya dijalankan atas konfirmasi eksplisit pengguna.'
+              : 'The 9 verified channels catalog is locked. Automatic follow on connect/reconnect is disabled; newsletterFollow requires explicit user confirmation.'}
           </div>
           {channelsData && channelsData.channels.length > 0 && (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-2 border-t border-[var(--md-outline-variant)]">
@@ -846,27 +846,34 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
                 return (
                   <div
                     key={ch.jid}
-                    className="flex items-center justify-between gap-3 rounded-xl px-3 py-2 bg-[var(--md-surface-container-low)] border border-[var(--lg-glass-border)]"
+                    className="flex flex-col gap-1 rounded-xl px-3 py-2 bg-[var(--md-surface-container-low)] border border-[var(--lg-glass-border)]"
                   >
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold text-[var(--md-on-surface)] truncate">
-                        {st?.channelName || ch.name}
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[var(--md-on-surface)] truncate">
+                          {st?.channelName || ch.name}
+                        </div>
+                        <div className="text-[11px] font-mono text-[var(--md-on-surface-muted)] truncate">
+                          {ch.jid}
+                        </div>
                       </div>
-                      <div className="text-[11px] font-mono text-[var(--md-on-surface-muted)] truncate">
-                        {ch.jid}
-                      </div>
+                      <StatusPill
+                        tone={
+                          st?.status === 'followed'
+                            ? 'success'
+                            : st?.status === 'failed'
+                              ? 'error'
+                              : 'neutral'
+                        }
+                      >
+                        {st?.status ?? 'pending'}
+                      </StatusPill>
                     </div>
-                    <StatusPill
-                      tone={
-                        st?.status === 'followed'
-                          ? 'success'
-                          : st?.status === 'failed'
-                            ? 'error'
-                            : 'neutral'
-                      }
-                    >
-                      {st?.status ?? 'pending'}
-                    </StatusPill>
+                    {st?.lastError && (
+                      <div className="text-[10px] font-mono text-[var(--lg-error-text)] truncate" title={st.lastError}>
+                        {st.lastError}
+                      </div>
+                    )}
                   </div>
                 );
               })}

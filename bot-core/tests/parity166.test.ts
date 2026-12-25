@@ -1160,7 +1160,7 @@ describe('Vortex 166-Feature Evidence-Based Parity Suite', () => {
       config: {
         ...DEFAULT_ACCOUNT_CONFIG,
         mode: 'public',
-        ownerNumber: '628000000000',
+        ownerNumber: '6285711122233',
         antiDeleteMode: 'private',
         antiEditEnabled: true,
         autoSaveViewOnce: true,
@@ -1176,7 +1176,7 @@ describe('Vortex 166-Feature Evidence-Based Parity Suite', () => {
     const rejectedCalls: Array<{ id: string; from: string }> = [];
 
     const mockSock = {
-      user: { id: '628000000000:1@s.whatsapp.net' },
+      user: { id: '6285711122233:1@s.whatsapp.net' },
       sendMessage: async (jid: string, content: { text?: string; delete?: unknown }) => {
         if (content.text) sentTexts.push({ jid, text: content.text });
         if (content.delete) deletedKeys.push(content.delete);
@@ -1199,7 +1199,7 @@ describe('Vortex 166-Feature Evidence-Based Parity Suite', () => {
       media,
       mediaDownloader: async () => syntheticPng,
     });
-    runtime.attachSocketForTesting(mockSock, '628000000000@s.whatsapp.net');
+    runtime.attachSocketForTesting(mockSock, '6285711122233@s.whatsapp.net');
 
     try {
       // 1. Incoming text -> persisted -> anti-delete capture (mode=private)

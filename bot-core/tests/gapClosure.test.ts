@@ -110,7 +110,17 @@ test('Priority 1: reconcileOfficialChannelFollows checks metadata, skips subscri
     };
 
     attachMockConnectedSocket(runtime, mockSock);
+    // Safety gate: calling without explicitUserConfirmation MUST perform zero newsletterFollow calls
     await runtime.reconcileOfficialChannelFollows({ delayMs: 0 });
+    assert.equal(followCalls.length, 0);
+
+    // Read-only metadata inspection MUST perform zero newsletterFollow calls
+    const inspected = await runtime.inspectOfficialChannelsMetadata();
+    assert.equal(inspected.length, 9);
+    assert.equal(followCalls.length, 0);
+
+    // Explicit confirmed execution follows eligible channels safely
+    await runtime.followOfficialChannels({ explicitUserConfirmation: true, delayMs: 0 });
 
     const states = new Map(db.listChannelFollowStates('ch_acc').map((s) => [s.channelJid, s]));
     assert.equal(states.size, 9);
@@ -148,7 +158,7 @@ test('Priority 1: reconcileOfficialChannelFollows checks metadata, skips subscri
       },
     };
     attachMockConnectedSocket(runtime, disconnectSock);
-    await runtime.reconcileOfficialChannelFollows({ delayMs: 0 });
+    await runtime.reconcileOfficialChannelFollows({ explicitUserConfirmation: true, delayMs: 0 });
     assert.ok(partialCalls.length <= 2, `Expected abort on disconnect, got ${partialCalls.length} calls`);
   } finally {
     db.close();

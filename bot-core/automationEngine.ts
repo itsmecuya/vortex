@@ -1,7 +1,21 @@
 import type { AccountConfig, AutomationRule, ViewOnceDestinationMode } from './types.ts';
 import { normalizeDigits } from './commandParser.ts';
 
-const PLACEHOLDER_OWNER_DIGITS = new Set(['6281234567890', '0000000000', '1234567890']);
+const PLACEHOLDER_OWNER_DIGITS = new Set([
+  '628000000000',
+  '6281234567890',
+  '0000000000',
+  '1234567890',
+]);
+
+export function isPlaceholderOwnerNumber(raw: string | null | undefined): boolean {
+  const digits = normalizeDigits(raw ?? '');
+  if (!digits || digits.length < 7) return true;
+  if (PLACEHOLDER_OWNER_DIGITS.has(digits)) return true;
+  if (/^0+$/.test(digits)) return true;
+  if (/^6280{6,}$/.test(digits)) return true;
+  return false;
+}
 
 export function normalizeBareJid(jid: string | null | undefined): string | null {
   if (!jid || typeof jid !== 'string') return null;
@@ -26,7 +40,12 @@ export function normalizeBareJid(jid: string | null | undefined): string | null 
 export function resolveViewOnceDestination(
   config: Pick<AccountConfig, 'ownerNumber' | 'viewOnceDestinationMode' | 'viewOnceCustomJid'>,
   connectedJid: string | null
-): { jid: string | null; mode: ViewOnceDestinationMode; error: string | null } {
+): {
+  jid: string | null;
+  mode: ViewOnceDestinationMode;
+  status: 'READY' | 'BLOCKED_CONFIG';
+  error: string | null;
+} {
   const mode: ViewOnceDestinationMode = config.viewOnceDestinationMode ?? 'OWNER_DM';
 
   if (mode === 'CUSTOM_JID') {
@@ -35,10 +54,11 @@ export function resolveViewOnceDestination(
       return {
         jid: null,
         mode,
-        error: 'CUSTOM_JID belum valid. Isi nomor internasional atau JID lengkap (@s.whatsapp.net / @g.us).',
+        status: 'BLOCKED_CONFIG',
+        error: 'BLOCKED_CONFIG: CUSTOM_JID belum valid. Isi nomor internasional atau JID lengkap (@s.whatsapp.net / @g.us).',
       };
     }
-    return { jid: custom, mode, error: null };
+    return { jid: custom, mode, status: 'READY', error: null };
   }
 
   if (mode === 'SELF_CHAT') {
@@ -47,22 +67,24 @@ export function resolveViewOnceDestination(
       return {
         jid: null,
         mode,
-        error: 'SELF_CHAT belum tersedia karena akun WhatsApp belum terhubung.',
+        status: 'BLOCKED_CONFIG',
+        error: 'BLOCKED_CONFIG: SELF_CHAT belum tersedia karena akun WhatsApp belum terhubung.',
       };
     }
-    return { jid: selfJid, mode, error: null };
+    return { jid: selfJid, mode, status: 'READY', error: null };
   }
 
-  // OWNER_DM (default) — must explicitly configure ownerNumber (do NOT conflate with bot JID)
+  // OWNER_DM (default) — must explicitly configure a valid non-placeholder ownerNumber
   const ownerDigits = normalizeDigits(config.ownerNumber);
-  if (!ownerDigits || ownerDigits.length < 7 || PLACEHOLDER_OWNER_DIGITS.has(ownerDigits)) {
+  if (isPlaceholderOwnerNumber(ownerDigits)) {
     return {
       jid: null,
       mode,
-      error: 'OWNER_DM belum dikonfigurasi. Isi nomor Owner di Pengaturan (atau pilih SELF_CHAT / CUSTOM_JID).',
+      status: 'BLOCKED_CONFIG',
+      error: 'BLOCKED_CONFIG: OWNER_DM belum dikonfigurasi dengan nomor Owner valid (placeholder diblokir). Isi nomor Owner di Pengaturan atau pilih SELF_CHAT / CUSTOM_JID.',
     };
   }
-  return { jid: `${ownerDigits}@s.whatsapp.net`, mode, error: null };
+  return { jid: `${ownerDigits}@s.whatsapp.net`, mode, status: 'READY', error: null };
 }
 
 /**

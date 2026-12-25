@@ -14,14 +14,70 @@ import {
 } from 'lucide-react';
 import type { Language } from '../core/designTokens';
 import {
+  fetchAuthorizedBlob,
   vortexApi,
-  withApiTokenQuery,
   type AccountWithRuntimeDto,
   type ConversationSummaryDto,
   type StoredMessageDto,
   type StudioReadReceiptStatusDto,
 } from '../core/apiClient';
 import { GlassCard } from './LiquidGlass';
+
+const AuthorizedMedia: React.FC<{
+  url: string;
+  kind: StoredMessageDto['kind'];
+  fileName: string;
+}> = ({ url, kind, fileName }) => {
+  const [objectUrl, setObjectUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    let created: string | null = null;
+    setObjectUrl(null);
+    setFailed(false);
+    fetchAuthorizedBlob(url)
+      .then((blob) => {
+        if (!active) return;
+        created = URL.createObjectURL(blob);
+        setObjectUrl(created);
+      })
+      .catch(() => {
+        if (active) setFailed(true);
+      });
+    return () => {
+      active = false;
+      if (created) URL.revokeObjectURL(created);
+    };
+  }, [url]);
+
+  if (failed) {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs opacity-75">
+        <FileText className="h-3.5 w-3.5" />
+        <span>{fileName}</span>
+      </span>
+    );
+  }
+  if (!objectUrl) {
+    return <span className="text-[11px] opacity-60">Loading media…</span>;
+  }
+  if (kind === 'IMAGE' || kind === 'STICKER') {
+    return <img src={objectUrl} alt={fileName} className="max-h-60 rounded-xl object-contain" />;
+  }
+  if (kind === 'VIDEO' || kind === 'GIF') {
+    return <video src={objectUrl} controls className="max-h-60 rounded-xl" />;
+  }
+  if (kind === 'AUDIO' || kind === 'VOICE_NOTE') {
+    return <audio src={objectUrl} controls className="max-w-full" />;
+  }
+  return (
+    <a href={objectUrl} download={fileName} className="inline-flex items-center gap-1.5 text-xs underline">
+      <FileText className="h-3.5 w-3.5" />
+      <span>{fileName}</span>
+    </a>
+  );
+};
 
 interface StudioInboxViewProps {
   language: Language;
@@ -410,38 +466,13 @@ export function StudioInboxView({
                         </div>
                       )}
 
-                      {m.media && m.media.available && (() => {
-                        const url = withApiTokenQuery(
-                          `/api/accounts/${encodeURIComponent(activeAccount.id)}/media/${encodeURIComponent(m.media.id)}`
-                        );
-                        if (m.kind === 'IMAGE' || m.kind === 'STICKER') {
-                          return (
-                            <img
-                              src={url}
-                              alt={m.media.fileName}
-                              className="max-h-60 rounded-xl object-contain"
-                            />
-                          );
-                        }
-                        if (m.kind === 'VIDEO' || m.kind === 'GIF') {
-                          return (
-                            <video src={url} controls className="max-h-60 rounded-xl" />
-                          );
-                        }
-                        if (m.kind === 'AUDIO' || m.kind === 'VOICE_NOTE') {
-                          return <audio src={url} controls className="max-w-full" />;
-                        }
-                        return (
-                          <a
-                            href={url}
-                            download={m.media.fileName}
-                            className="inline-flex items-center gap-1.5 text-xs underline"
-                          >
-                            <FileText className="h-3.5 w-3.5" />
-                            <span>{m.media.fileName}</span>
-                          </a>
-                        );
-                      })()}
+                      {m.media && m.media.available && (
+                        <AuthorizedMedia
+                          url={`/api/accounts/${encodeURIComponent(activeAccount.id)}/media/${encodeURIComponent(m.media.id)}`}
+                          kind={m.kind}
+                          fileName={m.media.fileName}
+                        />
+                      )}
 
                       {m.text && <p className="whitespace-pre-wrap break-words">{m.text}</p>}
 
