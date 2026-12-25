@@ -921,6 +921,22 @@ export class VortexDatabase {
     return next;
   }
 
+  listGroupPolicies(accountId: string): GroupPolicyRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM group_policies WHERE account_id = ? ORDER BY updated_at DESC')
+      .all(accountId) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      accountId: String(row.account_id),
+      groupJid: String(row.group_jid),
+      antilink: Number(row.antilink) === 1,
+      antispam: Number(row.antispam) === 1,
+      antitoxic: Number(row.antitoxic) === 1,
+      antifakePrefixes: JSON.parse(String(row.antifake_prefixes_json || '[]')) as string[],
+      pdm: Number(row.pdm) === 1,
+      updatedAt: Number(row.updated_at),
+    }));
+  }
+
   incrementWarn(accountId: string, groupJid: string, userJid: string): number {
     const now = Date.now();
     this.db

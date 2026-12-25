@@ -1,436 +1,630 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
+  Activity,
   ArrowRight,
-  Bot,
-  Download,
-  Film,
+  Cpu,
+  KeyRound,
+  LogOut,
+  MessageSquare,
   Play,
   QrCode,
+  RefreshCw,
   RotateCw,
-  ShieldCheck,
-  Smartphone,
+  ScrollText,
+  Settings,
   Square,
+  Trash2,
+  Wifi,
 } from 'lucide-react';
-import {
-  GENERATED_ASSETS,
-  type BotRuntimeConfig,
-  type Language,
-  type NavRoute,
-} from '../core/designTokens';
-import { VORTEX_PLUGINS } from '../core/vortexCatalog';
-import { countTotalCommands, formatUptime } from '../utils/vortexCore';
+import type { Language, NavRoute } from '../core/designTokens';
+import type {
+  AccountWithRuntimeDto,
+  ConnectionTestResultDto,
+  DependencyHealthReportDto,
+  SystemCapacityDto,
+} from '../core/apiClient';
+import type { LogEntry } from './LogsView';
+import { formatUptime } from '../utils/vortexCore';
 import { GlassButton, GlassCard } from './LiquidGlass';
 
 export interface DashboardViewProps {
   language: Language;
-  config: BotRuntimeConfig;
-  serviceRunning: boolean;
-  uptimeSeconds: number;
-  sessionLinked: boolean;
-  enabledPlugins: Record<string, boolean>;
-  onStartService: () => void;
-  onStopService: () => void;
-  onRestartService: () => void;
+  accounts: AccountWithRuntimeDto[];
+  selectedAccount: AccountWithRuntimeDto | null;
+  capacity: SystemCapacityDto | null;
+  dependencyReport: DependencyHealthReportDto | null;
+  pluginCount: number | null;
+  commandCount: number | null;
+  logs: LogEntry[];
+  onSelectAccount: (accountId: string) => void;
+  onStartAccount: (accountId: string, resetCrashLock?: boolean) => Promise<void>;
+  onStopAccount: (accountId: string) => Promise<void>;
+  onRestartAccount: (accountId: string) => Promise<void>;
+  onReconnectAccount: (accountId: string) => Promise<void>;
+  onTestConnection: (accountId: string) => Promise<ConnectionTestResultDto | null>;
+  onLogoutAccount: (accountId: string) => Promise<void>;
+  onRemoveAccount: (accountId: string) => Promise<void>;
   onNavigate: (route: NavRoute) => void;
-  onExportAndroid: () => void;
-  exporting: boolean;
+}
+
+function stateLabel(state: string, isId: boolean): string {
+  switch (state) {
+    case 'CONNECTED':
+      return isId ? 'Terhubung' : 'Connected';
+    case 'CONNECTING':
+      return isId ? 'Menghubungkan' : 'Connecting';
+    case 'INITIALIZING':
+      return isId ? 'Inisialisasi' : 'Initializing';
+    case 'RECONNECTING':
+      return isId ? 'Menyambung ulang' : 'Reconnecting';
+    case 'AWAITING_QR':
+      return isId ? 'Menunggu QR' : 'Awaiting QR';
+    case 'AWAITING_PAIRING_CODE':
+      return isId ? 'Menunggu Pairing' : 'Awaiting Pairing';
+    case 'LOGGED_OUT':
+      return isId ? 'Logout' : 'Logged Out';
+    case 'AUTH_INVALID':
+      return isId ? 'Auth Tidak Valid' : 'Auth Invalid';
+    case 'RECOVERY_REQUIRED':
+      return isId ? 'Perlu Pemulihan' : 'Recovery Required';
+    case 'CRASH_LOCKED':
+      return isId ? 'Cooldown Guard' : 'Crash Guard';
+    case 'DISCONNECTED':
+      return isId ? 'Terputus' : 'Disconnected';
+    default:
+      return isId ? 'Berhenti' : 'Stopped';
+  }
+}
+
+function stateToneClass(state: string): string {
+  if (state === 'CONNECTED') return 'text-[var(--lg-success-text)]';
+  if (state === 'RECONNECTING' || state === 'CONNECTING' || state === 'AWAITING_QR' || state === 'AWAITING_PAIRING_CODE') {
+    return 'text-[var(--lg-warning-text)]';
+  }
+  if (state === 'AUTH_INVALID' || state === 'RECOVERY_REQUIRED' || state === 'CRASH_LOCKED' || state === 'LOGGED_OUT') {
+    return 'text-[var(--lg-error-text)]';
+  }
+  return 'text-[var(--md-on-surface-muted)]';
 }
 
 export function DashboardView({
   language,
-  config,
-  serviceRunning,
-  uptimeSeconds,
-  sessionLinked,
-  enabledPlugins,
-  onStartService,
-  onStopService,
-  onRestartService,
+  accounts,
+  selectedAccount,
+  capacity,
+  dependencyReport,
+  pluginCount,
+  commandCount,
+  logs,
+  onSelectAccount,
+  onStartAccount,
+  onStopAccount,
+  onRestartAccount,
+  onReconnectAccount,
+  onTestConnection,
+  onLogoutAccount,
+  onRemoveAccount,
   onNavigate,
-  onExportAndroid,
-  exporting,
 }: DashboardViewProps) {
   const isId = language === 'id';
-  const activePluginCount = VORTEX_PLUGINS.filter((p) => enabledPlugins[p.id] ?? p.enabledByDefault).length;
-  const totalCommands = countTotalCommands(VORTEX_PLUGINS);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ tone: 'ok' | 'warn' | 'err'; text: string } | null>(null);
+  const [confirmMode, setConfirmMode] = useState<'logout' | 'remove' | null>(null);
 
-  const featureMatrix = [
-    {
-      label: isId ? 'Asisten AI Riri' : 'Riri AI Assistant',
-      detail: `${config.aiGroupMode}`,
-      active: Boolean(enabledPlugins.ai ?? true),
-    },
-    {
-      label: isId ? 'Simpan View-Once Otomatis' : 'Auto Save View-Once',
-      detail: config.autoSaveViewOnce ? (isId ? 'Aktif' : 'On') : (isId ? 'Nonaktif' : 'Off'),
-      active: config.autoSaveViewOnce,
-    },
-    {
-      label: isId ? 'Anti-Hapus Pesan' : 'Anti-Delete Message',
-      detail: config.antiDeleteMode,
-      active: config.antiDeleteMode !== 'off',
-    },
-    {
-      label: isId ? 'Anti-Edit Pesan' : 'Anti-Edit Message',
-      detail: config.antiEditEnabled ? (isId ? 'Aktif' : 'On') : (isId ? 'Nonaktif' : 'Off'),
-      active: config.antiEditEnabled,
-    },
-    {
-      label: isId ? 'Auto Read Status' : 'Auto Read Status',
-      detail: config.autoReadStatus ? (isId ? 'Aktif' : 'On') : (isId ? 'Nonaktif' : 'Off'),
-      active: config.autoReadStatus,
-    },
-    {
-      label: isId ? 'Auto Like Status' : 'Auto Like Status',
-      detail: config.autoLikeStatus ? (isId ? 'Aktif' : 'On') : (isId ? 'Nonaktif' : 'Off'),
-      active: config.autoLikeStatus,
-    },
-    {
-      label: isId ? 'Tolak Panggilan' : 'Anti-Call Guard',
-      detail: config.antiCallEnabled ? (isId ? 'Aktif' : 'On') : (isId ? 'Nonaktif' : 'Off'),
-      active: config.antiCallEnabled,
-    },
-    {
-      label: isId ? 'Reaksi Perintah' : 'Command Reactions',
-      detail: config.reactionCommands ? (isId ? 'Aktif' : 'On') : (isId ? 'Nonaktif' : 'Off'),
-      active: config.reactionCommands,
-    },
-  ];
+  const connectedCount = accounts.filter((a) => a.runtime.state === 'CONNECTED').length;
+  const disconnectedCount = accounts.length - connectedCount;
+  const totalReceived = accounts.reduce((s, a) => s + a.runtime.messagesReceived, 0);
+  const totalSent = accounts.reduce((s, a) => s + a.runtime.messagesSent, 0);
+  const totalCommands = accounts.reduce((s, a) => s + a.runtime.commandsExecuted, 0);
+  const totalReconnects = accounts.reduce((s, a) => s + a.runtime.totalReconnects, 0);
+  const recentErrors = logs.filter((l) => l.level === 'ERROR' || l.level === 'WARN').slice(0, 5);
+  const activeRuntime = selectedAccount?.runtime ?? null;
+  const isActive = activeRuntime
+    ? ['CONNECTED', 'CONNECTING', 'INITIALIZING', 'RECONNECTING', 'AWAITING_QR', 'AWAITING_PAIRING_CODE'].includes(
+        activeRuntime.state
+      )
+    : false;
 
-  const shortcuts: Array<{
-    route: NavRoute;
-    title: string;
-    desc: string;
-    icon: React.ReactNode;
-  }> = [
-    {
-      route: 'pairing',
-      title: isId ? 'QR & Pairing Code' : 'QR & Pairing Code',
-      desc: isId ? 'Tautkan nomor WhatsApp dan ekspor VORTEX:~ session' : 'Link WhatsApp number and export VORTEX:~ session',
-      icon: <QrCode className="h-5 w-5" />,
-    },
-    {
-      route: 'ai',
-      title: isId ? 'Uji Asisten Riri' : 'Riri AI Sandbox',
-      desc: isId ? 'Uji perintah Vortex & percakapan AI secara langsung' : 'Test Vortex commands and live AI replies',
-      icon: <Bot className="h-5 w-5" />,
-    },
-    {
-      route: 'media',
-      title: isId ? 'Pipeline Media FFmpeg' : 'FFmpeg Media Pipeline',
-      desc: isId ? 'Konfigurasi stiker WebP, .s+a, Opus PTT & ImageMagick' : 'Configure WebP stickers, .s+a, Opus PTT & ImageMagick',
-      icon: <Film className="h-5 w-5" />,
-    },
-    {
-      route: 'android',
-      title: isId ? 'Paket Android 16' : 'Android 16 Bundle',
-      desc: isId ? 'Inspeksi kode Kotlin, Foreground Service & unduh ZIP' : 'Inspect Kotlin code, Foreground Service & download ZIP',
-      icon: <Smartphone className="h-5 w-5" />,
-    },
-  ];
+  const runAction = async (key: string, fn: () => Promise<void>, successText?: string) => {
+    setBusyAction(key);
+    setFeedback(null);
+    try {
+      await fn();
+      if (successText) setFeedback({ tone: 'ok', text: successText });
+    } catch (err) {
+      setFeedback({ tone: 'err', text: err instanceof Error ? err.message : 'Action failed.' });
+    } finally {
+      setBusyAction(null);
+      setConfirmMode(null);
+    }
+  };
 
-  const guidedSteps = [
-    {
-      done: true,
-      title: isId ? 'Skema Vortex & UI Liquid Glass siap' : 'Vortex schema & Liquid Glass UI ready',
-      detail: isId ? '20 plugin Vortex terimpor dengan referensi CUYARA-Core' : '20 Vortex plugins imported with CUYARA-Core styling',
-      actionLabel: isId ? 'Lihat Plugin' : 'View Plugins',
-      target: 'plugins' as NavRoute,
-    },
-    {
-      done: sessionLinked,
-      title: isId ? 'Tautkan nomor WhatsApp (Baileys 7.0.2)' : 'Link WhatsApp number (Baileys 7.0.2)',
-      detail: sessionLinked
-        ? isId
-          ? `Tersimpan untuk +${config.ownerNumber}`
-          : `Saved for +${config.ownerNumber}`
-        : isId
-          ? 'Buat kode pairing 8 digit atau pindai QR'
-          : 'Generate an 8-digit pairing code or scan QR',
-      actionLabel: isId ? 'Buka Pairing' : 'Open Pairing',
-      target: 'pairing' as NavRoute,
-    },
-    {
-      done: serviceRunning,
-      title: isId ? 'Jalankan Foreground Service lokal' : 'Start local Foreground Service',
-      detail: serviceRunning
-        ? isId
-          ? 'Node.js 22 berjalan di sesi aktif dataSync'
-          : 'Node.js 22 running inside dataSync session'
-        : isId
-          ? 'Aktifkan layanan dari kontrol di atas'
-          : 'Start the service using the controls above',
-      actionLabel: serviceRunning ? (isId ? 'Buka Log' : 'View Logs') : (isId ? 'Mulai' : 'Start'),
-      target: 'logs' as NavRoute,
-      triggerStart: !serviceRunning,
-    },
-  ];
+  const handleTest = async () => {
+    if (!selectedAccount) return;
+    setBusyAction('test');
+    setFeedback(null);
+    try {
+      const res = await onTestConnection(selectedAccount.id);
+      if (res) {
+        setFeedback({
+          tone: res.liveWhatsAppConnected ? 'ok' : 'warn',
+          text: `${res.detail} (${res.latencyMs}ms · msgCache ${res.cacheStats.msgCacheCount} · voCache ${res.cacheStats.viewOnceCount})`,
+        });
+      }
+    } catch (err) {
+      setFeedback({ tone: 'err', text: err instanceof Error ? err.message : 'Connection test failed.' });
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   return (
     <div className="space-y-6">
-      {/* Hero Banner Split */}
-      <GlassCard elevated noPadding className="relative overflow-hidden">
-        <div className="grid grid-cols-1 lg:grid-cols-12 items-stretch">
-          <div className="lg:col-span-7 p-6 sm:p-8 flex flex-col justify-between gap-6">
-            <div>
-              <p className="text-xs font-medium text-[var(--md-on-surface-muted)]">
-                Android 16 · API 36 · arm64-v8a · Node.js 22 · Baileys 7.0.2
-              </p>
-              <h2 className="mt-2 text-2xl sm:text-3xl font-bold tracking-tight text-[var(--md-on-surface)] leading-tight">
-                {isId
-                  ? `${config.botName} Core siap berjalan mandiri di Android`
-                  : `${config.botName} Core ready to run standalone on Android`}
-              </h2>
-              <p className="mt-3 text-sm text-[var(--md-on-surface-variant)] max-w-xl leading-relaxed">
-                {isId
-                  ? 'Menggabungkan logika penuh Vortex-WhatsApp-AI-Bot dengan runtime lokal Node.js 22, socket Baileys 7.0.2, FFmpeg + FFprobe + ImageMagick, serta antarmuka Liquid Glass × Material You yang terinspirasi dari CUYARA-Core.'
-                  : 'Combines the full Vortex-WhatsApp-AI-Bot command suite with an embedded Node.js 22 runtime, Baileys 7.0.2 socket, FFmpeg + FFprobe + ImageMagick binaries, and a CUYARA-Core inspired Liquid Glass × Material You interface.'}
-              </p>
-            </div>
+      {/* Header Status Summary Bar (Single clean Liquid Glass card, real backend facts only) */}
+      <GlassCard elevated className="space-y-5">
+        <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-5">
+          <div className="min-w-0 space-y-2">
+            <p className="text-xs font-medium text-[var(--md-on-surface-muted)] font-mono">
+              {capacity ? `Node ${capacity.nodeVersion}` : 'Node.js'}
+              {' · '}
+              {dependencyReport?.items.find((i) => i.id === 'baileys')?.version ?? 'Baileys'}
+              {' · '}
+              {capacity ? `${capacity.platform}/${capacity.arch}` : 'Host'}
+              {' · '}
+              {pluginCount ?? '—'} {isId ? 'plugin' : 'plugins'}
+              {' · '}
+              {commandCount ?? '—'} {isId ? 'perintah' : 'commands'}
+            </p>
+            <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-[var(--md-on-surface)] font-display">
+              {isId ? 'Ringkasan Operasional Vortex Core' : 'Vortex Core Operations'}
+            </h2>
+            <p className="text-sm text-[var(--md-on-surface-variant)] max-w-2xl leading-relaxed">
+              {accounts.length === 0
+                ? isId
+                  ? 'Belum ada akun WhatsApp terdaftar. Tambahkan akun baru atau jalankan perintah lokal di Command Center.'
+                  : 'No WhatsApp accounts configured yet. Add an account or run local commands inside Command Center.'
+                : selectedAccount
+                  ? isId
+                    ? `Akun aktif: ${selectedAccount.label} (${stateLabel(selectedAccount.runtime.state, true)}) · Kesehatan sesi: ${selectedAccount.runtime.sessionHealth} · Privasi read receipt: ${selectedAccount.config.readReceiptPolicy}`
+                    : `Active account: ${selectedAccount.label} (${stateLabel(selectedAccount.runtime.state, false)}) · Session health: ${selectedAccount.runtime.sessionHealth} · Read receipts: ${selectedAccount.config.readReceiptPolicy}`
+                  : ''}
+            </p>
+          </div>
 
-            <div className="flex flex-wrap items-center gap-3">
-              {!serviceRunning ? (
+          {accounts.length > 0 && (
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2 shrink-0">
+              <label htmlFor="dash-account-select" className="text-xs font-medium text-[var(--md-on-surface-muted)] whitespace-nowrap">
+                {isId ? 'Pilih akun:' : 'Account:'}
+              </label>
+              <select
+                id="dash-account-select"
+                value={selectedAccount?.id ?? ''}
+                onChange={(e) => {
+                  setConfirmMode(null);
+                  setFeedback(null);
+                  onSelectAccount(e.target.value);
+                }}
+                className="h-9 px-3 rounded-xl bg-[var(--md-surface-container-low)] border border-[var(--lg-glass-border-strong)] text-sm text-[var(--md-on-surface)] max-w-[240px]"
+              >
+                {accounts.map((acc) => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.label} ({acc.runtime.state})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+
+        {/* Real Action Controls */}
+        <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-[var(--md-outline-variant)]">
+          {selectedAccount ? (
+            <>
+              {!isActive ? (
                 <GlassButton
                   variant="primary"
-                  size="lg"
-                  icon={<Play className="h-4 w-4" />}
-                  onClick={onStartService}
+                  size="sm"
+                  icon={<Play className="h-3.5 w-3.5" />}
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    void runAction(
+                      'start',
+                      () => onStartAccount(selectedAccount.id, selectedAccount.runtime.crashLoopLocked),
+                      isId ? 'Perintah start dikirim ke runtime.' : 'Start command sent to runtime.'
+                    )
+                  }
                 >
-                  {isId ? 'Mulai Layanan Bot' : 'Start Bot Service'}
+                  {busyAction === 'start' ? (isId ? 'Memulai…' : 'Starting…') : isId ? 'Start' : 'Start'}
                 </GlassButton>
               ) : (
-                <>
-                  <GlassButton
-                    variant="danger"
-                    size="lg"
-                    icon={<Square className="h-4 w-4" />}
-                    onClick={onStopService}
-                  >
-                    {isId ? 'Hentikan' : 'Stop Service'}
-                  </GlassButton>
-                  <GlassButton
-                    variant="secondary"
-                    size="lg"
-                    icon={<RotateCw className="h-4 w-4" />}
-                    onClick={onRestartService}
-                  >
-                    {isId ? 'Muat Ulang' : 'Restart'}
-                  </GlassButton>
-                </>
+                <GlassButton
+                  variant="danger"
+                  size="sm"
+                  icon={<Square className="h-3.5 w-3.5" />}
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    void runAction(
+                      'stop',
+                      () => onStopAccount(selectedAccount.id),
+                      isId ? 'Runtime akun dihentikan.' : 'Account runtime stopped.'
+                    )
+                  }
+                >
+                  {busyAction === 'stop' ? (isId ? 'Menghentikan…' : 'Stopping…') : isId ? 'Stop' : 'Stop'}
+                </GlassButton>
               )}
+
               <GlassButton
-                variant="secondary"
-                size="lg"
-                icon={<Download className="h-4 w-4" />}
-                onClick={onExportAndroid}
-                disabled={exporting}
+                size="sm"
+                icon={<RotateCw className="h-3.5 w-3.5" />}
+                disabled={busyAction !== null}
+                onClick={() =>
+                  void runAction(
+                    'restart',
+                    () => onRestartAccount(selectedAccount.id),
+                    isId ? 'Runtime akun dimulai ulang.' : 'Account runtime restarted.'
+                  )
+                }
               >
-                {exporting
-                  ? isId
-                    ? 'Menyiapkan ZIP…'
-                    : 'Packaging ZIP…'
-                  : isId
-                    ? 'Unduh Proyek Android'
-                    : 'Download Android ZIP'}
+                {busyAction === 'restart' ? (isId ? 'Restarting…' : 'Restarting…') : 'Restart'}
+              </GlassButton>
+
+              <GlassButton
+                size="sm"
+                icon={<RefreshCw className="h-3.5 w-3.5" />}
+                disabled={busyAction !== null}
+                onClick={() =>
+                  void runAction(
+                    'reconnect',
+                    () => onReconnectAccount(selectedAccount.id),
+                    isId ? 'Reconnect dipicu.' : 'Reconnect triggered.'
+                  )
+                }
+              >
+                {busyAction === 'reconnect' ? (isId ? 'Reconnecting…' : 'Reconnecting…') : 'Reconnect'}
+              </GlassButton>
+
+              <GlassButton
+                size="sm"
+                icon={<Wifi className="h-3.5 w-3.5" />}
+                disabled={busyAction !== null}
+                onClick={() => void handleTest()}
+              >
+                {busyAction === 'test' ? (isId ? 'Menguji…' : 'Testing…') : isId ? 'Uji Koneksi' : 'Test Connection'}
+              </GlassButton>
+
+              <GlassButton size="sm" icon={<QrCode className="h-3.5 w-3.5" />} onClick={() => onNavigate('pairing')}>
+                {isId ? 'Pair QR' : 'Pair QR'}
+              </GlassButton>
+
+              <GlassButton size="sm" icon={<ScrollText className="h-3.5 w-3.5" />} onClick={() => onNavigate('logs')}>
+                {isId ? 'Log' : 'View Logs'}
+              </GlassButton>
+
+              <GlassButton size="sm" icon={<Settings className="h-3.5 w-3.5" />} onClick={() => onNavigate('settings')}>
+                {isId ? 'Setelan' : 'Settings'}
+              </GlassButton>
+
+              <GlassButton
+                variant="ghost"
+                size="sm"
+                icon={<LogOut className="h-3.5 w-3.5" />}
+                disabled={busyAction !== null}
+                onClick={() => setConfirmMode('logout')}
+              >
+                Logout
+              </GlassButton>
+
+              <GlassButton
+                variant="ghost"
+                size="sm"
+                icon={<Trash2 className="h-3.5 w-3.5" />}
+                disabled={busyAction !== null}
+                onClick={() => setConfirmMode('remove')}
+              >
+                {isId ? 'Hapus Akun' : 'Remove'}
+              </GlassButton>
+            </>
+          ) : (
+            <>
+              <GlassButton variant="primary" size="sm" icon={<QrCode className="h-3.5 w-3.5" />} onClick={() => onNavigate('accounts')}>
+                {isId ? 'Tambah Akun WhatsApp' : 'Add WhatsApp Account'}
+              </GlassButton>
+              <GlassButton size="sm" icon={<MessageSquare className="h-3.5 w-3.5" />} onClick={() => onNavigate('commands')}>
+                {isId ? 'Buka Command Center' : 'Open Command Center'}
+              </GlassButton>
+            </>
+          )}
+        </div>
+
+        {/* Inline confirmation (no window.confirm) */}
+        {selectedAccount && confirmMode && (
+          <div className="rounded-2xl border border-[#E11D48]/35 bg-[#E11D48]/8 p-3.5 flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs text-[var(--lg-error-text)] font-medium">
+              {confirmMode === 'logout'
+                ? isId
+                  ? `Logout "${selectedAccount.label}" dan hapus kredensial sesi lokal?`
+                  : `Logout "${selectedAccount.label}" and clear local session credentials?`
+                : isId
+                  ? `Hapus permanen akun "${selectedAccount.label}" beserta data lokalnya?`
+                  : `Permanently delete account "${selectedAccount.label}" and its local data?`}
+            </p>
+            <div className="flex items-center gap-2">
+              <GlassButton size="sm" variant="ghost" onClick={() => setConfirmMode(null)}>
+                {isId ? 'Batal' : 'Cancel'}
+              </GlassButton>
+              <GlassButton
+                size="sm"
+                variant="danger"
+                disabled={busyAction !== null}
+                onClick={() => {
+                  if (confirmMode === 'logout') {
+                    void runAction(
+                      'logout',
+                      () => onLogoutAccount(selectedAccount.id),
+                      isId ? 'Akun berhasil logout.' : 'Account logged out.'
+                    );
+                  } else {
+                    void runAction(
+                      'remove',
+                      () => onRemoveAccount(selectedAccount.id),
+                      isId ? 'Akun dihapus.' : 'Account removed.'
+                    );
+                  }
+                }}
+              >
+                {confirmMode === 'logout' ? (isId ? 'Ya, Logout' : 'Confirm Logout') : isId ? 'Ya, Hapus' : 'Confirm Delete'}
               </GlassButton>
             </div>
           </div>
+        )}
 
-          <div className="lg:col-span-5 relative min-h-[210px] lg:min-h-full overflow-hidden bg-[var(--md-surface-container)]">
-            <img
-              src={GENERATED_ASSETS.heroBanner}
-              alt={isId ? 'Visual kaca cair Vortex Core' : 'Vortex Core liquid glass prism'}
-              referrerPolicy="no-referrer"
-              className="w-full h-full object-cover lg:absolute lg:inset-0"
-            />
-            <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/25 to-transparent flex flex-col justify-end p-5 sm:p-6">
-              <div className="flex items-center gap-3 text-white">
-                <img
-                  src={GENERATED_ASSETS.appIcon}
-                  alt="Vortex Core app icon"
-                  referrerPolicy="no-referrer"
-                  className="h-11 w-11 rounded-2xl object-cover shadow-md border border-white/25 shrink-0"
-                />
-                <div className="min-w-0">
-                  <p className="text-sm font-semibold truncate">
-                    {serviceRunning
-                      ? isId
-                        ? 'Foreground Service Aktif'
-                        : 'Foreground Service Active'
-                      : isId
-                        ? 'Foreground Service Siaga'
-                        : 'Foreground Service Standby'}
-                  </p>
-                  <p className="text-xs text-white/85 font-mono tabular-nums">
-                    {serviceRunning
-                      ? `Uptime ${formatUptime(uptimeSeconds)}`
-                      : `com.vortex.core · ${config.mode}`}
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
+        {feedback && (
+          <p
+            className={`text-xs font-medium rounded-xl px-3.5 py-2.5 border ${
+              feedback.tone === 'ok'
+                ? 'border-[var(--lg-success)]/35 bg-[var(--lg-success)]/10 text-[var(--lg-success-text)]'
+                : feedback.tone === 'warn'
+                  ? 'border-[var(--lg-warning)]/35 bg-[var(--lg-warning)]/10 text-[var(--lg-warning-text)]'
+                  : 'border-[#E11D48]/35 bg-[#E11D48]/10 text-[var(--lg-error-text)]'
+            }`}
+          >
+            {feedback.text}
+          </p>
+        )}
       </GlassCard>
 
-      {/* 4-column Metric Row (flat single elevation, unboxed tabular numerals) */}
+      {/* 4-column Live Telemetry Row */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <GlassCard compact>
           <p className="text-xs font-medium text-[var(--md-on-surface-muted)]">
-            {isId ? 'Status Runtime' : 'Runtime State'}
+            {isId ? 'Akun WhatsApp' : 'WhatsApp Accounts'}
           </p>
-          <p className="mt-1.5 text-xl font-bold text-[var(--md-on-surface)] tabular-nums">
-            {serviceRunning ? (isId ? 'Aktif' : 'Running') : (isId ? 'Siaga' : 'Idle')}
-          </p>
-          <p className="mt-1 text-xs text-[var(--md-on-surface-muted)] font-mono tabular-nums">
-            {serviceRunning ? formatUptime(uptimeSeconds) : 'Node.js 22.14.0'}
-          </p>
-        </GlassCard>
-
-        <GlassCard compact>
-          <p className="text-xs font-medium text-[var(--md-on-surface-muted)]">
-            {isId ? 'Plugin Vortex' : 'Vortex Plugins'}
-          </p>
-          <p className="mt-1.5 text-xl font-bold text-[var(--md-on-surface)] tabular-nums">
-            {activePluginCount} / {VORTEX_PLUGINS.length}
+          <p className="mt-1.5 text-2xl font-bold text-[var(--md-on-surface)] tabular-nums">
+            {accounts.length}
           </p>
           <p className="mt-1 text-xs text-[var(--md-on-surface-muted)] tabular-nums">
-            {totalCommands} {isId ? 'perintah terdaftar' : 'registered commands'}
+            {connectedCount} {isId ? 'terhubung' : 'connected'} · {disconnectedCount} {isId ? 'lainnya' : 'offline'}
           </p>
         </GlassCard>
 
         <GlassCard compact>
           <p className="text-xs font-medium text-[var(--md-on-surface-muted)]">
-            {isId ? 'Sesi WhatsApp' : 'WhatsApp Session'}
+            {isId ? 'Uptime & Reconnect' : 'Uptime & Reconnect'}
           </p>
-          <p className="mt-1.5 text-xl font-bold text-[var(--md-on-surface)]">
-            {sessionLinked ? (isId ? 'Tautan Siap' : 'Linked') : (isId ? 'Belum Taut' : 'Unlinked')}
+          <p className="mt-1.5 text-2xl font-bold text-[var(--md-on-surface)] font-mono tabular-nums">
+            {formatUptime(activeRuntime?.uptimeSeconds ?? 0)}
           </p>
-          <p className="mt-1 text-xs text-[var(--md-on-surface-muted)] font-mono truncate">
-            Baileys 7.0.2 · {config.prefix}
+          <p className="mt-1 text-xs text-[var(--md-on-surface-muted)] tabular-nums">
+            {totalReconnects} {isId ? 'percobaan reconnect' : 'reconnect events'}
           </p>
         </GlassCard>
 
         <GlassCard compact>
           <p className="text-xs font-medium text-[var(--md-on-surface-muted)]">
-            {isId ? 'Target Android' : 'Android Target'}
+            {isId ? 'Lalu Lintas Pesan' : 'Message Traffic'}
           </p>
-          <p className="mt-1.5 text-xl font-bold text-[var(--md-on-surface)] tabular-nums">
-            API 36
+          <p className="mt-1.5 text-2xl font-bold text-[var(--md-on-surface)] tabular-nums">
+            {totalReceived + totalSent}
           </p>
-          <p className="mt-1 text-xs text-[var(--md-on-surface-muted)] font-mono">
-            arm64-v8a · 16 KB
+          <p className="mt-1 text-xs text-[var(--md-on-surface-muted)] tabular-nums">
+            {totalReceived} {isId ? 'masuk' : 'in'} · {totalSent} {isId ? 'keluar' : 'out'} · {totalCommands} cmd
+          </p>
+        </GlassCard>
+
+        <GlassCard compact>
+          <p className="text-xs font-medium text-[var(--md-on-surface-muted)]">
+            {isId ? 'Kesehatan Dependensi' : 'Dependency Health'}
+          </p>
+          <p className="mt-1.5 text-2xl font-bold text-[var(--md-on-surface)] tabular-nums">
+            {dependencyReport ? `${dependencyReport.summary.ok}/${dependencyReport.summary.total}` : '—'}
+          </p>
+          <p className="mt-1 text-xs text-[var(--md-on-surface-muted)] tabular-nums">
+            {dependencyReport
+              ? dependencyReport.summary.overallHealthy
+                ? isId
+                  ? 'Semua dependensi wajib siap'
+                  : 'All required binaries OK'
+                : `${dependencyReport.summary.missingRequired} ${isId ? 'wajib kurang' : 'required missing'}`
+              : isId
+                ? 'Memeriksa sistem…'
+                : 'Probing host…'}
           </p>
         </GlassCard>
       </div>
 
-      {/* Main 2-column Workspace: Guided Steps & Feature Matrix */}
+      {/* Main 2-column Workspace: Account Status Table & Recent Diagnostics */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
-        <GlassCard className="lg:col-span-5 flex flex-col">
-          <div className="flex items-center justify-between gap-2 pb-4 border-b border-[var(--md-outline-variant)]">
+        <GlassCard className="lg:col-span-7 flex flex-col">
+          <div className="flex items-center justify-between gap-2 pb-3 border-b border-[var(--md-outline-variant)]">
             <h3 className="text-base font-semibold text-[var(--md-on-surface)]">
-              {isId ? 'Langkah Menyiapkan Bot' : 'Setup Checklist'}
+              {isId ? 'Status Socket & Sesi per Akun' : 'Per-Account Socket & Session Status'}
             </h3>
-            <span className="text-xs font-mono tabular-nums text-[var(--md-on-surface-muted)]">
-              {guidedSteps.filter((s) => s.done).length}/{guidedSteps.length}
-            </span>
+            <button
+              type="button"
+              onClick={() => onNavigate('connections')}
+              className="text-xs font-medium text-[var(--md-primary)] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {isId ? 'Monitor Koneksi' : 'Connection Monitor'}
+            </button>
+          </div>
+
+          {accounts.length === 0 ? (
+            <div className="py-10 text-center space-y-3 flex-1 flex flex-col items-center justify-center">
+              <Activity className="h-8 w-8 text-[var(--md-on-surface-muted)]" />
+              <p className="text-sm text-[var(--md-on-surface-muted)]">
+                {isId ? 'Belum ada akun terdaftar di SQLite lokal.' : 'No accounts stored in local SQLite yet.'}
+              </p>
+              <GlassButton size="sm" onClick={() => onNavigate('accounts')}>
+                {isId ? 'Buat Akun Pertama' : 'Create First Account'}
+              </GlassButton>
+            </div>
+          ) : (
+            <div className="overflow-x-auto flex-1">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b border-[var(--md-outline-variant)] text-left text-xs text-[var(--md-on-surface-muted)]">
+                    <th className="py-2.5 pr-3 font-medium">{isId ? 'Akun' : 'Account'}</th>
+                    <th className="py-2.5 pr-3 font-medium">{isId ? 'Status' : 'State'}</th>
+                    <th className="py-2.5 pr-3 font-medium">{isId ? 'Sesi' : 'Session'}</th>
+                    <th className="py-2.5 pr-3 font-medium">{isId ? 'Cache' : 'Cache'}</th>
+                    <th className="py-2.5 text-right font-medium">{isId ? 'Cmd' : 'Cmd'}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--md-outline-variant)]">
+                  {accounts.map((acc) => {
+                    const selected = selectedAccount?.id === acc.id;
+                    return (
+                      <tr
+                        key={acc.id}
+                        onClick={() => onSelectAccount(acc.id)}
+                        className={`cursor-pointer transition-colors ${
+                          selected ? 'bg-[var(--md-secondary-container)]/50' : 'hover:bg-[var(--md-surface-container-low)]'
+                        }`}
+                      >
+                        <td className="py-3 pr-3">
+                          <p className="font-medium text-[var(--md-on-surface)] truncate max-w-[180px]">{acc.label}</p>
+                          <p className="text-[11px] font-mono text-[var(--md-on-surface-muted)] truncate max-w-[180px]">
+                            {acc.phoneNumber ? `+${acc.phoneNumber}` : acc.id}
+                          </p>
+                        </td>
+                        <td className={`py-3 pr-3 text-xs font-semibold whitespace-nowrap ${stateToneClass(acc.runtime.state)}`}>
+                          {stateLabel(acc.runtime.state, isId)}
+                        </td>
+                        <td className="py-3 pr-3 text-xs text-[var(--md-on-surface-variant)] whitespace-nowrap">
+                          {acc.runtime.sessionHealth}
+                        </td>
+                        <td className="py-3 pr-3 text-xs font-mono tabular-nums text-[var(--md-on-surface-muted)] whitespace-nowrap">
+                          VO:{acc.runtime.viewOnceCacheCount} · M:{acc.runtime.msgCacheCount}
+                        </td>
+                        <td className="py-3 text-right text-xs font-mono tabular-nums text-[var(--md-on-surface)]">
+                          {acc.runtime.commandsExecuted}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </GlassCard>
+
+        <GlassCard className="lg:col-span-5 flex flex-col">
+          <div className="flex items-center justify-between gap-2 pb-3 border-b border-[var(--md-outline-variant)]">
+            <h3 className="text-base font-semibold text-[var(--md-on-surface)]">
+              {isId ? 'Error & Peringatan Terbaru' : 'Latest Warnings & Errors'}
+            </h3>
+            <button
+              type="button"
+              onClick={() => onNavigate('logs')}
+              className="text-xs font-medium text-[var(--md-primary)] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {isId ? 'Semua log' : 'All logs'}
+            </button>
           </div>
 
           <div className="divide-y divide-[var(--md-outline-variant)] flex-1">
-            {guidedSteps.map((step, idx) => (
-              <div key={step.title} className="py-4 flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <p className="text-sm font-medium text-[var(--md-on-surface)]">
-                    0{idx + 1}. {step.title}
-                  </p>
-                  <p className="mt-1 text-xs text-[var(--md-on-surface-muted)] leading-relaxed">
-                    {step.detail}
-                  </p>
-                </div>
-                <GlassButton
-                  size="sm"
-                  variant={step.done ? 'ghost' : 'secondary'}
-                  onClick={() => (step.triggerStart ? onStartService() : onNavigate(step.target))}
-                >
-                  {step.actionLabel}
-                </GlassButton>
+            {recentErrors.length === 0 ? (
+              <div className="py-8 text-center text-xs text-[var(--md-on-surface-muted)]">
+                {isId ? 'Tidak ada warning atau error terbaru pada sesi server ini.' : 'No warnings or errors recorded in this server session.'}
               </div>
-            ))}
+            ) : (
+              recentErrors.map((entry) => (
+                <div key={entry.id} className="py-3 space-y-1">
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                    <span className={entry.level === 'ERROR' ? 'text-[var(--lg-error-text)] font-semibold' : 'text-[var(--lg-warning-text)] font-semibold'}>
+                      {entry.level}
+                    </span>
+                    <span className="text-[var(--md-on-surface-muted)] tabular-nums">{entry.time}</span>
+                  </div>
+                  <p className="text-xs text-[var(--md-on-surface-variant)] break-words leading-relaxed">{entry.message}</p>
+                </div>
+              ))
+            )}
           </div>
-        </GlassCard>
 
-        <GlassCard className="lg:col-span-7 flex flex-col">
-          <div className="flex items-center justify-between gap-2 pb-4 border-b border-[var(--md-outline-variant)]">
-            <h3 className="text-base font-semibold text-[var(--md-on-surface)]">
-              {isId ? 'Status Modul Inti Vortex' : 'Core Vortex Feature Status'}
-            </h3>
+          <div className="pt-3 mt-auto border-t border-[var(--md-outline-variant)] flex items-center justify-between text-xs text-[var(--md-on-surface-muted)]">
+            <span className="font-mono tabular-nums">
+              {capacity ? `RAM ${capacity.freeMemoryMb}/${capacity.totalMemoryMb} MB` : 'Host RAM —'}
+            </span>
             <button
               type="button"
-              onClick={() => onNavigate('plugins')}
-              className="text-xs font-medium text-[var(--md-primary)] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={() => onNavigate('dependencies')}
+              className="inline-flex items-center gap-1 text-[var(--md-primary)] font-medium hover:underline cursor-pointer"
             >
-              {isId ? 'Kelola semua' : 'Manage all'}
+              <Cpu className="h-3.5 w-3.5" />
+              {isId ? 'Cek Dependensi' : 'Dependencies'}
             </button>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 divide-y sm:divide-y-0 sm:gap-x-8 flex-1">
-            {featureMatrix.map((item) => (
-              <div
-                key={item.label}
-                className="flex items-center justify-between gap-3 py-3 border-b border-[var(--md-outline-variant)]"
-              >
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <ShieldCheck
-                    className={`h-4 w-4 shrink-0 ${
-                      item.active ? 'text-[var(--lg-success)]' : 'text-[var(--md-on-surface-muted)]'
-                    }`}
-                    aria-hidden="true"
-                  />
-                  <span className="text-sm text-[var(--md-on-surface)] truncate">
-                    {item.label}
-                  </span>
-                </div>
-                <span
-                  className={`text-xs font-medium whitespace-nowrap shrink-0 ${
-                    item.active ? 'text-[var(--lg-success-text)]' : 'text-[var(--md-on-surface-muted)]'
-                  }`}
-                >
-                  {item.detail}
-                </span>
-              </div>
-            ))}
           </div>
         </GlassCard>
       </div>
 
-      {/* Quick Shortcut Strip */}
-      <div>
-        <h3 className="text-sm font-semibold text-[var(--md-on-surface-variant)] mb-3">
-          {isId ? 'Akses Cepat' : 'Quick Actions'}
-        </h3>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          {shortcuts.map((card) => (
-            <button
-              key={card.route}
-              type="button"
-              onClick={() => onNavigate(card.route)}
-              className="group text-left rounded-[20px] lg-surface p-4 hover:bg-[var(--lg-glass-bg-elevated)] transition-[background-color,transform] duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--md-primary)] flex flex-col justify-between gap-3"
-            >
-              <div className="flex items-center justify-between">
-                <span className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--md-secondary-container)] text-[var(--md-primary)]">
-                  {card.icon}
-                </span>
-                <ArrowRight className="h-4 w-4 text-[var(--md-on-surface-muted)] transition-transform duration-150 group-hover:translate-x-0.5" />
-              </div>
-              <div>
-                <p className="text-sm font-semibold text-[var(--md-on-surface)]">{card.title}</p>
-                <p className="mt-1 text-xs text-[var(--md-on-surface-muted)] leading-relaxed">
-                  {card.desc}
-                </p>
-              </div>
-            </button>
-          ))}
-        </div>
+      {/* Focused Operational Shortcuts */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        {[
+          {
+            route: 'commands' as NavRoute,
+            title: isId ? 'Command Center' : 'Command Center',
+            desc: isId ? 'Uji perintah langsung ke plugin engine lokal.' : 'Run real commands against local plugin engine.',
+            icon: <MessageSquare className="h-4 w-4" />,
+          },
+          {
+            route: 'connections' as NavRoute,
+            title: isId ? 'Connection Monitor' : 'Connection Monitor',
+            desc: isId ? 'State machine, backoff + jitter, dan riwayat putus.' : 'State machine, backoff + jitter, and close history.',
+            icon: <Activity className="h-4 w-4" />,
+          },
+          {
+            route: 'moderation' as NavRoute,
+            title: isId ? 'Moderasi & Keamanan' : 'Moderation & Security',
+            desc: isId ? 'Anti-delete, anti-edit, anti-call, dan read receipts.' : 'Anti-delete, anti-edit, anti-call, and read receipts.',
+            icon: <KeyRound className="h-4 w-4" />,
+          },
+          {
+            route: 'dependencies' as NavRoute,
+            title: isId ? 'Runtime & Dependensi' : 'Runtime & Dependencies',
+            desc: isId ? 'Status FFmpeg, FFprobe, yt-dlp, JS runtime & SQLite.' : 'FFmpeg, FFprobe, yt-dlp, JS runtime & SQLite status.',
+            icon: <Cpu className="h-4 w-4" />,
+          },
+        ].map((item) => (
+          <button
+            key={item.route}
+            type="button"
+            onClick={() => onNavigate(item.route)}
+            className="group text-left rounded-[20px] lg-surface p-4 hover:bg-[var(--lg-glass-bg-elevated)] transition-colors cursor-pointer flex flex-col justify-between gap-2.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--md-primary)]"
+          >
+            <div className="flex items-center justify-between">
+              <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--md-secondary-container)] text-[var(--md-primary)]">
+                {item.icon}
+              </span>
+              <ArrowRight className="h-4 w-4 text-[var(--md-on-surface-muted)] transition-transform group-hover:translate-x-0.5" />
+            </div>
+            <div>
+              <p className="text-sm font-semibold text-[var(--md-on-surface)]">{item.title}</p>
+              <p className="mt-1 text-xs text-[var(--md-on-surface-muted)] leading-relaxed">{item.desc}</p>
+            </div>
+          </button>
+        ))}
       </div>
     </div>
   );

@@ -17,6 +17,7 @@ import { StudioInboxService } from './studioInboxService.ts';
 import { buildAllVortexPlugins } from './plugins/index.ts';
 import { resolveSafeSubpath, sanitizeAccountId } from './security.ts';
 import { WhatsAppAccountRuntime } from './whatsappRuntime.ts';
+import { runDependencyHealthCheck, type DependencyHealthReport } from './dependencyHealth.ts';
 
 export interface SystemCapacityInfo {
   totalMemoryMb: number;
@@ -75,6 +76,7 @@ export class MultiAccountManager {
   private subscribers = new Set<(ev: VortexEvent) => void>();
   private reminderTimer: NodeJS.Timeout | null = null;
   private unsubscribeLog: (() => void) | null = null;
+  private dependencyCache: { report: DependencyHealthReport; at: number } | null = null;
 
   constructor(dataDir: string) {
     this.db = new VortexDatabase(dataDir);
@@ -152,9 +154,25 @@ export class MultiAccountManager {
     const accounts = this.db.listAccounts();
     const active = Array.from(this.runtimes.values()).filter((rt) => {
       const s = rt.getSnapshot().state;
-      return s !== 'STOPPED' && s !== 'DISCONNECTED' && s !== 'LOGGED_OUT' && s !== 'CRASH_LOCKED';
+      return (
+        s !== 'STOPPED' &&
+        s !== 'DISCONNECTED' &&
+        s !== 'LOGGED_OUT' &&
+        s !== 'AUTH_INVALID' &&
+        s !== 'RECOVERY_REQUIRED' &&
+        s !== 'CRASH_LOCKED'
+      );
     }).length;
     return computeDynamicCapacity(active, accounts.length);
+  }
+
+  async getDependencyHealth(forceRefresh = false): Promise<DependencyHealthReport> {
+    if (!forceRefresh && this.dependencyCache && Date.now() - this.dependencyCache.at < 30_000) {
+      return this.dependencyCache.report;
+    }
+    const report = await runDependencyHealthCheck(this.media);
+    this.dependencyCache = { report, at: Date.now() };
+    return report;
   }
 
   createAccount(input: {
@@ -245,6 +263,19 @@ export class MultiAccountManager {
     if (!rt) throw new Error('Account not found.');
     await rt.restart();
     return rt.getSnapshot();
+  }
+
+  async reconnectAccount(accountId: string, force = false): Promise<AccountRuntimeSnapshot> {
+    const rt = this.getRuntime(accountId);
+    if (!rt) throw new Error('Account not found.');
+    await rt.reconnect(force);
+    return rt.getSnapshot();
+  }
+
+  async testAccountConnection(accountId: string) {
+    const rt = this.getRuntime(accountId);
+    if (!rt) throw new Error('Account not found.');
+    return rt.testConnection();
   }
 
   async logoutAccount(accountId: string): Promise<AccountRuntimeSnapshot> {

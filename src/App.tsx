@@ -5,8 +5,11 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Activity,
   Bot,
+  CalendarClock,
   ClipboardCheck,
+  Cpu,
   Film,
   Inbox,
   LayoutDashboard,
@@ -17,8 +20,11 @@ import {
   QrCode,
   ScrollText,
   Settings,
+  Shield,
+  ShieldCheck,
   Smartphone,
   Sun,
+  Terminal,
   Users,
   X,
 } from 'lucide-react';
@@ -38,6 +44,7 @@ import {
   vortexApi,
   withApiTokenQuery,
   type AccountWithRuntimeDto,
+  type DependencyHealthReportDto,
   type SystemCapacityDto,
 } from './core/apiClient';
 import { VORTEX_PLUGINS } from './core/vortexCatalog';
@@ -45,6 +52,12 @@ import { DashboardView } from './components/DashboardView';
 import { AccountsView } from './components/AccountsView';
 import { StudioInboxView } from './components/StudioInboxView';
 import { PairingSessionView } from './components/PairingSessionView';
+import { ConnectionMonitorView } from './components/ConnectionMonitorView';
+import { CommandCenterView } from './components/CommandCenterView';
+import { GroupManagementView } from './components/GroupManagementView';
+import { ModerationSecurityView } from './components/ModerationSecurityView';
+import { SchedulerView } from './components/SchedulerView';
+import { DependencyHealthView } from './components/DependencyHealthView';
 import { AiSandboxView } from './components/AiSandboxView';
 import { PluginsView } from './components/PluginsView';
 import { MediaPipelineView } from './components/MediaPipelineView';
@@ -115,6 +128,10 @@ export default function App() {
   const [accounts, setAccounts] = useState<AccountWithRuntimeDto[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const [capacity, setCapacity] = useState<SystemCapacityDto | null>(null);
+  const [dependencyReport, setDependencyReport] = useState<DependencyHealthReportDto | null>(null);
+  const [pluginCount, setPluginCount] = useState<number | null>(null);
+  const [commandCount, setCommandCount] = useState<number | null>(null);
+  const [explorerTab, setExplorerTab] = useState<'plugins' | 'parity'>('plugins');
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [liveMessageTick, setLiveMessageTick] = useState(0);
   const [authRequired, setAuthRequired] = useState(false);
@@ -137,12 +154,15 @@ export default function App() {
 
   const refreshBackendState = useCallback(async () => {
     try {
-      const [accRes, logRes] = await Promise.all([
+      const [accRes, logRes, statusRes] = await Promise.all([
         vortexApi.listAccounts(),
         vortexApi.listLogs({ limit: 150 }),
+        vortexApi.systemStatus(),
       ]);
       setAccounts(accRes.accounts);
       setCapacity(accRes.capacity);
+      setPluginCount(statusRes.pluginCount);
+      setCommandCount(statusRes.commandCount);
       setSelectedAccountId((prev) =>
         prev && accRes.accounts.some((a) => a.id === prev) ? prev : accRes.accounts[0]?.id ?? null
       );
@@ -155,6 +175,10 @@ export default function App() {
         }))
       );
       setAuthUnlocked(true);
+      void vortexApi
+        .dependencyHealth(false)
+        .then((rep) => setDependencyReport(rep))
+        .catch(() => undefined);
     } catch (err) {
       if (err instanceof Error && err.message.toLowerCase().includes('unauthorized')) {
         setAuthRequired(true);
@@ -245,45 +269,41 @@ export default function App() {
   }, [state]);
 
   const selectedAccount = accounts.find((a) => a.id === selectedAccountId) ?? accounts[0] ?? null;
-  const serviceRunning = selectedAccount
-    ? ['CONNECTED', 'CONNECTING', 'AWAITING_QR', 'AWAITING_PAIRING_CODE', 'INITIALIZING', 'RECONNECTING'].includes(
-        selectedAccount.runtime.state
-      )
-    : false;
-  const uptimeSeconds = selectedAccount?.runtime.uptimeSeconds ?? 0;
-  const sessionLinked = selectedAccount?.runtime.state === 'CONNECTED';
 
-  const handleStartService = async () => {
-    if (!selectedAccount) {
-      setRoute('accounts');
-      return;
-    }
-    try {
-      await vortexApi.startAccount(selectedAccount.id, selectedAccount.runtime.crashLoopLocked);
-      await refreshBackendState();
-    } catch (err) {
-      appendLocalLog('ERROR', err instanceof Error ? err.message : 'Failed starting account.');
-    }
+  const handleStartAccount = async (accountId: string, resetCrashLock = false) => {
+    await vortexApi.startAccount(accountId, resetCrashLock);
+    await refreshBackendState();
   };
 
-  const handleStopService = async () => {
-    if (!selectedAccount) return;
-    try {
-      await vortexApi.stopAccount(selectedAccount.id);
-      await refreshBackendState();
-    } catch (err) {
-      appendLocalLog('ERROR', err instanceof Error ? err.message : 'Failed stopping account.');
-    }
+  const handleStopAccount = async (accountId: string) => {
+    await vortexApi.stopAccount(accountId);
+    await refreshBackendState();
   };
 
-  const handleRestartService = async () => {
-    if (!selectedAccount) return;
-    try {
-      await vortexApi.restartAccount(selectedAccount.id);
-      await refreshBackendState();
-    } catch (err) {
-      appendLocalLog('ERROR', err instanceof Error ? err.message : 'Failed restarting account.');
-    }
+  const handleRestartAccount = async (accountId: string) => {
+    await vortexApi.restartAccount(accountId);
+    await refreshBackendState();
+  };
+
+  const handleReconnectAccount = async (accountId: string, force = false) => {
+    await vortexApi.reconnectAccount(accountId, force);
+    await refreshBackendState();
+  };
+
+  const handleTestConnection = async (accountId: string) => {
+    const res = await vortexApi.testConnection(accountId);
+    await refreshBackendState();
+    return res;
+  };
+
+  const handleLogoutAccount = async (accountId: string) => {
+    await vortexApi.logoutAccount(accountId);
+    await refreshBackendState();
+  };
+
+  const handleRemoveAccount = async (accountId: string) => {
+    await vortexApi.deleteAccount(accountId);
+    await refreshBackendState();
   };
 
   const handleExportAndroid = async () => {
@@ -393,24 +413,65 @@ export default function App() {
     }
   };
 
-  const navItems: Array<{ id: NavRoute; labelId: string; labelEn: string; icon: React.ReactNode }> = [
-    { id: 'dashboard', labelId: 'Beranda', labelEn: 'Dashboard', icon: <LayoutDashboard className="h-4 w-4" /> },
-    { id: 'accounts', labelId: 'Multi-Akun', labelEn: 'Accounts', icon: <Users className="h-4 w-4" /> },
-    { id: 'inbox', labelId: 'Studio Inbox', labelEn: 'Studio Inbox', icon: <Inbox className="h-4 w-4" /> },
-    { id: 'pairing', labelId: 'Pairing & QR', labelEn: 'Pair & QR', icon: <QrCode className="h-4 w-4" /> },
-    { id: 'parity', labelId: 'Paritas 166 Fitur', labelEn: 'Parity (166)', icon: <ClipboardCheck className="h-4 w-4" /> },
-    { id: 'plugins', labelId: 'Plugin & Perintah', labelEn: 'Plugins', icon: <Puzzle className="h-4 w-4" /> },
-    { id: 'media', labelId: 'Media FFmpeg', labelEn: 'Media Pipeline', icon: <Film className="h-4 w-4" /> },
-    { id: 'ai', labelId: 'AI Opsional', labelEn: 'Optional AI', icon: <Bot className="h-4 w-4" /> },
-    { id: 'android', labelId: 'Proyek Android', labelEn: 'Android Project', icon: <Smartphone className="h-4 w-4" /> },
-    { id: 'logs', labelId: 'Log Konsol', labelEn: 'Logs', icon: <ScrollText className="h-4 w-4" /> },
-    { id: 'settings', labelId: 'Setelan', labelEn: 'Settings', icon: <Settings className="h-4 w-4" /> },
+  const navSections: Array<{
+    titleId: string;
+    titleEn: string;
+    items: Array<{ id: NavRoute; labelId: string; labelEn: string; icon: React.ReactNode }>;
+  }> = [
+    {
+      titleId: 'Operasional',
+      titleEn: 'Operations',
+      items: [
+        { id: 'dashboard', labelId: 'Beranda', labelEn: 'Dashboard', icon: <LayoutDashboard className="h-4 w-4" /> },
+        { id: 'accounts', labelId: 'Multi-Akun WhatsApp', labelEn: 'Multi-Account', icon: <Users className="h-4 w-4" /> },
+        { id: 'pairing', labelId: 'Pairing & Sesi', labelEn: 'Pairing & Session', icon: <QrCode className="h-4 w-4" /> },
+        { id: 'connections', labelId: 'Monitor Koneksi', labelEn: 'Connection Monitor', icon: <Activity className="h-4 w-4" /> },
+      ],
+    },
+    {
+      titleId: 'Pesan & Fitur',
+      titleEn: 'Messaging & Features',
+      items: [
+        { id: 'inbox', labelId: 'Studio Inbox', labelEn: 'Studio Inbox', icon: <Inbox className="h-4 w-4" /> },
+        { id: 'commands', labelId: 'Command Center', labelEn: 'Command Center', icon: <Terminal className="h-4 w-4" /> },
+        { id: 'plugins', labelId: 'Plugin & Paritas', labelEn: 'Plugins & Parity', icon: <Puzzle className="h-4 w-4" /> },
+        { id: 'groups', labelId: 'Manajemen Grup', labelEn: 'Group Management', icon: <Shield className="h-4 w-4" /> },
+        { id: 'moderation', labelId: 'Moderasi & Keamanan', labelEn: 'Moderation & Security', icon: <ShieldCheck className="h-4 w-4" /> },
+        { id: 'media', labelId: 'Media & Downloader', labelEn: 'Media & Downloader', icon: <Film className="h-4 w-4" /> },
+        { id: 'scheduler', labelId: 'Jadwal & Otomasi', labelEn: 'Scheduler', icon: <CalendarClock className="h-4 w-4" /> },
+        { id: 'ai', labelId: 'Konfigurasi AI', labelEn: 'AI Config', icon: <Bot className="h-4 w-4" /> },
+      ],
+    },
+    {
+      titleId: 'Sistem',
+      titleEn: 'System',
+      items: [
+        { id: 'logs', labelId: 'Log & Diagnostik', labelEn: 'Logs & Diagnostics', icon: <ScrollText className="h-4 w-4" /> },
+        { id: 'dependencies', labelId: 'Dependensi & Runtime', labelEn: 'Dependencies', icon: <Cpu className="h-4 w-4" /> },
+        { id: 'settings', labelId: 'Setelan', labelEn: 'Settings', icon: <Settings className="h-4 w-4" /> },
+      ],
+    },
   ];
 
-  const activeNav = navItems.find((n) => n.id === route) ?? navItems[0];
+  const allNavItems = navSections.flatMap((s) => s.items);
+  const extraRouteTitle: Partial<Record<NavRoute, { id: string; en: string }>> = {
+    parity: { id: 'Paritas 166 Fitur', en: 'Parity (166)' },
+    android: { id: 'Proyek Android', en: 'Android Project' },
+  };
+  const activeNav = allNavItems.find((n) => n.id === route) ?? {
+    id: route,
+    labelId: extraRouteTitle[route]?.id ?? 'Beranda',
+    labelEn: extraRouteTitle[route]?.en ?? 'Dashboard',
+    icon: <LayoutDashboard className="h-4 w-4" />,
+  };
 
   const selectRoute = (next: NavRoute) => {
-    setRoute(next);
+    if (next === 'parity') {
+      setExplorerTab('parity');
+      setRoute('plugins');
+    } else {
+      setRoute(next);
+    }
     setMobileMenuOpen(false);
   };
 
@@ -472,38 +533,50 @@ export default function App() {
               Vortex Core
             </p>
             <p className="text-[11px] font-mono text-[var(--md-on-surface-muted)] truncate">
-              API 36 · arm64-v8a
+              {capacity ? `${capacity.platform}/${capacity.arch}` : 'Runtime Studio'}
             </p>
           </div>
         </div>
 
-        <nav className="flex-1 p-3 space-y-1 overflow-y-auto" aria-label="Main navigation">
-          {navItems.map((item) => {
-            const active = item.id === route;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => selectRoute(item.id)}
-                className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--md-primary)] ${
-                  active
-                    ? 'bg-[var(--md-secondary-container)] text-[var(--md-primary)] font-semibold'
-                    : 'text-[var(--md-on-surface-variant)] hover:bg-[var(--md-surface-container-low)] hover:text-[var(--md-on-surface)]'
-                }`}
-              >
-                <span className="shrink-0" aria-hidden="true">{item.icon}</span>
-                <span className="truncate">{isId ? item.labelId : item.labelEn}</span>
-              </button>
-            );
-          })}
+        <nav className="flex-1 p-3 space-y-4 overflow-y-auto" aria-label="Main navigation">
+          {navSections.map((section) => (
+            <div key={section.titleEn} className="space-y-0.5">
+              <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--md-on-surface-muted)]">
+                {isId ? section.titleId : section.titleEn}
+              </p>
+              {section.items.map((item) => {
+                const active = item.id === route;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => selectRoute(item.id)}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-[13px] font-medium transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--md-primary)] ${
+                      active
+                        ? 'bg-[var(--md-secondary-container)] text-[var(--md-primary)] font-semibold'
+                        : 'text-[var(--md-on-surface-variant)] hover:bg-[var(--md-surface-container-low)] hover:text-[var(--md-on-surface)]'
+                    }`}
+                  >
+                    <span className="shrink-0" aria-hidden="true">{item.icon}</span>
+                    <span className="truncate">{isId ? item.labelId : item.labelEn}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ))}
         </nav>
 
-        <div className="p-4 border-t border-[var(--md-outline-variant)] text-xs text-[var(--md-on-surface-muted)] space-y-1">
-          <p className="font-medium text-[var(--md-on-surface-variant)]">
-            {capacity ? `Node ${capacity.nodeVersion} · Baileys` : 'Node.js 22 · Baileys'}
-          </p>
-          <p className="text-[11px]">
-            {accounts.length} {isId ? 'akun' : 'account(s)'} · {isId ? 'Privasi default: never' : 'Receipts: never'}
+        <div className="p-4 border-t border-[var(--md-outline-variant)] text-xs text-[var(--md-on-surface-muted)] space-y-1.5">
+          <button
+            type="button"
+            onClick={() => selectRoute('android')}
+            className="w-full flex items-center gap-2 text-left text-[11px] font-medium text-[var(--md-on-surface-variant)] hover:text-[var(--md-primary)] cursor-pointer"
+          >
+            <Smartphone className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">{isId ? 'Inspektor Proyek Android' : 'Android Project Inspector'}</span>
+          </button>
+          <p className="text-[11px] font-mono tabular-nums">
+            {capacity ? `Node ${capacity.nodeVersion}` : 'Node.js'} · {accounts.length} {isId ? 'akun' : 'acc'}
           </p>
         </div>
       </aside>
@@ -538,25 +611,32 @@ export default function App() {
                 <X className="h-5 w-5" />
               </button>
             </div>
-            <nav className="flex-1 p-3 space-y-1 overflow-y-auto" aria-label="Mobile navigation">
-              {navItems.map((item) => {
-                const active = item.id === route;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => selectRoute(item.id)}
-                    className={`w-full flex items-center gap-3 px-3.5 py-3 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
-                      active
-                        ? 'bg-[var(--md-secondary-container)] text-[var(--md-primary)] font-semibold'
-                        : 'text-[var(--md-on-surface-variant)] hover:bg-[var(--md-surface-container-low)]'
-                    }`}
-                  >
-                    {item.icon}
-                    <span>{isId ? item.labelId : item.labelEn}</span>
-                  </button>
-                );
-              })}
+            <nav className="flex-1 p-3 space-y-4 overflow-y-auto" aria-label="Mobile navigation">
+              {navSections.map((section) => (
+                <div key={section.titleEn} className="space-y-0.5">
+                  <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--md-on-surface-muted)]">
+                    {isId ? section.titleId : section.titleEn}
+                  </p>
+                  {section.items.map((item) => {
+                    const active = item.id === route;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => selectRoute(item.id)}
+                        className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-[var(--md-secondary-container)] text-[var(--md-primary)] font-semibold'
+                            : 'text-[var(--md-on-surface-variant)] hover:bg-[var(--md-surface-container-low)]'
+                        }`}
+                      >
+                        {item.icon}
+                        <span>{isId ? item.labelId : item.labelEn}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
             </nav>
           </aside>
         </div>
@@ -613,17 +693,22 @@ export default function App() {
           {route === 'dashboard' && (
             <DashboardView
               language={state.language}
-              config={state.config}
-              serviceRunning={serviceRunning}
-              uptimeSeconds={uptimeSeconds}
-              sessionLinked={sessionLinked}
-              enabledPlugins={state.enabledPlugins}
-              onStartService={() => void handleStartService()}
-              onStopService={() => void handleStopService()}
-              onRestartService={() => void handleRestartService()}
+              accounts={accounts}
+              selectedAccount={selectedAccount}
+              capacity={capacity}
+              dependencyReport={dependencyReport}
+              pluginCount={pluginCount}
+              commandCount={commandCount}
+              logs={logs}
+              onSelectAccount={setSelectedAccountId}
+              onStartAccount={handleStartAccount}
+              onStopAccount={handleStopAccount}
+              onRestartAccount={handleRestartAccount}
+              onReconnectAccount={handleReconnectAccount}
+              onTestConnection={handleTestConnection}
+              onLogoutAccount={handleLogoutAccount}
+              onRemoveAccount={handleRemoveAccount}
               onNavigate={selectRoute}
-              onExportAndroid={handleExportAndroid}
-              exporting={exporting}
             />
           )}
 
@@ -640,6 +725,20 @@ export default function App() {
             />
           )}
 
+          {route === 'connections' && (
+            <ConnectionMonitorView
+              language={state.language}
+              accounts={accounts}
+              selectedAccountId={selectedAccountId}
+              onSelectAccount={setSelectedAccountId}
+              onStartAccount={handleStartAccount}
+              onStopAccount={handleStopAccount}
+              onRestartAccount={handleRestartAccount}
+              onReconnectAccount={handleReconnectAccount}
+              onTestConnection={handleTestConnection}
+            />
+          )}
+
           {route === 'inbox' && (
             <StudioInboxView
               language={state.language}
@@ -647,6 +746,15 @@ export default function App() {
               selectedAccountId={selectedAccountId}
               onSelectAccount={setSelectedAccountId}
               liveMessageTick={liveMessageTick}
+            />
+          )}
+
+          {route === 'commands' && (
+            <CommandCenterView
+              language={state.language}
+              accounts={accounts}
+              selectedAccountId={selectedAccountId}
+              onSelectAccount={setSelectedAccountId}
             />
           )}
 
@@ -661,10 +769,114 @@ export default function App() {
             />
           )}
 
-          {route === 'parity' && (
-            <FeatureParityView
+          {route === 'plugins' && (
+            <div className="space-y-5">
+              <div className="flex items-center gap-2 border-b border-[var(--md-outline-variant)] pb-3">
+                <button
+                  type="button"
+                  onClick={() => setExplorerTab('plugins')}
+                  className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold cursor-pointer transition-colors ${
+                    explorerTab === 'plugins'
+                      ? 'bg-[var(--md-secondary-container)] text-[var(--md-primary)]'
+                      : 'text-[var(--md-on-surface-variant)] hover:bg-[var(--md-surface-container-low)]'
+                  }`}
+                >
+                  <Puzzle className="h-3.5 w-3.5" />
+                  {isId ? 'Plugin & Perintah' : 'Plugins & Commands'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setExplorerTab('parity')}
+                  className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold cursor-pointer transition-colors ${
+                    explorerTab === 'parity'
+                      ? 'bg-[var(--md-secondary-container)] text-[var(--md-primary)]'
+                      : 'text-[var(--md-on-surface-variant)] hover:bg-[var(--md-surface-container-low)]'
+                  }`}
+                >
+                  <ClipboardCheck className="h-3.5 w-3.5" />
+                  {isId ? 'Audit Paritas 166 Fitur' : '166-Feature Parity Audit'}
+                </button>
+              </div>
+
+              {explorerTab === 'parity' ? (
+                <FeatureParityView
+                  language={state.language}
+                  onLog={(level, msg) => appendLocalLog(level, msg)}
+                />
+              ) : (
+                <PluginsView
+                  language={state.language}
+                  config={state.config}
+                  enabledPlugins={state.enabledPlugins}
+                  stickerBinds={state.stickerBinds}
+                  onTogglePlugin={(pluginId) => {
+                    setState((prev) => {
+                      const nextVal = !(prev.enabledPlugins[pluginId] ?? true);
+                      if (selectedAccount) {
+                        void vortexApi.setPluginEnabled(selectedAccount.id, pluginId, nextVal).catch(() => undefined);
+                      }
+                      return {
+                        ...prev,
+                        enabledPlugins: { ...prev.enabledPlugins, [pluginId]: nextVal },
+                      };
+                    });
+                  }}
+                  onUpdateConfig={updateConfig}
+                  onAddStickerBind={(label, command) => {
+                    const next: StickerCommandBinding = {
+                      id: `sb-${Date.now()}`,
+                      stickerHash: 'pending-upload',
+                      label,
+                      command,
+                      createdAt: new Date().toISOString().slice(0, 10),
+                    };
+                    setState((prev) => ({ ...prev, stickerBinds: [next, ...prev.stickerBinds] }));
+                  }}
+                  onRemoveStickerBind={(id) => {
+                    setState((prev) => ({
+                      ...prev,
+                      stickerBinds: prev.stickerBinds.filter((b) => b.id !== id),
+                    }));
+                  }}
+                />
+              )}
+            </div>
+          )}
+
+          {route === 'groups' && (
+            <GroupManagementView
               language={state.language}
-              onLog={(level, msg) => appendLocalLog(level, msg)}
+              accounts={accounts}
+              selectedAccountId={selectedAccountId}
+              onSelectAccount={setSelectedAccountId}
+            />
+          )}
+
+          {route === 'moderation' && (
+            <ModerationSecurityView
+              language={state.language}
+              accounts={accounts}
+              selectedAccountId={selectedAccountId}
+              onSelectAccount={setSelectedAccountId}
+              onRefresh={refreshBackendState}
+            />
+          )}
+
+          {route === 'scheduler' && (
+            <SchedulerView
+              language={state.language}
+              accounts={accounts}
+              selectedAccountId={selectedAccountId}
+              onSelectAccount={setSelectedAccountId}
+              onRefresh={refreshBackendState}
+            />
+          )}
+
+          {route === 'dependencies' && (
+            <DependencyHealthView
+              language={state.language}
+              report={dependencyReport}
+              onReportChange={setDependencyReport}
             />
           )}
 
@@ -675,44 +887,6 @@ export default function App() {
               enabledPlugins={state.enabledPlugins}
               stickerBinds={state.stickerBinds}
               onLog={(level, msg) => appendLocalLog(level, msg)}
-            />
-          )}
-
-          {route === 'plugins' && (
-            <PluginsView
-              language={state.language}
-              config={state.config}
-              enabledPlugins={state.enabledPlugins}
-              stickerBinds={state.stickerBinds}
-              onTogglePlugin={(pluginId) => {
-                setState((prev) => {
-                  const nextVal = !(prev.enabledPlugins[pluginId] ?? true);
-                  if (selectedAccount) {
-                    void vortexApi.setPluginEnabled(selectedAccount.id, pluginId, nextVal).catch(() => undefined);
-                  }
-                  return {
-                    ...prev,
-                    enabledPlugins: { ...prev.enabledPlugins, [pluginId]: nextVal },
-                  };
-                });
-              }}
-              onUpdateConfig={updateConfig}
-              onAddStickerBind={(label, command) => {
-                const next: StickerCommandBinding = {
-                  id: `sb-${Date.now()}`,
-                  stickerHash: 'pending-upload',
-                  label,
-                  command,
-                  createdAt: new Date().toISOString().slice(0, 10),
-                };
-                setState((prev) => ({ ...prev, stickerBinds: [next, ...prev.stickerBinds] }));
-              }}
-              onRemoveStickerBind={(id) => {
-                setState((prev) => ({
-                  ...prev,
-                  stickerBinds: prev.stickerBinds.filter((b) => b.id !== id),
-                }));
-              }}
             />
           )}
 

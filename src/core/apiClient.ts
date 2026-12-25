@@ -10,7 +10,33 @@ export type ConnectionState =
   | 'RECONNECTING'
   | 'DISCONNECTED'
   | 'LOGGED_OUT'
+  | 'AUTH_INVALID'
+  | 'RECOVERY_REQUIRED'
   | 'CRASH_LOCKED';
+
+export type DisconnectCategory =
+  | 'logged_out'
+  | 'auth_invalid'
+  | 'connection_replaced'
+  | 'restart_required'
+  | 'transient'
+  | 'unknown';
+
+export type SessionHealth =
+  | 'healthy'
+  | 'unlinked'
+  | 'degraded'
+  | 'auth_invalid'
+  | 'recovery_required';
+
+export interface ReconnectHistoryEventDto {
+  at: number;
+  code: number | null;
+  category: DisconnectCategory;
+  reason: string;
+  action: 'reconnect' | 'restart_immediate' | 'stop_logged_out' | 'stop_auth_invalid' | 'stop_replaced' | 'crash_locked' | 'crash_cooldown_reset';
+  delayMs: number | null;
+}
 
 export interface AccountConfigDto {
   botName: string;
@@ -48,15 +74,23 @@ export interface AccountRuntimeDto {
   label: string;
   phoneNumber: string | null;
   state: ConnectionState;
+  sessionHealth: SessionHealth;
   connectedJid: string | null;
   qrDataUrl: string | null;
   qrRaw: string | null;
   pairingCode: string | null;
   lastError: string | null;
+  lastDisconnectCode: number | null;
+  lastDisconnectReason: string | null;
+  lastDisconnectCategory: DisconnectCategory | null;
   reconnectAttempts: number;
+  totalReconnects: number;
+  nextReconnectAt: number | null;
   crashLoopLocked: boolean;
+  crashCooldownUntil: number | null;
   startedAt: number | null;
   connectedAt: number | null;
+  lastConnectedAt: number | null;
   uptimeSeconds: number;
   messagesReceived: number;
   messagesSent: number;
@@ -65,6 +99,87 @@ export interface AccountRuntimeDto {
   readReceiptPolicy: ReadReceiptPolicy;
   hasAuthState: boolean;
   hasCustomGeminiKey: boolean;
+  browserIdentity: 'desktop-pairing' | 'android-viewonce';
+  viewOnceCacheCount: number;
+  msgCacheCount: number;
+  reconnectHistory: ReconnectHistoryEventDto[];
+}
+
+export interface DependencyCheckItemDto {
+  id: string;
+  name: string;
+  category: 'runtime' | 'media' | 'downloader' | 'library' | 'ai';
+  required: boolean;
+  status: 'ok' | 'missing' | 'optional_missing' | 'error';
+  path: string | null;
+  version: string | null;
+  executable: boolean | null;
+  notes: string;
+  setupHint: string;
+}
+
+export interface PlatformCompatibilityRowDto {
+  target: string;
+  arch: string;
+  verificationStatus: 'VERIFIED' | 'DOCUMENTED_UNVERIFIED';
+  notes: string;
+  setupCommands: string;
+}
+
+export interface DependencyHealthReportDto {
+  checkedAt: string;
+  host: {
+    platform: string;
+    arch: string;
+    release: string;
+    nodeVersion: string;
+    totalMemoryMb: number;
+    freeMemoryMb: number;
+    cpuCount: number;
+  };
+  summary: {
+    total: number;
+    ok: number;
+    missingRequired: number;
+    missingOptional: number;
+    errors: number;
+    overallHealthy: boolean;
+  };
+  items: DependencyCheckItemDto[];
+  platformMatrix: PlatformCompatibilityRowDto[];
+}
+
+export interface ReminderDto {
+  id: string;
+  accountId: string;
+  chatId: string;
+  senderJid: string;
+  message: string;
+  dueAt: number;
+  createdAt: number;
+  sent: boolean;
+}
+
+export interface GroupPolicyDto {
+  accountId: string;
+  groupJid: string;
+  antilink: boolean;
+  antispam: boolean;
+  antitoxic: boolean;
+  antifakePrefixes: string[];
+  pdm: boolean;
+  updatedAt: number;
+}
+
+export interface ConnectionTestResultDto {
+  ok: boolean;
+  state: ConnectionState;
+  sessionHealth: SessionHealth;
+  hasAuthState: boolean;
+  liveWhatsAppConnected: boolean;
+  latencyMs: number;
+  detail: string;
+  cacheStats: { viewOnceCount: number; msgCacheCount: number };
 }
 
 export interface AccountWithRuntimeDto {
@@ -348,6 +463,9 @@ export const vortexApi = {
       workflowPresent: boolean;
     }>('/api/system/status'),
 
+  dependencyHealth: (refresh = false) =>
+    requestJson<DependencyHealthReportDto>(`/api/system/dependencies${refresh ? '?refresh=1' : ''}`),
+
   listAccounts: () =>
     requestJson<{ capacity: SystemCapacityDto; accounts: AccountWithRuntimeDto[] }>('/api/accounts'),
 
@@ -387,6 +505,17 @@ export const vortexApi = {
       method: 'POST',
     }),
 
+  reconnectAccount: (accountId: string, force = false) =>
+    requestJson<{ runtime: AccountRuntimeDto }>(`/api/accounts/${encodeURIComponent(accountId)}/reconnect`, {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    }),
+
+  testConnection: (accountId: string) =>
+    requestJson<ConnectionTestResultDto>(`/api/accounts/${encodeURIComponent(accountId)}/test-connection`, {
+      method: 'POST',
+    }),
+
   logoutAccount: (accountId: string) =>
     requestJson<{ runtime: AccountRuntimeDto }>(`/api/accounts/${encodeURIComponent(accountId)}/logout`, {
       method: 'POST',
@@ -423,6 +552,34 @@ export const vortexApi = {
     requestJson<{ ok: boolean }>(
       `/api/accounts/${encodeURIComponent(accountId)}/plugins/${encodeURIComponent(pluginId)}`,
       { method: 'PUT', body: JSON.stringify({ enabled }) }
+    ),
+
+  listReminders: (accountId: string) =>
+    requestJson<{ reminders: ReminderDto[] }>(`/api/accounts/${encodeURIComponent(accountId)}/reminders`),
+
+  createReminder: (accountId: string, payload: { chatId: string; message: string; dueAt: number }) =>
+    requestJson<{ reminder: ReminderDto }>(`/api/accounts/${encodeURIComponent(accountId)}/reminders`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteReminder: (accountId: string, reminderId: string) =>
+    requestJson<{ ok: boolean }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/reminders/${encodeURIComponent(reminderId)}`,
+      { method: 'DELETE' }
+    ),
+
+  listGroupPolicies: (accountId: string) =>
+    requestJson<{ policies: GroupPolicyDto[] }>(`/api/accounts/${encodeURIComponent(accountId)}/group-policies`),
+
+  updateGroupPolicy: (
+    accountId: string,
+    groupJid: string,
+    patch: Partial<Pick<GroupPolicyDto, 'antilink' | 'antispam' | 'antitoxic' | 'antifakePrefixes' | 'pdm'>>
+  ) =>
+    requestJson<{ policy: GroupPolicyDto }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/group-policies/${encodeURIComponent(groupJid)}`,
+      { method: 'PUT', body: JSON.stringify(patch) }
     ),
 
   listChats: (

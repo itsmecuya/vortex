@@ -21,8 +21,11 @@ import type {
   AccountRuntimeSnapshot,
   ConnectionState,
   ConversationSummary,
+  DisconnectCategory,
   MessageKind,
   QuotedRef,
+  ReconnectHistoryEvent,
+  SessionHealth,
   StoredMessage,
 } from './types.ts';
 import { VortexDatabase } from './database.ts';
@@ -43,11 +46,85 @@ import { installSoundStickerSupport, sendSoundSticker as sendSoundStickerRelay }
 // Install Baileys protobuf encode/decode support for field-134 sound stickers once before any socket is created.
 installSoundStickerSupport(proto as never, { warn: () => undefined });
 
-const MAX_RECONNECT_ATTEMPTS = 8;
-const BASE_RECONNECT_DELAY_MS = 2_500;
+const BASE_RECONNECT_DELAY_MS = 2_000;
 const MAX_RECONNECT_DELAY_MS = 60_000;
 const CRASH_WINDOW_MS = 45_000;
 const CRASH_THRESHOLD = 5;
+const CRASH_COOLDOWN_MS = 120_000;
+const MAX_RECONNECT_HISTORY = 20;
+
+export function classifyDisconnectReason(
+  statusCode: number | undefined,
+  message?: string
+): { category: DisconnectCategory; label: string } {
+  const msg = (message || '').toLowerCase();
+
+  if (statusCode === DisconnectReason.loggedOut) {
+    return { category: 'logged_out', label: 'Session logged out from WhatsApp. Pair again to reconnect.' };
+  }
+  if (
+    statusCode === DisconnectReason.badSession ||
+    statusCode === DisconnectReason.forbidden ||
+    statusCode === DisconnectReason.multideviceMismatch
+  ) {
+    return {
+      category: 'auth_invalid',
+      label: `Authentication/session invalid (${statusCode}). Clear session or re-pair device.`,
+    };
+  }
+  if (statusCode === DisconnectReason.connectionReplaced) {
+    return {
+      category: 'connection_replaced',
+      label: 'Connection replaced by another active session for this account.',
+    };
+  }
+  if (statusCode === DisconnectReason.restartRequired) {
+    return {
+      category: 'restart_required',
+      label: 'WhatsApp requested a clean socket restart.',
+    };
+  }
+  if (
+    statusCode === DisconnectReason.connectionClosed ||
+    statusCode === DisconnectReason.connectionLost ||
+    statusCode === DisconnectReason.timedOut ||
+    statusCode === DisconnectReason.unavailableService ||
+    statusCode === 428 ||
+    statusCode === 503 ||
+    statusCode === 504 ||
+    msg.includes('timeout') ||
+    msg.includes('network') ||
+    msg.includes('econnreset') ||
+    msg.includes('enotfound') ||
+    msg.includes('socket') ||
+    msg.includes('closed')
+  ) {
+    return {
+      category: 'transient',
+      label: `Transient disconnect (${statusCode ?? 'network'}). Will retry automatically.`,
+    };
+  }
+  return {
+    category: 'unknown',
+    label: `Connection closed (${statusCode ?? 'unknown'}). Will retry with backoff.`,
+  };
+}
+
+/**
+ * Exponential backoff with ±25% jitter and cap.
+ * Never stops retrying for transient failures — avoids rigid retry exhaustion.
+ */
+export function computeReconnectDelayMs(
+  attempt: number,
+  baseMs = BASE_RECONNECT_DELAY_MS,
+  maxMs = MAX_RECONNECT_DELAY_MS,
+  randomFn: () => number = Math.random
+): number {
+  const safeAttempt = Math.max(0, Math.min(attempt, 20));
+  const raw = Math.min(maxMs, baseMs * Math.pow(2, safeAttempt));
+  const jitterFactor = 0.75 + Math.max(0, Math.min(1, randomFn())) * 0.5;
+  return Math.max(500, Math.min(maxMs, Math.round(raw * jitterFactor)));
+}
 
 function extFromMime(mimeType: string, fallback = 'bin'): string {
   const lower = mimeType.toLowerCase();
@@ -407,13 +484,25 @@ export class WhatsAppAccountRuntime {
   private qrRaw: string | null = null;
   private pairingCode: string | null = null;
   private lastError: string | null = null;
+  private lastDisconnectCode: number | null = null;
+  private lastDisconnectReason: string | null = null;
+  private lastDisconnectCategory: DisconnectCategory | null = null;
   private reconnectAttempts = 0;
+  private totalReconnects = 0;
+  private nextReconnectAt: number | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private crashRecoveryTimer: NodeJS.Timeout | null = null;
+  private pairingRestartTimer: NodeJS.Timeout | null = null;
   private crashTimestamps: number[] = [];
   private crashLoopLocked = false;
+  private crashCooldownUntil: number | null = null;
+  private reconnectHistory: ReconnectHistoryEvent[] = [];
   private stopping = false;
   private startedAt: number | null = null;
   private connectedAt: number | null = null;
+  private lastConnectedAt: number | null = null;
+  private startInFlight: Promise<void> | null = null;
+  private socketGeneration = 0;
 
   private messagesReceived = 0;
   private messagesSent = 0;
@@ -494,46 +583,106 @@ export class WhatsAppAccountRuntime {
     this.emitSnapshot();
   }
 
+  private computeSessionHealth(hasAuthState: boolean): SessionHealth {
+    if (this.state === 'CONNECTED') return 'healthy';
+    if (this.state === 'AUTH_INVALID') return 'auth_invalid';
+    if (this.state === 'RECOVERY_REQUIRED' || this.state === 'CRASH_LOCKED') return 'recovery_required';
+    if (this.state === 'LOGGED_OUT' || !hasAuthState) return 'unlinked';
+    if (this.state === 'RECONNECTING' || this.state === 'DISCONNECTED') return 'degraded';
+    return hasAuthState ? 'healthy' : 'unlinked';
+  }
+
+  private pushReconnectEvent(ev: ReconnectHistoryEvent): void {
+    this.reconnectHistory.unshift(ev);
+    if (this.reconnectHistory.length > MAX_RECONNECT_HISTORY) {
+      this.reconnectHistory.length = MAX_RECONNECT_HISTORY;
+    }
+  }
+
   getSnapshot(): AccountRuntimeSnapshot {
     const account = this.getAccount();
+    const hasAuthState = account?.hasAuthState ?? false;
     const uptimeSeconds = this.connectedAt ? Math.max(0, Math.floor((Date.now() - this.connectedAt) / 1000)) : 0;
     return {
       accountId: this.accountId,
       label: account?.label ?? this.accountId,
       phoneNumber: account?.phoneNumber ?? null,
       state: this.state,
+      sessionHealth: this.computeSessionHealth(hasAuthState),
       connectedJid: this.connectedJid,
       qrDataUrl: this.qrDataUrl,
       qrRaw: this.qrRaw,
       pairingCode: this.pairingCode,
       lastError: this.lastError,
+      lastDisconnectCode: this.lastDisconnectCode,
+      lastDisconnectReason: this.lastDisconnectReason,
+      lastDisconnectCategory: this.lastDisconnectCategory,
       reconnectAttempts: this.reconnectAttempts,
+      totalReconnects: this.totalReconnects,
+      nextReconnectAt: this.nextReconnectAt,
       crashLoopLocked: this.crashLoopLocked,
+      crashCooldownUntil: this.crashCooldownUntil,
       startedAt: this.startedAt,
       connectedAt: this.connectedAt,
+      lastConnectedAt: this.lastConnectedAt,
       uptimeSeconds,
       messagesReceived: this.messagesReceived,
       messagesSent: this.messagesSent,
       commandsExecuted: this.commandsExecuted,
       receiptsSent: this.receiptsSent,
       readReceiptPolicy: account?.config.readReceiptPolicy ?? 'never',
-      hasAuthState: account?.hasAuthState ?? false,
+      hasAuthState,
       hasCustomGeminiKey: account?.hasCustomGeminiKey ?? false,
+      browserIdentity: this.currentBrowserIsDesktop ? 'desktop-pairing' : 'android-viewonce',
+      viewOnceCacheCount: this.voCache.size(),
+      msgCacheCount: this.msgCache.size(),
+      reconnectHistory: this.reconnectHistory.slice(0, MAX_RECONNECT_HISTORY),
     };
   }
 
-  private checkCrashLoop(): boolean {
+  private checkCrashLoop(statusCode?: number | null, category: DisconnectCategory = 'unknown', reason = 'Rapid disconnect'): boolean {
     const now = Date.now();
     this.crashTimestamps = this.crashTimestamps.filter((t) => now - t < CRASH_WINDOW_MS);
     this.crashTimestamps.push(now);
     if (this.crashTimestamps.length >= CRASH_THRESHOLD) {
       this.crashLoopLocked = true;
-      this.setState('CRASH_LOCKED', 'Crash-loop guard tripped after repeated rapid disconnects.');
+      this.crashCooldownUntil = now + CRASH_COOLDOWN_MS;
+      this.nextReconnectAt = this.crashCooldownUntil;
+      this.pushReconnectEvent({
+        at: now,
+        code: statusCode ?? null,
+        category,
+        reason: sanitizeErrorMessage(reason),
+        action: 'crash_locked',
+        delayMs: CRASH_COOLDOWN_MS,
+      });
+      this.setState(
+        'CRASH_LOCKED',
+        `Crash-loop guard paused reconnects for ${Math.round(CRASH_COOLDOWN_MS / 1000)}s after ${CRASH_THRESHOLD} rapid disconnects.`
+      );
       this.logger.warn(
         'WhatsAppRuntime',
-        'Crash-loop guard activated. Manual restart required.',
+        `Crash-loop guard activated; auto-recovery cooldown scheduled in ${Math.round(CRASH_COOLDOWN_MS / 1000)}s.`,
         this.accountId
       );
+      this.clearCrashRecoveryTimer();
+      this.crashRecoveryTimer = setTimeout(() => {
+        if (this.stopping || !this.crashLoopLocked) return;
+        this.crashLoopLocked = false;
+        this.crashCooldownUntil = null;
+        this.crashTimestamps = [];
+        this.pushReconnectEvent({
+          at: Date.now(),
+          code: null,
+          category: 'transient',
+          reason: 'Crash-loop cooldown elapsed',
+          action: 'crash_cooldown_reset',
+          delayMs: null,
+        });
+        this.logger.wa('WhatsAppRuntime', 'Crash-loop cooldown elapsed; attempting clean recovery.', this.accountId);
+        void this.start();
+      }, CRASH_COOLDOWN_MS);
+      this.crashRecoveryTimer.unref?.();
       return true;
     }
     return false;
@@ -544,138 +693,247 @@ export class WhatsAppAccountRuntime {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this.nextReconnectAt = null;
   }
 
-  async start(opts?: { resetCrashLock?: boolean }): Promise<void> {
-    if (opts?.resetCrashLock) {
-      this.crashLoopLocked = false;
-      this.crashTimestamps = [];
-      this.reconnectAttempts = 0;
+  private clearCrashRecoveryTimer(): void {
+    if (this.crashRecoveryTimer) {
+      clearTimeout(this.crashRecoveryTimer);
+      this.crashRecoveryTimer = null;
     }
-    if (this.crashLoopLocked) {
-      this.logger.warn('WhatsAppRuntime', 'Account is crash-locked; pass reset to restart.', this.accountId);
-      return;
-    }
-    if (this.sock) {
-      return;
-    }
+  }
 
-    this.stopping = false;
+  private clearPairingRestartTimer(): void {
+    if (this.pairingRestartTimer) {
+      clearTimeout(this.pairingRestartTimer);
+      this.pairingRestartTimer = null;
+    }
+  }
+
+  private clearAllTimers(): void {
     this.clearReconnectTimer();
-    this.startedAt = this.startedAt ?? Date.now();
-    this.setState('INITIALIZING', null);
+    this.clearCrashRecoveryTimer();
+    this.clearPairingRestartTimer();
+  }
 
+  private cleanupSocket(sock: WASocket | null, logout = false): void {
+    if (!sock) return;
     try {
-      const authDir = this.getAuthDir();
-      const { state, saveCreds } = await useMultiFileAuthState(authDir);
-      let version: [number, number, number] | undefined;
-      try {
-        const fetched = await fetchLatestBaileysVersion();
-        version = fetched.version;
-      } catch {
-        this.logger.warn(
-          'WhatsAppRuntime',
-          'Could not fetch latest WhatsApp Web version; using bundled Baileys default.',
-          this.accountId
-        );
-      }
-
-      // Match upstream browser identity behavior:
-      // - Default ['Chrome', 'Android', ''] so WhatsApp delivers view-once payloads.
-      // - Pairing-code registration requires a desktop identity; once linked ('open'),
-      //   the runtime automatically restarts once with the Android identity.
-      this.currentBrowserIsDesktop = this.forceDesktopForPairing && !state.creds.registered;
-      const browserTuple: [string, string, string] = this.currentBrowserIsDesktop
-        ? Browsers.ubuntu('Chrome')
-        : ['Chrome', 'Android', ''];
-
-      const sock = makeWASocket({
-        version,
-        auth: state,
-        logger: this.silentLogger as never,
-        printQRInTerminal: false,
-        browser: browserTuple,
-        syncFullHistory: false,
-        markOnlineOnConnect: false,
-        getMessage: async (key) => {
-          const cached = this.msgCache.get(key.remoteJid, key.id) ?? this.msgCache.find(key.id);
-          return cached?.message ?? undefined;
-        },
-        cachedGroupMetadata: async (jid) => {
-          const hit = this.groupMetaCache.get(jid);
-          if (hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.meta;
-          return undefined;
-        },
-      });
-
-      this.sock = sock;
-
-      sock.ev.on('groups.update', (list) => {
-        for (const g of list) {
-          if (g.id) this.groupMetaCache.delete(g.id);
+      const evAny = sock.ev as unknown as {
+        removeAllListeners?: (event: string) => void;
+      };
+      if (typeof evAny?.removeAllListeners === 'function') {
+        for (const evName of [
+          'groups.update',
+          'group-participants.update',
+          'creds.update',
+          'connection.update',
+          'messages.upsert',
+          'messages.update',
+          'call',
+        ]) {
+          evAny.removeAllListeners(evName);
         }
-      });
-
-      sock.ev.on('group-participants.update', (ev) => {
-        if (ev.id) this.groupMetaCache.delete(ev.id);
-      });
-
-      sock.ev.on('creds.update', async () => {
-        try {
-          await saveCreds();
-          this.emitSnapshot();
-        } catch (err) {
-          this.logger.error('WhatsAppRuntime', `Failed saving credentials: ${sanitizeErrorMessage(err)}`, this.accountId);
-        }
-      });
-
-      sock.ev.on('connection.update', (update) => {
-        void this.handleConnectionUpdate(update);
-      });
-
-      sock.ev.on('messages.upsert', (payload) => {
-        void this.handleMessagesUpsert(payload);
-      });
-
-      sock.ev.on('messages.update', (updates) => {
-        void this.handleMessagesUpdate(updates);
-      });
-
-      sock.ev.on('call', (calls) => {
-        void this.handleIncomingCalls(calls);
-      });
-
-      this.logger.wa(
-        'WhatsAppRuntime',
-        `Baileys socket initialized (identity: ${this.currentBrowserIsDesktop ? 'desktop-pairing' : 'android-viewonce'}).`,
-        this.accountId
-      );
-    } catch (err) {
-      const msg = sanitizeErrorMessage(err);
-      this.logger.error('WhatsAppRuntime', `Failed to start Baileys socket: ${msg}`, this.accountId);
-      this.sock = null;
-      if (!this.checkCrashLoop()) {
-        this.setState('DISCONNECTED', msg);
       }
+    } catch {
+      // ignore listener teardown errors
     }
-  }
-
-  async stop(): Promise<void> {
-    this.stopping = true;
-    this.clearReconnectTimer();
-    const sock = this.sock;
-    this.sock = null;
-    this.qrDataUrl = null;
-    this.qrRaw = null;
-    this.pairingCode = null;
-    this.connectedAt = null;
-    if (sock) {
+    if (!logout) {
       try {
         sock.end(undefined);
       } catch {
         // ignore socket close errors
       }
     }
+  }
+
+  /**
+   * Exposed for automated connection state machine / failure recovery tests only.
+   */
+  async handleConnectionUpdateForTesting(update: {
+    connection?: string;
+    lastDisconnect?: { error?: { output?: { statusCode?: number }; message?: string } };
+    qr?: string;
+  }): Promise<void> {
+    await this.handleConnectionUpdate(update, this.sock);
+  }
+
+  async start(opts?: { resetCrashLock?: boolean }): Promise<void> {
+    if (opts?.resetCrashLock) {
+      this.crashLoopLocked = false;
+      this.crashCooldownUntil = null;
+      this.crashTimestamps = [];
+      this.reconnectAttempts = 0;
+      this.clearCrashRecoveryTimer();
+    }
+    if (this.crashLoopLocked) {
+      this.logger.warn('WhatsAppRuntime', 'Account is crash-locked; wait for cooldown or pass reset.', this.accountId);
+      return;
+    }
+    if (this.sock) {
+      return;
+    }
+    // Prevent duplicate concurrent socket creation during async auth/version fetch
+    if (this.startInFlight) {
+      return this.startInFlight;
+    }
+
+    const gen = ++this.socketGeneration;
+    this.stopping = false;
+    this.clearReconnectTimer();
+    this.startedAt = this.startedAt ?? Date.now();
+    this.setState('INITIALIZING', null);
+
+    const run = async (): Promise<void> => {
+      try {
+        const authDir = this.getAuthDir();
+        const { state, saveCreds } = await useMultiFileAuthState(authDir);
+        if (this.stopping || gen !== this.socketGeneration) return;
+
+        let version: [number, number, number] | undefined;
+        try {
+          const fetched = await fetchLatestBaileysVersion();
+          version = fetched.version;
+        } catch {
+          this.logger.warn(
+            'WhatsAppRuntime',
+            'Could not fetch latest WhatsApp Web version; using bundled Baileys default.',
+            this.accountId
+          );
+        }
+        if (this.stopping || gen !== this.socketGeneration) return;
+
+        // Match upstream browser identity behavior:
+        // - Default ['Chrome', 'Android', ''] so WhatsApp delivers view-once payloads.
+        // - Pairing-code registration requires a desktop identity; once linked ('open'),
+        //   the runtime automatically restarts once with the Android identity.
+        this.currentBrowserIsDesktop = this.forceDesktopForPairing && !state.creds.registered;
+        const browserTuple: [string, string, string] = this.currentBrowserIsDesktop
+          ? Browsers.ubuntu('Chrome')
+          : ['Chrome', 'Android', ''];
+
+        const sock = makeWASocket({
+          version,
+          auth: state,
+          logger: this.silentLogger as never,
+          printQRInTerminal: false,
+          browser: browserTuple,
+          syncFullHistory: false,
+          markOnlineOnConnect: false,
+          getMessage: async (key) => {
+            const cached = this.msgCache.get(key.remoteJid, key.id) ?? this.msgCache.find(key.id);
+            return cached?.message ?? undefined;
+          },
+          cachedGroupMetadata: async (jid) => {
+            const hit = this.groupMetaCache.get(jid);
+            if (hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.meta;
+            return undefined;
+          },
+        });
+
+        // Double-check generation after synchronous socket creation
+        if (this.stopping || gen !== this.socketGeneration) {
+          this.cleanupSocket(sock);
+          return;
+        }
+
+        this.sock = sock;
+
+        sock.ev.on('groups.update', (list) => {
+          if (this.sock !== sock) return;
+          for (const g of list) {
+            if (g.id) this.groupMetaCache.delete(g.id);
+          }
+        });
+
+        sock.ev.on('group-participants.update', (ev) => {
+          if (this.sock !== sock) return;
+          if (ev.id) this.groupMetaCache.delete(ev.id);
+        });
+
+        sock.ev.on('creds.update', async () => {
+          if (this.sock !== sock) return;
+          try {
+            await saveCreds();
+            this.emitSnapshot();
+          } catch (err) {
+            this.logger.error('WhatsAppRuntime', `Failed saving credentials: ${sanitizeErrorMessage(err)}`, this.accountId);
+          }
+        });
+
+        sock.ev.on('connection.update', (update) => {
+          if (this.sock !== sock) return;
+          void this.handleConnectionUpdate(update, sock);
+        });
+
+        sock.ev.on('messages.upsert', (payload) => {
+          if (this.sock !== sock) return;
+          void this.handleMessagesUpsert(payload);
+        });
+
+        sock.ev.on('messages.update', (updates) => {
+          if (this.sock !== sock) return;
+          void this.handleMessagesUpdate(updates);
+        });
+
+        sock.ev.on('call', (calls) => {
+          if (this.sock !== sock) return;
+          void this.handleIncomingCalls(calls);
+        });
+
+        this.logger.wa(
+          'WhatsAppRuntime',
+          `Baileys socket initialized (identity: ${this.currentBrowserIsDesktop ? 'desktop-pairing' : 'android-viewonce'}).`,
+          this.accountId
+        );
+      } catch (err) {
+        const msg = sanitizeErrorMessage(err);
+        this.logger.error('WhatsAppRuntime', `Failed to start Baileys socket: ${msg}`, this.accountId);
+        this.sock = null;
+        if (this.stopping || gen !== this.socketGeneration) return;
+        if (!this.checkCrashLoop(null, 'transient', msg)) {
+          const delay = computeReconnectDelayMs(this.reconnectAttempts);
+          this.reconnectAttempts += 1;
+          this.totalReconnects += 1;
+          this.nextReconnectAt = Date.now() + delay;
+          this.pushReconnectEvent({
+            at: Date.now(),
+            code: null,
+            category: 'transient',
+            reason: msg,
+            action: 'reconnect',
+            delayMs: delay,
+          });
+          this.setState('RECONNECTING', `Init failed: ${msg}. Retrying in ${Math.round(delay / 1000)}s...`);
+          this.clearReconnectTimer();
+          this.reconnectTimer = setTimeout(() => {
+            void this.start();
+          }, delay);
+          this.reconnectTimer.unref?.();
+        }
+      } finally {
+        if (gen === this.socketGeneration || this.startInFlight === runPromise) {
+          this.startInFlight = null;
+        }
+      }
+    };
+
+    const runPromise = run();
+    this.startInFlight = runPromise;
+    return runPromise;
+  }
+
+  async stop(): Promise<void> {
+    this.stopping = true;
+    this.socketGeneration += 1;
+    this.clearAllTimers();
+    const sock = this.sock;
+    this.sock = null;
+    this.qrDataUrl = null;
+    this.qrRaw = null;
+    this.pairingCode = null;
+    this.connectedAt = null;
+    this.cleanupSocket(sock);
     this.msgCache.flush();
     this.setState('STOPPED', null);
     this.logger.wa('WhatsAppRuntime', 'Account runtime stopped.', this.accountId);
@@ -686,20 +944,93 @@ export class WhatsAppAccountRuntime {
     await this.start({ resetCrashLock: true });
   }
 
+  async reconnect(force = false): Promise<void> {
+    if ((this.state === 'LOGGED_OUT' || this.state === 'AUTH_INVALID') && !force) {
+      throw new Error(`Account is in ${this.state} state. Re-pair device or pass force=true.`);
+    }
+    this.clearAllTimers();
+    this.crashLoopLocked = false;
+    this.crashCooldownUntil = null;
+    this.crashTimestamps = [];
+    this.reconnectAttempts = 0;
+    const oldSock = this.sock;
+    this.sock = null;
+    this.socketGeneration += 1;
+    this.cleanupSocket(oldSock);
+    await this.start({ resetCrashLock: true });
+  }
+
+  async testConnection(): Promise<{
+    ok: boolean;
+    state: ConnectionState;
+    sessionHealth: SessionHealth;
+    hasAuthState: boolean;
+    liveWhatsAppConnected: boolean;
+    latencyMs: number;
+    detail: string;
+    cacheStats: { viewOnceCount: number; msgCacheCount: number };
+  }> {
+    const started = Date.now();
+    const account = this.getAccount();
+    const hasAuthState = account?.hasAuthState ?? false;
+    const cacheStats = {
+      viewOnceCount: this.voCache.size(),
+      msgCacheCount: this.msgCache.size(),
+    };
+    const live = this.state === 'CONNECTED' && Boolean(this.sock);
+    if (live && this.sock?.sendPresenceUpdate) {
+      try {
+        await this.sock.sendPresenceUpdate('unavailable');
+        return {
+          ok: true,
+          state: this.state,
+          sessionHealth: 'healthy',
+          hasAuthState,
+          liveWhatsAppConnected: true,
+          latencyMs: Date.now() - started,
+          detail: `Connected to WhatsApp as ${this.connectedJid ?? 'linked device'}.`,
+          cacheStats,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          state: this.state,
+          sessionHealth: 'degraded',
+          hasAuthState,
+          liveWhatsAppConnected: false,
+          latencyMs: Date.now() - started,
+          detail: `Socket check failed: ${sanitizeErrorMessage(err)}`,
+          cacheStats,
+        };
+      }
+    }
+    return {
+      ok: false,
+      state: this.state,
+      sessionHealth: this.computeSessionHealth(hasAuthState),
+      hasAuthState,
+      liveWhatsAppConnected: false,
+      latencyMs: Date.now() - started,
+      detail: hasAuthState
+        ? `Session credentials exist on disk, but live socket is currently ${this.state}.`
+        : 'No WhatsApp session linked yet. Scan QR or request a pairing code to connect.',
+      cacheStats,
+    };
+  }
+
   async logoutAndClearAuth(): Promise<void> {
     this.stopping = true;
-    this.clearReconnectTimer();
+    this.socketGeneration += 1;
+    this.clearAllTimers();
     const sock = this.sock;
     this.sock = null;
     if (sock) {
       try {
         await sock.logout();
       } catch {
-        try {
-          sock.end(undefined);
-        } catch {
-          // ignore
-        }
+        this.cleanupSocket(sock);
+      } finally {
+        this.cleanupSocket(sock, true);
       }
     }
     const authDir = this.getAuthDir();
@@ -713,6 +1044,9 @@ export class WhatsAppAccountRuntime {
     this.qrDataUrl = null;
     this.qrRaw = null;
     this.pairingCode = null;
+    this.crashLoopLocked = false;
+    this.crashCooldownUntil = null;
+    this.reconnectAttempts = 0;
     this.db.updateAccount(this.accountId, { phoneNumber: null });
     this.setState('LOGGED_OUT', null);
     this.logger.wa('WhatsAppRuntime', 'Logged out and cleared local session credentials.', this.accountId);
@@ -743,11 +1077,16 @@ export class WhatsAppAccountRuntime {
     return formatted;
   }
 
-  private async handleConnectionUpdate(update: {
-    connection?: string;
-    lastDisconnect?: { error?: { output?: { statusCode?: number }; message?: string } };
-    qr?: string;
-  }): Promise<void> {
+  private async handleConnectionUpdate(
+    update: {
+      connection?: string;
+      lastDisconnect?: { error?: { output?: { statusCode?: number }; message?: string } };
+      qr?: string;
+    },
+    sourceSock: WASocket | null
+  ): Promise<void> {
+    if (sourceSock && this.sock !== sourceSock) return;
+
     if (update.qr) {
       try {
         this.qrRaw = update.qr;
@@ -765,13 +1104,18 @@ export class WhatsAppAccountRuntime {
     }
 
     if (update.connection === 'open') {
+      this.clearReconnectTimer();
+      this.clearCrashRecoveryTimer();
       this.reconnectAttempts = 0;
       this.crashTimestamps = [];
       this.crashLoopLocked = false;
+      this.crashCooldownUntil = null;
       this.qrDataUrl = null;
       this.qrRaw = null;
       this.pairingCode = null;
-      this.connectedAt = Date.now();
+      const now = Date.now();
+      this.connectedAt = now;
+      this.lastConnectedAt = now;
       const jid = this.sock?.user?.id ?? null;
       this.connectedJid = jid;
       const phone = jid ? normalizeDigits(jid.split(':')[0].split('@')[0]) : null;
@@ -790,9 +1134,11 @@ export class WhatsAppAccountRuntime {
           'Linked via pairing code — restarting once with Android identity for view-once delivery.',
           this.accountId
         );
-        setTimeout(() => {
+        this.clearPairingRestartTimer();
+        this.pairingRestartTimer = setTimeout(() => {
           void this.restart();
-        }, 3000).unref?.();
+        }, 3000);
+        this.pairingRestartTimer.unref?.();
         return;
       }
 
@@ -805,41 +1151,119 @@ export class WhatsAppAccountRuntime {
     }
 
     if (update.connection === 'close') {
+      const closingSock = this.sock;
       this.sock = null;
+      this.cleanupSocket(closingSock);
       this.connectedAt = null;
       this.qrDataUrl = null;
       this.qrRaw = null;
+
       const statusCode = update.lastDisconnect?.error?.output?.statusCode;
-      const reasonMsg = update.lastDisconnect?.error?.message ?? 'Connection closed';
+      const rawReason = update.lastDisconnect?.error?.message ?? 'Connection closed';
+      const sanitizedReason = sanitizeErrorMessage(rawReason);
+      const { category, label } = classifyDisconnectReason(statusCode, rawReason);
+      const now = Date.now();
+
+      this.lastDisconnectCode = statusCode ?? null;
+      this.lastDisconnectReason = sanitizedReason;
+      this.lastDisconnectCategory = category;
 
       if (this.stopping) {
         this.setState('STOPPED', null);
         return;
       }
 
-      if (statusCode === DisconnectReason.loggedOut) {
+      if (category === 'logged_out') {
         this.connectedJid = null;
-        this.setState('LOGGED_OUT', 'Session logged out from WhatsApp. Pair again to reconnect.');
+        this.clearAllTimers();
+        this.pushReconnectEvent({
+          at: now,
+          code: statusCode ?? null,
+          category,
+          reason: sanitizedReason,
+          action: 'stop_logged_out',
+          delayMs: null,
+        });
+        this.setState('LOGGED_OUT', label);
         this.logger.wa('WhatsAppRuntime', 'WhatsApp session logged out remotely.', this.accountId);
         return;
       }
 
-      if (this.checkCrashLoop()) return;
-
-      if (this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-        this.setState('DISCONNECTED', `Reconnect limit reached: ${sanitizeErrorMessage(reasonMsg)}`);
+      if (category === 'auth_invalid') {
+        this.clearAllTimers();
+        this.pushReconnectEvent({
+          at: now,
+          code: statusCode ?? null,
+          category,
+          reason: sanitizedReason,
+          action: 'stop_auth_invalid',
+          delayMs: null,
+        });
+        this.setState('AUTH_INVALID', label);
+        this.logger.warn('WhatsAppRuntime', label, this.accountId);
         return;
       }
 
-      const delay = Math.min(
-        MAX_RECONNECT_DELAY_MS,
-        BASE_RECONNECT_DELAY_MS * Math.pow(2, this.reconnectAttempts)
-      );
+      if (category === 'connection_replaced') {
+        this.clearAllTimers();
+        this.pushReconnectEvent({
+          at: now,
+          code: statusCode ?? null,
+          category,
+          reason: sanitizedReason,
+          action: 'stop_replaced',
+          delayMs: null,
+        });
+        this.setState('RECOVERY_REQUIRED', label);
+        this.logger.warn('WhatsAppRuntime', label, this.accountId);
+        return;
+      }
+
+      if (category === 'restart_required') {
+        const delay = 1_000;
+        this.nextReconnectAt = now + delay;
+        this.totalReconnects += 1;
+        this.pushReconnectEvent({
+          at: now,
+          code: statusCode ?? null,
+          category,
+          reason: sanitizedReason,
+          action: 'restart_immediate',
+          delayMs: delay,
+        });
+        this.setState('RECONNECTING', label);
+        this.logger.wa('WhatsAppRuntime', 'Restart requested by WhatsApp; reconnecting cleanly in 1s.', this.accountId);
+        this.clearReconnectTimer();
+        this.reconnectTimer = setTimeout(() => {
+          void this.start();
+        }, delay);
+        this.reconnectTimer.unref?.();
+        return;
+      }
+
+      // Transient or unknown disconnect: check crash loop guard (auto-recoverable via cooldown),
+      // otherwise schedule unlimited capped exponential backoff with jitter.
+      if (this.checkCrashLoop(statusCode ?? null, category, sanitizedReason)) return;
+
+      const delay = computeReconnectDelayMs(this.reconnectAttempts);
       this.reconnectAttempts += 1;
-      this.setState('RECONNECTING', `Disconnected (${statusCode ?? 'unknown'}). Reconnecting in ${Math.round(delay / 1000)}s...`);
+      this.totalReconnects += 1;
+      this.nextReconnectAt = now + delay;
+      this.pushReconnectEvent({
+        at: now,
+        code: statusCode ?? null,
+        category,
+        reason: sanitizedReason,
+        action: 'reconnect',
+        delayMs: delay,
+      });
+      this.setState(
+        'RECONNECTING',
+        `Disconnected (${statusCode ?? 'network'}). Auto-reconnecting (attempt #${this.reconnectAttempts}) in ${Math.round(delay / 1000)}s...`
+      );
       this.logger.wa(
         'WhatsAppRuntime',
-        `Connection closed (${statusCode ?? 'unknown'}). Reconnect attempt ${this.reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS} in ${delay}ms.`,
+        `Connection closed (${statusCode ?? 'unknown'}, ${category}). Reconnect attempt #${this.reconnectAttempts} in ${delay}ms.`,
         this.accountId
       );
 
@@ -847,6 +1271,7 @@ export class WhatsAppAccountRuntime {
       this.reconnectTimer = setTimeout(() => {
         void this.start();
       }, delay);
+      this.reconnectTimer.unref?.();
     }
   }
 
@@ -857,7 +1282,7 @@ export class WhatsAppAccountRuntime {
     mimeType: string,
     preferredName: string | null,
     maxMb: number
-  ): Promise<{ localPath: string; fileName: string; sizeBytes: number } | null> {
+  ): Promise<{ localPath: string; fileName: string; sizeBytes: number; buffer: Buffer } | null> {
     if (!this.sock) return null;
     if (!isMediaMessageKind(kind)) {
       return null;
@@ -901,7 +1326,7 @@ export class WhatsAppAccountRuntime {
       const diskName = `${mediaId}.${ext}`;
       const absPath = resolveSafeSubpath(this.getMediaDir(), diskName);
       fs.writeFileSync(absPath, buffer);
-      return { localPath: diskName, fileName: safeName, sizeBytes: buffer.length };
+      return { localPath: diskName, fileName: safeName, sizeBytes: buffer.length, buffer };
     } catch (err) {
       this.logger.warn(
         'WhatsAppRuntime',
@@ -1002,18 +1427,10 @@ export class WhatsAppAccountRuntime {
         const msgId = `msg-${crypto.randomBytes(10).toString('hex')}`;
         let savedMedia: { id: string; kind: MessageKind; mimeType: string; fileName: string; sizeBytes: number; localPath: string | null; available: boolean; createdAt: number } | null = null;
 
-        // Always pre-download incoming view-once media into vocache the moment it arrives (before phone opens it)
-        if (isViewOnce && !fromMe && payload.type === 'notify' && classified.mimeType && classified.kind !== 'STICKER') {
-          void this.preDownloadViewOnce(waMsg, waMessageId, content, classified).catch((err) => {
-            this.logger.warn(
-              'ViewOnceCache',
-              `Pre-download failed for ${waMessageId}: ${sanitizeErrorMessage(err)}`,
-              this.accountId
-            );
-          });
-        }
+        const shouldSaveToInbox = Boolean(classified.mimeType && (!isViewOnce || account.config.autoSaveViewOnce));
+        let preDownloadedViewOnce = false;
 
-        if (classified.mimeType && (!isViewOnce || account.config.autoSaveViewOnce)) {
+        if (shouldSaveToInbox && classified.mimeType) {
           const mediaId = `med-${crypto.randomBytes(8).toString('hex')}`;
           const saved = await this.saveIncomingMedia(
             waMsg,
@@ -1034,7 +1451,59 @@ export class WhatsAppAccountRuntime {
               available: true,
               createdAt: receivedAt,
             };
+            // Reuse the already-downloaded buffer for ViewOnceCache to avoid duplicate CDN downloads & race conditions
+            if (isViewOnce && !fromMe && classified.kind !== 'STICKER') {
+              const voType: 'image' | 'video' | 'audio' | 'document' =
+                classified.kind === 'VIDEO' || classified.kind === 'GIF'
+                  ? 'video'
+                  : classified.kind === 'AUDIO' || classified.kind === 'VOICE_NOTE'
+                    ? 'audio'
+                    : classified.kind === 'DOCUMENT'
+                      ? 'document'
+                      : 'image';
+              const mediaKeyField: 'imageMessage' | 'videoMessage' | 'audioMessage' | 'documentMessage' =
+                voType === 'video'
+                  ? 'videoMessage'
+                  : voType === 'audio'
+                    ? 'audioMessage'
+                    : voType === 'document'
+                      ? 'documentMessage'
+                      : 'imageMessage';
+              const node = content[mediaKeyField] as { ptt?: boolean } | undefined;
+              await this.voCache
+                .save({
+                  id: waMessageId,
+                  type: voType,
+                  kind: classified.kind,
+                  mediaKeyField,
+                  mimeType: classified.mimeType,
+                  caption: classified.caption,
+                  fileName: classified.fileName,
+                  ptt: Boolean(node?.ptt),
+                  buffer: saved.buffer,
+                })
+                .catch(() => undefined);
+              preDownloadedViewOnce = true;
+            }
           }
+        }
+
+        // Pre-download incoming view-once media even when autoSaveViewOnce is off (so `.vv` can recover before phone opens it)
+        if (
+          !preDownloadedViewOnce &&
+          isViewOnce &&
+          !fromMe &&
+          payload.type === 'notify' &&
+          classified.mimeType &&
+          classified.kind !== 'STICKER'
+        ) {
+          void this.preDownloadViewOnce(waMsg, waMessageId, content, classified).catch((err) => {
+            this.logger.warn(
+              'ViewOnceCache',
+              `Pre-download failed for ${waMessageId}: ${sanitizeErrorMessage(err)}`,
+              this.accountId
+            );
+          });
         }
 
         const timestampMs =

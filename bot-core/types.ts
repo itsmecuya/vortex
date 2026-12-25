@@ -10,7 +10,33 @@ export type ConnectionState =
   | 'RECONNECTING'
   | 'DISCONNECTED'
   | 'LOGGED_OUT'
+  | 'AUTH_INVALID'
+  | 'RECOVERY_REQUIRED'
   | 'CRASH_LOCKED';
+
+export type DisconnectCategory =
+  | 'logged_out'
+  | 'auth_invalid'
+  | 'connection_replaced'
+  | 'restart_required'
+  | 'transient'
+  | 'unknown';
+
+export type SessionHealth =
+  | 'healthy'
+  | 'unlinked'
+  | 'degraded'
+  | 'auth_invalid'
+  | 'recovery_required';
+
+export interface ReconnectHistoryEvent {
+  at: number;
+  code: number | null;
+  category: DisconnectCategory;
+  reason: string;
+  action: 'reconnect' | 'restart_immediate' | 'stop_logged_out' | 'stop_auth_invalid' | 'stop_replaced' | 'crash_locked' | 'crash_cooldown_reset';
+  delayMs: number | null;
+}
 
 export type MessageKind =
   | 'TEXT'
@@ -117,15 +143,23 @@ export interface AccountRuntimeSnapshot {
   label: string;
   phoneNumber: string | null;
   state: ConnectionState;
+  sessionHealth: SessionHealth;
   connectedJid: string | null;
   qrDataUrl: string | null;
   qrRaw: string | null;
   pairingCode: string | null;
   lastError: string | null;
+  lastDisconnectCode: number | null;
+  lastDisconnectReason: string | null;
+  lastDisconnectCategory: DisconnectCategory | null;
   reconnectAttempts: number;
+  totalReconnects: number;
+  nextReconnectAt: number | null;
   crashLoopLocked: boolean;
+  crashCooldownUntil: number | null;
   startedAt: number | null;
   connectedAt: number | null;
+  lastConnectedAt: number | null;
   uptimeSeconds: number;
   messagesReceived: number;
   messagesSent: number;
@@ -134,6 +168,10 @@ export interface AccountRuntimeSnapshot {
   readReceiptPolicy: ReadReceiptPolicy;
   hasAuthState: boolean;
   hasCustomGeminiKey: boolean;
+  browserIdentity: 'desktop-pairing' | 'android-viewonce';
+  viewOnceCacheCount: number;
+  msgCacheCount: number;
+  reconnectHistory: ReconnectHistoryEvent[];
 }
 
 export interface QuotedRef {

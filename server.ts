@@ -179,6 +179,16 @@ async function createApp() {
     });
   });
 
+  api.get('/system/dependencies', async (req: Request, res: Response) => {
+    try {
+      const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const report = await manager.getDependencyHealth(refresh);
+      res.json(report);
+    } catch (err) {
+      res.status(500).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
   // --- 166-Feature Parity Inventory & Real Preview Command Runner ---
 
   api.get('/parity/inventory', (_req: Request, res: Response) => {
@@ -675,6 +685,27 @@ async function createApp() {
     }
   });
 
+  api.post('/accounts/:id/reconnect', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const force = Boolean((req.body as { force?: boolean } | undefined)?.force);
+      const runtime = await manager.reconnectAccount(accountId, force);
+      res.json({ runtime });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/test-connection', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const result = await manager.testAccountConnection(accountId);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
   api.post('/accounts/:id/logout', async (req: Request, res: Response) => {
     try {
       const accountId = sanitizeAccountId(String(req.params.id));
@@ -814,6 +845,110 @@ async function createApp() {
       const accountId = sanitizeAccountId(String(req.params.id));
       const ok = manager.db.deleteStickerBinding(accountId, String(req.params.bindId));
       res.json({ ok });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  // --- Reminders & Scheduler ---
+
+  api.get('/accounts/:id/reminders', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      res.json({ reminders: manager.db.listPendingReminders(accountId) });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/reminders', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const schema = z.object({
+        chatId: z.string().trim().min(5).max(80),
+        message: z.string().trim().min(1).max(1000),
+        dueAt: z.number().int().positive(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid reminder payload.' });
+        return;
+      }
+      const now = Date.now();
+      const reminder = manager.db.addReminder({
+        id: `rem-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+        accountId,
+        chatId: parsed.data.chatId,
+        senderJid: 'dashboard@local',
+        message: parsed.data.message,
+        dueAt: parsed.data.dueAt,
+        createdAt: now,
+      });
+      res.status(201).json({ reminder });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.delete('/accounts/:id/reminders/:reminderId', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const ok = manager.db.deleteReminder(accountId, String(req.params.reminderId));
+      res.json({ ok });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  // --- Group Policies (SQLite backed) ---
+
+  api.get('/accounts/:id/group-policies', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      res.json({ policies: manager.db.listGroupPolicies(accountId) });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.put('/accounts/:id/group-policies/:groupJid', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const groupJid = decodeURIComponent(String(req.params.groupJid)).trim();
+      if (!groupJid || groupJid.length > 100 || !groupJid.includes('@')) {
+        res.status(400).json({ error: 'Valid group JID is required (e.g. 120363000000@g.us).' });
+        return;
+      }
+      const schema = z.object({
+        antilink: z.boolean().optional(),
+        antispam: z.boolean().optional(),
+        antitoxic: z.boolean().optional(),
+        antifakePrefixes: z.array(z.string().trim().max(8)).max(20).optional(),
+        pdm: z.boolean().optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid group policy payload.' });
+        return;
+      }
+      const policy = manager.db.updateGroupPolicy(accountId, groupJid, parsed.data);
+      res.json({ policy });
     } catch (err) {
       res.status(400).json({ error: sanitizeErrorMessage(err) });
     }

@@ -69,14 +69,20 @@ export type ThemeMode = 'light' | 'dark';
 export type NavRoute =
   | 'dashboard'
   | 'accounts'
-  | 'inbox'
   | 'pairing'
-  | 'parity'
-  | 'ai'
+  | 'connections'
+  | 'inbox'
+  | 'commands'
   | 'plugins'
+  | 'parity'
+  | 'groups'
+  | 'moderation'
   | 'media'
-  | 'android'
+  | 'scheduler'
+  | 'ai'
   | 'logs'
+  | 'dependencies'
+  | 'android'
   | 'settings';
 
 export interface BotRuntimeConfig {
