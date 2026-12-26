@@ -78,7 +78,7 @@ export function SettingsView({
   const [voAutoReaction, setVoAutoReaction] = useState(true);
   const [voAnyEmoji, setVoAnyEmoji] = useState(false);
   const [voAutoReply, setVoAutoReply] = useState(true);
-  const [voDestMode, setVoDestMode] = useState<AccountConfigDto['viewOnceDestinationMode']>('SELF_CHAT');
+  const [voDestMode, setVoDestMode] = useState<AccountConfigDto['viewOnceDestinationMode']>('OWNER_DM');
   const [voCustomJid, setVoCustomJid] = useState('');
   const [voOwnerNumber, setVoOwnerNumber] = useState('');
   const [voSaveEmojis, setVoSaveEmojis] = useState('💾');
@@ -151,7 +151,7 @@ export function SettingsView({
     setVoAutoReaction(Boolean(c.viewOnceAutoReaction));
     setVoAnyEmoji(Boolean(c.viewOnceReactionAnyEmoji));
     setVoAutoReply(Boolean(c.viewOnceAutoReply));
-    setVoDestMode(c.viewOnceDestinationMode ?? 'SELF_CHAT');
+    setVoDestMode(c.viewOnceDestinationMode ?? c.ownerDestinationMode ?? 'OWNER_DM');
     setVoCustomJid(c.viewOnceCustomJid ?? '');
     setVoOwnerNumber(c.ownerNumber ?? '');
     setVoSaveEmojis((c.saveEmojis ?? ['💾']).join(' '));

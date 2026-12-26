@@ -1074,6 +1074,23 @@ export function parseInstagramMediaHtml(
   requestedIndex: number | null = null
 ): CarouselResolutionResult {
   const low = html.toLowerCase();
+  if (
+    low.includes('checkpoint_required') ||
+    low.includes('captcha') ||
+    low.includes('verify your account') ||
+    low.includes('confirm you are human')
+  ) {
+    return {
+      ok: false,
+      platform: 'instagram',
+      type: 'CAROUSEL',
+      items: [],
+      totalAvailable: 0,
+      requestedIndex,
+      errorCode: 'BOT_VERIFICATION',
+      errorMessage: 'Instagram requested bot/CAPTCHA verification. WA AGENT does not bypass platform protections.',
+    };
+  }
   const isLoginWall =
     low.includes('loginform') ||
     low.includes('please log in to view') ||

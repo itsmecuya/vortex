@@ -652,3 +652,14 @@ test('.dl validation: invalid img_index rejected cleanly and unconfirmed send ne
   assert.ok(badIdx.replies.some((r) => /INDEX_OUT_OF_RANGE/i.test(r)));
   assert.equal(badIdx.sentMedia.length, 0);
 });
+
+test('Instagram parser: checkpoint/CAPTCHA challenges classify as BOT_VERIFICATION', () => {
+  const checkpointRes = parseInstagramMediaHtml('{"message":"checkpoint_required","status":"fail"}');
+  assert.equal(checkpointRes.ok, false);
+  assert.equal(checkpointRes.errorCode, 'BOT_VERIFICATION');
+
+  const captchaRes = parseInstagramMediaHtml('<html><body>Please complete the captcha to continue</body></html>');
+  assert.equal(captchaRes.ok, false);
+  assert.equal(captchaRes.errorCode, 'BOT_VERIFICATION');
+});
+

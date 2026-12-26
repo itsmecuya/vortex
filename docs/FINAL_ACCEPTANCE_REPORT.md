@@ -59,3 +59,44 @@ All previously completed media repair functions were independently verified pres
 1. Owner needs to configure `ownerNumber` (or switch to `SELF_CHAT`/`CUSTOM_JID`) for `s1-3e24d1` so private Owner notifications move from `BLOCKED_CONFIG` to ready.
 2. Live upstream TikTok/Instagram links currently enforce CAPTCHA / login walls against anonymous access (will not be bypassed).
 3. Live WhatsApp E2E delivery tests require explicit Owner approval.
+
+---
+
+## 6. Turn 6 Addendum — Live Operational Readiness & Final Blocker Resolution (2026-12-25)
+
+### Changes Applied in This Turn
+1. **`src/components/OwnerDestinationCard.tsx`:** Added explicit `CONNECTED` / `DISCONNECTED` account status row across all three modes (`OWNER_DM`, `SELF_CHAT`, `CUSTOM_JID`), and changed `handleSave()` notice tone from always-`ok: true` to `ok: res.resolution.status === 'READY'` so saving `SELF_CHAT` while disconnected never renders as a green ready state.
+2. **`src/components/SettingsView.tsx`:** Aligned View Once destination mode fallback default from `'SELF_CHAT'` to `'OWNER_DM'` (reading `viewOnceDestinationMode ?? ownerDestinationMode ?? 'OWNER_DM'`) to match the fail-closed backend default. Persisted account configs were **not** modified.
+3. **`bot-core/mediaPipeline.ts`:** Added `BOT_VERIFICATION` classification for Instagram `checkpoint_required`, `captcha`, `verify your account`, and `confirm you are human` responses inside `parseInstagramMediaHtml()` (zero bypass). Note: private media uses internal code `PRIVATE_VIDEO` consistently across existing tests and handlers to represent private/members-only content.
+4. **`bot-core/plugins/mediaPlugins.ts`:** Short-circuited `igResolved.errorCode === 'BOT_VERIFICATION'` in the Instagram post handler so CAPTCHA challenges report immediately without falling through to `yt-dlp`. `.play` was **not** modified.
+5. **`bot-core/tests/mediaPipelineRepair.test.ts`:** Added regression test for Instagram checkpoint/CAPTCHA → `BOT_VERIFICATION` classification (suite total now **162/162 PASS**).
+
+### Android Readiness Findings (No Build / No GitHub Actions Triggered)
+- **Config & Runtime Architecture Verified:** `applicationId = "wa.agent.cuya"`, `versionCode = 1`, `versionName = "1.0.0"`, `minSdk = 26`, `targetSdk = 36`, `compileSdk = 36`, `allowBackup="false"`, `cleartextTrafficPermitted="false"` (loopback only for `127.0.0.1`/`localhost`), `FOREGROUND_SERVICE_DATA_SYNC`, `onTimeout()` compliance, `START_STICKY`/`START_NOT_STICKY`, `BootReceiver` guarded by persisted `desiredState`, and local bridge routes (`/api/system/runtime-health`, `/api/system/network-state`, `/api/system/stop-all`) present in `server.ts`.
+- **Concrete Packaging Blockers:**
+  1. `android/gradlew`, `android/gradlew.bat`, and `android/gradle/wrapper/gradle-wrapper.jar` are absent in the repository (`build-apk.yml` generates them dynamically via `gradle wrapper`).
+  2. `scripts/fetch-android-binaries.sh` bundles `server.ts` → `server.mjs` with **14 `--external` npm packages** without yet copying runtime `node_modules/` into `assets/bot-runtime/`.
+  3. `android/app/proguard-rules.pro` references stale package `com.vortex.core.**` (harmless while `isMinifyEnabled = false`, should be updated before enabling minification).
+- **Environment Toolchain Missing:** `java`, `javac`, `gradle`, `adb`, `sdkmanager`, `/usr/lib/jvm`, and Android SDK are not installed. Current container user is non-root `appuser` (`uid=1000`, `sudo` absent), so system-wide installation is blocked.
+
+### Fresh Verification Evidence
+- `npm test`: **162/162 PASS**, 0 fail, 0 skipped, 3 suites (`duration_ms = 35478ms`).
+- `tsc --noEmit`: **PASS** (0 errors).
+- `vite build`: **PASS** (clean build).
+- SQLite `data/vortex.sqlite` (read-only): `PRAGMA integrity_check = ok`, `PRAGMA foreign_key_check = []`.
+- Session & Master Key: `data/.master.key` intact (`100600`, 64 bytes); `data/accounts/s1-3e24d1/auth/creds.json` intact (2733 bytes); `s1-3e24d1` remains `CONNECTED` (`desired_state = RUNNING`).
+- Security & Read Receipts: 0 executable `readMessages()`/`sendReceipt()`/`sendReceipts()`; live `POST /api/accounts/s1-3e24d1/chats/test/mark-read` returned **HTTP 403**; `node:child_process` imported exclusively in `bot-core/mediaExecEngine.ts`; 0 `eval()`/`new Function()`; 0 leaked files in `/tmp/wa-agent-media/`.
+- Identity: `metadata.json` (`WA AGENT`), `package.json` (`wa-agent` v`1.0.0`), `android/app/build.gradle.kts` (`wa.agent.cuya`, `versionCode = 1`, `versionName = "1.0.0"`).
+
+### Separate Final Verdicts
+
+| # | Area | Verdict | Basis |
+| --- | --- | --- | --- |
+| 1 | **Local Code & Regression** | **PASS** | `162/162` tests pass, `tsc --noEmit` pass, `vite build` pass, identity consistent. |
+| 2 | **Security & Data Integrity** | **PASS** | Read-receipt lock (`HTTP 403`), `integrity_check = ok`, `foreign_key_check = []`, master key & `creds.json` intact, isolated `mediaExecEngine` & temp dirs (`0` leaks). |
+| 3 | **Owner Destination** | **PARTIAL** | Code/UI/fail-closed guard **PASS** (3 modes, explicit connection state, honest save tone, no placeholders). Live `s1-3e24d1` config remains **BLOCKED_CONFIG** (`MISSING_OWNER_NUMBER`) awaiting Owner action. |
+| 4 | **Media Live Availability** | **BLOCKED** | Public anonymous probes remain blocked upstream: TikTok photo (`vt.tiktok.com/ZStdSuNj3/`) resolves redirect but hits `BOT_VERIFICATION` (CAPTCHA); Instagram post (`p/DZwjB-jEw0B/?img_index=3`) and Reel (`reel/DfbZpiQKqLl/`) return `UNAVAILABLE` without login. No bypass performed. |
+| 5 | **WhatsApp Live Delivery** | **NOT VERIFIED** | Zero real WhatsApp messages or media sent (requires explicit Owner approval). |
+| 6 | **Android Build & Runtime** | **BLOCKED** | No JDK/Android SDK/Gradle toolchain in non-root container; `gradlew`/`gradle-wrapper.jar` absent; `scripts/fetch-android-binaries.sh` does not yet bundle `--external` `node_modules/`. No APK built or faked. |
+| 7 | **AI/MCP Live Integration** | **NOT VERIFIED** | Static/unit security gates verified (vault encryption, `account_id` scoping, MCP allowlist & approval gate, `stdio` blocked); live DB tables empty (`0` rows) and zero paid API calls executed. |
+

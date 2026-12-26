@@ -145,7 +145,7 @@ export const OwnerDestinationCard: React.FC<OwnerDestinationCardProps> = ({
       );
       setOwnerNumber(res.account.config.ownerNumber ?? '');
       setNotice({
-        ok: true,
+        ok: res.resolution.status === 'READY',
         msg:
           res.resolution.status === 'READY'
             ? isId
@@ -457,6 +457,26 @@ export const OwnerDestinationCard: React.FC<OwnerDestinationCardProps> = ({
 
             {readiness && (
               <div className="rounded-xl border border-[var(--md-outline-variant)] bg-[var(--md-surface-container-low)] p-3.5 text-xs space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--md-outline-variant)]">
+                  <span className="font-semibold text-[var(--md-on-surface)]">
+                    {isId ? 'Koneksi Akun:' : 'Account Connection:'}{' '}
+                    <span className="font-mono text-[var(--md-on-surface-variant)]">
+                      {data?.connected && data.connectedJid
+                        ? data.connectedJid
+                        : isId
+                          ? 'Belum terhubung'
+                          : 'Disconnected'}
+                    </span>
+                  </span>
+                  <span
+                    className={`inline-flex items-center px-2 py-0.5 text-[10px] font-semibold font-mono border rounded-md ${statusTone(
+                      data?.connected ? 'READY' : 'BLOCKED_CONFIG'
+                    )}`}
+                  >
+                    {data?.connected ? 'CONNECTED' : 'DISCONNECTED'}
+                  </span>
+                </div>
+
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-semibold text-[var(--md-on-surface)]">
                     {isId ? 'Status Tujuan Aktif:' : 'Active Resolution:'}{' '}

@@ -838,7 +838,11 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
             } else if (igResolved.errorCode === 'INDEX_OUT_OF_RANGE') {
               await ctx.reply(`[RESOLVER:INDEX_OUT_OF_RANGE] ${igResolved.errorMessage}`);
               return;
-            } else if (igResolved.errorCode === 'PRIVATE_VIDEO' || igResolved.errorCode === 'LOGIN_REQUIRED') {
+            } else if (
+              igResolved.errorCode === 'BOT_VERIFICATION' ||
+              igResolved.errorCode === 'PRIVATE_VIDEO' ||
+              igResolved.errorCode === 'LOGIN_REQUIRED'
+            ) {
               await ctx.reply(`[RESOLVER:${igResolved.errorCode}] ${igResolved.errorMessage}`);
               return;
             }

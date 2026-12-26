@@ -60,4 +60,15 @@
 - **AI/MCP/Security Audit:** Zero paid API calls; Multi API Key, Multi-Agent, Token Optimizer (`accountId`-keyed cache), and MCP (approval gate + `stdio` blocked) verified static/unit. Zero `node:child_process` imports outside `mediaExecEngine.ts`; zero leaked temp files in `/tmp/wa-agent-media`.
 - **Checks:** `npm test` = `161/161 PASS`, `tsc --noEmit` = `0` errors, `vite build` = clean. Full report in `docs/FINAL_ACCEPTANCE_REPORT.md`. Overall verdict: **PARTIAL** (pending Owner `ownerNumber` config, upstream public access, and Owner-approved live WhatsApp E2E test).
 
+---
+
+## Turn 6 Addendum — Live Operational Readiness & Final Blocker Resolution (2026-12-25)
+
+- **Owner Destination UI (`OwnerDestinationCard.tsx`, `SettingsView.tsx`):** Added explicit `CONNECTED` / `DISCONNECTED` badge across all 3 modes (`OWNER_DM`, `SELF_CHAT`, `CUSTOM_JID`), fixed `handleSave()` notice tone to reflect `res.resolution.status === 'READY'`, and aligned `SettingsView.tsx` fallback default to `'OWNER_DM'` (no saved account config modified).
+- **Media Error Hygiene (`mediaPipeline.ts`, `mediaPlugins.ts`):** Added Instagram `checkpoint_required`/`captcha` → `BOT_VERIFICATION` classification and short-circuited `BOT_VERIFICATION` before `yt-dlp` fallback (`.play` untouched, zero bypass). Added regression test (`162/162 PASS`).
+- **Android Audit:** Config/manifest/foreground service/runtime bridge verified coherent (`wa.agent.cuya`, `versionCode 1`, `versionName 1.0.0`, `targetSdk 36`). Blockers documented: missing JDK/Android SDK/Gradle toolchain in non-root container (`appuser`, no `sudo`), missing `gradlew`/`gradle-wrapper.jar`, `scripts/fetch-android-binaries.sh` not yet copying `--external` `node_modules/`, and stale `com.vortex.core.**` rule in `proguard-rules.pro`.
+- **Verification:** `npm test` = **162/162 PASS**, `tsc --noEmit` = **PASS**, `vite build` = **PASS**, SQLite `integrity_check = ok`, `foreign_key_check = []`, `master.key` & `creds.json` intact, `mark-read` live = **HTTP 403**, `/tmp/wa-agent-media/` = 0 leftover files.
+- **Verdicts:** Local Code & Regression **PASS** | Security & Data Integrity **PASS** | Owner Destination **PARTIAL** (`BLOCKED_CONFIG` / `MISSING_OWNER_NUMBER` on `s1-3e24d1`) | Media Live Availability **BLOCKED** | WhatsApp Live Delivery **NOT VERIFIED** | Android Build & Runtime **BLOCKED** | AI/MCP Live Integration **NOT VERIFIED**.
+
+
 
