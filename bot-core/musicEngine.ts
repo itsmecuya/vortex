@@ -175,16 +175,16 @@ export function buildYtDlpAttempts(args: string[], cookiesPath: string | null): 
 export function isRetryableYtDlpError(err: unknown): boolean {
   const e = err as { message?: string; stderr?: string; killed?: boolean; signal?: string } | null;
   const msg = `${e?.message ?? ''}\n${e?.stderr ?? ''}`;
-  // Never retry or rotate around authentication, bot verification, private content, or invalid formats
+  // Never retry or rotate around authentication, bot verification, private content, rate limits, or invalid formats
   if (
-    /sign in to confirm|not a bot|confirm you[’']re not a bot|captcha|login[_ ]required|please log in|members-only|private video|this account is private|age-restricted|copyright|http error 401|unavailable|removed|no longer available|max-filesize|larger than max|unsupported url|not a valid|no video formats found/i.test(
+    /sign in to confirm|not a bot|confirm you[’']re not a bot|captcha|login[_ ]required|please log in|members-only|private video|this account is private|age-restricted|copyright|http error 401|http error 429|429|rate.?limit|too many requests|unavailable|removed|no longer available|max-filesize|larger than max|unsupported url|not a valid|no video formats found/i.test(
       msg
     )
   ) {
     return false;
   }
   if (e?.killed || e?.signal) return true;
-  return /429|rate.?limit|requested format is not available|timed? ?out|etimedout|econnreset|econnrefused|socket|network|temporary failure/i.test(
+  return /requested format is not available|timed? ?out|etimedout|econnreset|econnrefused|socket|network|temporary failure/i.test(
     msg
   );
 }

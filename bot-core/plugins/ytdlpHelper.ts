@@ -16,6 +16,7 @@ export type YtDlpFailureCategory =
   | 'CORRUPT_MEDIA'
   | 'JS_RUNTIME'
   | 'UNAVAILABLE'
+  | 'RATE_LIMITED'
   | 'FILE_TOO_LARGE'
   | 'FFMPEG_ERROR'
   | 'NETWORK_ERROR'
@@ -157,6 +158,18 @@ export function classifyYtDlpError(
     return {
       category: 'PRIVATE_VIDEO',
       userMessage: 'This media is private or members-only and cannot be accessed publicly.',
+    };
+  }
+
+  if (
+    lower.includes('http error 429') ||
+    lower.includes('too many requests') ||
+    lower.includes('rate limit') ||
+    lower.includes('rate-limit')
+  ) {
+    return {
+      category: 'RATE_LIMITED',
+      userMessage: 'Platform rate-limited anonymous requests (HTTP 429 / RATE_LIMITED). Wait before trying again; WA AGENT does not bypass rate limits.',
     };
   }
 

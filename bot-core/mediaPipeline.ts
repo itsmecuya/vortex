@@ -13,7 +13,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { BotPlatformCapabilities } from './types.ts';
 import { validateExternalHttpUrl } from './security.ts';
-import { cleanupPartialArtifacts, ensureWritableTempDir, runMediaCommand, verifyMediaFile } from './mediaExecEngine.ts';
+import { cleanupPartialArtifacts, ensureWritableTempDir, resolveYtDlpInvocation, runMediaCommand, verifyMediaFile } from './mediaExecEngine.ts';
+import { classifyYtDlpError } from './plugins/ytdlpHelper.ts';
 import { sanitizeErrorMessage } from './logger.ts';
 
 export type ResolvedMediaType = 'IMAGE' | 'VIDEO' | 'AUDIO' | 'GIF' | 'CAROUSEL' | 'UNKNOWN';
@@ -78,8 +79,59 @@ export interface CarouselResolutionResult {
   items: ResolvedCarouselItem[];
   totalAvailable: number;
   requestedIndex: number | null;
-  errorCode?: 'LOGIN_REQUIRED' | 'BOT_VERIFICATION' | 'PRIVATE_VIDEO' | 'UNAVAILABLE' | 'UNSUPPORTED_FORMAT' | 'NETWORK_ERROR' | 'INDEX_OUT_OF_RANGE';
+  errorCode?:
+    | 'LOGIN_REQUIRED'
+    | 'BOT_VERIFICATION'
+    | 'PRIVATE_VIDEO'
+    | 'RATE_LIMITED'
+    | 'UNAVAILABLE'
+    | 'UNSUPPORTED_FORMAT'
+    | 'NETWORK_ERROR'
+    | 'INDEX_OUT_OF_RANGE';
   errorMessage?: string;
+}
+
+export class PublicFetchHttpError extends Error {
+  readonly status: number;
+  readonly retryAfterMs?: number;
+
+  constructor(status: number, message?: string, retryAfterMs?: number) {
+    super(message ?? `HTTP ${status}`);
+    this.name = 'PublicFetchHttpError';
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+export function classifyPublicFetchError(err: unknown): {
+  errorCode: 'RATE_LIMITED' | 'LOGIN_REQUIRED' | 'UNAVAILABLE' | 'NETWORK_ERROR';
+  message: string;
+} {
+  if (err instanceof PublicFetchHttpError) {
+    if (err.status === 429) {
+      return {
+        errorCode: 'RATE_LIMITED',
+        message: 'Upstream platform rate-limited anonymous access (HTTP 429). Please wait before retrying.',
+      };
+    }
+    if (err.status === 401) {
+      return {
+        errorCode: 'LOGIN_REQUIRED',
+        message: 'Upstream platform requires login/authentication (HTTP 401). WA AGENT does not bypass login.',
+      };
+    }
+    if (err.status === 403 || err.status === 404 || err.status === 410) {
+      return {
+        errorCode: 'UNAVAILABLE',
+        message: `Media resource is unavailable or restricted upstream (HTTP ${err.status}).`,
+      };
+    }
+  }
+  const msg = sanitizeErrorMessage(err);
+  if (/timeout|timed out|abort/i.test(msg)) {
+    return { errorCode: 'NETWORK_ERROR', message: `Request timed out: ${msg}` };
+  }
+  return { errorCode: 'NETWORK_ERROR', message: msg };
 }
 
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
@@ -145,7 +197,9 @@ export function resolveMediaSourceType(rawUrl: string): MediaSourceClassificatio
     const isInstagramPost = /\/p\//i.test(pathname);
     return {
       platform: 'instagram',
-      type: isInstagramReel ? 'VIDEO' : isInstagramPost ? (imgIndex ? 'IMAGE' : 'CAROUSEL') : 'UNKNOWN',
+      // Share URLs from Instagram often include ?img_index=N just to mark the visible slide;
+      // default /p/ posts to CAROUSEL so all slides are sent unless the user explicitly selects one.
+      type: isInstagramReel ? 'VIDEO' : isInstagramPost ? 'CAROUSEL' : 'UNKNOWN',
       imgIndex,
       invalidImgIndex,
       isShortTikTok: false,
@@ -234,6 +288,80 @@ export function resolveMediaSourceType(rawUrl: string): MediaSourceClassificatio
     isInstagramReel: false,
     isYouTube: false,
   };
+}
+
+export interface ParsedDlCommandInput {
+  url: string;
+  explicitSlideIndex: number | null;
+  invalidSlideIndex: boolean;
+}
+
+/**
+ * Parses `.dl` command arguments into URL + OPTIONAL explicit single-slide selector.
+ * URL query params like Instagram `?img_index=3&avpt=...` are NEVER treated as explicit
+ * user selection; users must opt in explicitly via `--slide=3`, `--index=3`, `--slide 3`,
+ * `--index 3`, or a trailing positive integer (e.g. `.dl <url> 3`).
+ */
+export function parseDlCommandInput(rawArgs: string): ParsedDlCommandInput {
+  const tokens = rawArgs.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) {
+    return { url: '', explicitSlideIndex: null, invalidSlideIndex: false };
+  }
+  const url = tokens[0];
+  let explicitSlideIndex: number | null = null;
+  let invalidSlideIndex = false;
+
+  const parsePositiveInt = (raw: string): number | null => {
+    const trimmed = raw.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isSafeInteger(n) && n >= 1) return n;
+    }
+    return null;
+  };
+
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    const kvMatch = tok.match(/^--(?:slide|index)=(.*)$/i);
+    if (kvMatch) {
+      const parsed = parsePositiveInt(kvMatch[1]);
+      if (parsed === null) {
+        invalidSlideIndex = true;
+        explicitSlideIndex = null;
+      } else {
+        explicitSlideIndex = parsed;
+      }
+      continue;
+    }
+    if (/^--(?:slide|index)$/i.test(tok)) {
+      const next = tokens[i + 1];
+      if (!next) {
+        invalidSlideIndex = true;
+        explicitSlideIndex = null;
+      } else {
+        const parsed = parsePositiveInt(next);
+        if (parsed === null) {
+          invalidSlideIndex = true;
+          explicitSlideIndex = null;
+        } else {
+          explicitSlideIndex = parsed;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (/^-?\d+$/.test(tok)) {
+      const parsed = parsePositiveInt(tok);
+      if (parsed === null) {
+        invalidSlideIndex = true;
+        explicitSlideIndex = null;
+      } else {
+        explicitSlideIndex = parsed;
+      }
+    }
+  }
+
+  return { url, explicitSlideIndex, invalidSlideIndex };
 }
 
 /**
@@ -679,66 +807,84 @@ async function safePublicFetchBuffer(
   const maxBytes = opts?.maxBytes ?? 15 * 1024 * 1024;
   const timeoutMs = opts?.timeoutMs ?? 20_000;
   const fetchFn: FetchLike = opts?.fetchImpl ?? ((u, init) => fetch(u, init));
-  let currentUrl = rawUrl;
+  const maxAttempts = 2; // At most 1 retry for transient 5xx / network errors only.
 
-  for (let hop = 0; hop <= 3; hop += 1) {
-    const check = validateExternalHttpUrl(currentUrl);
-    if (!check.ok) {
-      throw new Error(`SSRF check blocked URL: ${check.error}`);
-    }
-    const res = await fetchFn(check.url.toString(), {
-      method: 'GET',
-      redirect: 'manual',
-      signal: AbortSignal.timeout(timeoutMs),
-      headers: {
-        'User-Agent': opts?.userAgent ?? DEFAULT_PUBLIC_UA,
-        ...(opts?.accept ? { Accept: opts.accept } : {}),
-      },
-    });
-    if (res.status >= 300 && res.status < 400) {
-      const loc = res.headers.get('location');
-      if (!loc) throw new Error(`Redirect (${res.status}) missing Location header.`);
-      currentUrl = new URL(loc, check.url).toString();
-      continue;
-    }
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
-    }
-    const cl = Number(res.headers.get('content-length') ?? 0);
-    if (cl > maxBytes) {
-      throw new Error(`Media exceeds max size limit (${Math.round(cl / 1024 / 1024)} MB).`);
-    }
-    const chunks: Buffer[] = [];
-    let total = 0;
-    if (res.body && typeof res.body.getReader === 'function') {
-      const reader = res.body.getReader();
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (value) {
-          total += value.byteLength;
-          if (total > maxBytes) {
-            await reader.cancel().catch(() => undefined);
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    let currentUrl = rawUrl;
+    try {
+      for (let hop = 0; hop <= 3; hop += 1) {
+        const check = validateExternalHttpUrl(currentUrl);
+        if (!check.ok) {
+          throw new Error(`SSRF check blocked URL: ${check.error}`);
+        }
+        const res = await fetchFn(check.url.toString(), {
+          method: 'GET',
+          redirect: 'manual',
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: {
+            'User-Agent': opts?.userAgent ?? DEFAULT_PUBLIC_UA,
+            ...(opts?.accept ? { Accept: opts.accept } : {}),
+          },
+        });
+        if (res.status >= 300 && res.status < 400) {
+          const loc = res.headers.get('location');
+          if (!loc) throw new Error(`Redirect (${res.status}) missing Location header.`);
+          currentUrl = new URL(loc, check.url).toString();
+          continue;
+        }
+        if (!res.ok) {
+          const retryAfterRaw = res.headers.get('retry-after');
+          const retryAfterSec = retryAfterRaw && /^\d+$/.test(retryAfterRaw.trim()) ? Number(retryAfterRaw.trim()) : undefined;
+          throw new PublicFetchHttpError(res.status, `HTTP ${res.status}`, retryAfterSec ? retryAfterSec * 1000 : undefined);
+        }
+        const cl = Number(res.headers.get('content-length') ?? 0);
+        if (cl > maxBytes) {
+          throw new Error(`Media exceeds max size limit (${Math.round(cl / 1024 / 1024)} MB).`);
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        if (res.body && typeof res.body.getReader === 'function') {
+          const reader = res.body.getReader();
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (value) {
+              total += value.byteLength;
+              if (total > maxBytes) {
+                await reader.cancel().catch(() => undefined);
+                throw new Error(`Media exceeded max size limit (${Math.round(maxBytes / 1024 / 1024)} MB).`);
+              }
+              chunks.push(Buffer.from(value));
+            }
+          }
+        } else {
+          const ab = await res.arrayBuffer();
+          if (ab.byteLength > maxBytes) {
             throw new Error(`Media exceeded max size limit (${Math.round(maxBytes / 1024 / 1024)} MB).`);
           }
-          chunks.push(Buffer.from(value));
+          chunks.push(Buffer.from(ab));
         }
+        return {
+          buffer: Buffer.concat(chunks),
+          contentType: (res.headers.get('content-type') ?? '').toLowerCase(),
+          finalUrl: check.url.toString(),
+          status: res.status,
+        };
       }
-    } else {
-      const ab = await res.arrayBuffer();
-      if (ab.byteLength > maxBytes) {
-        throw new Error(`Media exceeded max size limit (${Math.round(maxBytes / 1024 / 1024)} MB).`);
+      throw new Error('Too many redirects while fetching public media.');
+    } catch (err) {
+      const isNonRetryable =
+        (err instanceof PublicFetchHttpError && err.status < 500) ||
+        /SSRF check blocked|exceeds? max size|Too many redirects|missing Location/i.test(
+          err instanceof Error ? err.message : String(err)
+        );
+      if (attempt >= maxAttempts - 1 || isNonRetryable) {
+        throw err;
       }
-      chunks.push(Buffer.from(ab));
+      await new Promise((r) => setTimeout(r, 350));
     }
-    return {
-      buffer: Buffer.concat(chunks),
-      contentType: (res.headers.get('content-type') ?? '').toLowerCase(),
-      finalUrl: check.url.toString(),
-      status: res.status,
-    };
   }
-  throw new Error('Too many redirects while fetching public media.');
+  throw new Error('Failed to fetch public media.');
 }
 
 /**
@@ -794,7 +940,9 @@ export async function fetchValidatedMediaToFile(
       continue;
     }
     if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
+      const retryAfterRaw = res.headers.get('retry-after');
+      const retryAfterSec = retryAfterRaw && /^\d+$/.test(retryAfterRaw.trim()) ? Number(retryAfterRaw.trim()) : undefined;
+      throw new PublicFetchHttpError(res.status, `HTTP ${res.status}`, retryAfterSec ? retryAfterSec * 1000 : undefined);
     }
     const cl = Number(res.headers.get('content-length') ?? 0);
     if (cl > maxBytes) {
@@ -904,23 +1052,66 @@ function unescapeJsonUrl(raw: string): string {
 }
 
 /**
+ * Extracts visible text + <title> from HTML while stripping <script>/<style> blocks
+ * so webpack chunk manifests (e.g. "captcha-ie"), SDK allowlists (e.g. "arkose_captcha"),
+ * and i18n dictionaries (e.g. "This account is private") never cause false positives.
+ */
+function extractVisibleText(html: string): string {
+  return html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function extractHtmlTitle(html: string): string {
+  const m = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  return m?.[1]?.replace(/\s+/g, ' ').trim().toLowerCase() ?? '';
+}
+
+function isTikTokChallengeHtml(html: string, visibleText: string): boolean {
+  const title = extractHtmlTitle(html);
+  if (/(captcha|verify to continue|security check|access denied)/.test(title)) {
+    return true;
+  }
+  if (
+    /id=["'](?:captcha-verify-image|captcha_container|captcha-verify-container|secsdk-captcha)["']/i.test(html) ||
+    /class=["'][^"']*(?:captcha-verify|secsdk-captcha|tt-captcha)[^"']*["']/i.test(html) ||
+    /["']challenge_type["']\s*:\s*["'][^"']*captcha/i.test(html)
+  ) {
+    return true;
+  }
+  return /(tt-captcha|verify to continue|please complete the captcha|drag the slider|slide to verify|confirm you are human)/.test(
+    visibleText
+  );
+}
+
+function isInstagramChallengeHtml(html: string, visibleText: string): boolean {
+  const title = extractHtmlTitle(html);
+  if (/(captcha|checkpoint|verify your account|security check|confirm you are human)/.test(title)) {
+    return true;
+  }
+  if (
+    /"message"\s*:\s*"(?:checkpoint_required|challenge_required|spam)"/i.test(html) ||
+    /"checkpoint_url"\s*:\s*"https?:/i.test(html) ||
+    /"challenge"\s*:\s*\{\s*"api_path"/i.test(html)
+  ) {
+    return true;
+  }
+  return /(checkpoint_required|challenge_required|please complete the captcha|verify your account|confirm you are human|suspicious login)/.test(
+    visibleText
+  );
+}
+
+/**
  * Parses public TikTok Photo Mode HTML (no login, no cookies, no CAPTCHA bypass).
+ * Extracts structured public media FIRST so harmless JS bundle strings never trigger
+ * false-positive BOT_VERIFICATION or PRIVATE_VIDEO errors.
  */
 export function parseTikTokPhotoHtml(html: string): CarouselResolutionResult {
-  const low = html.toLowerCase();
-  if (low.includes('captcha') || low.includes('verify to continue') || low.includes('tt-captcha')) {
-    return {
-      ok: false,
-      platform: 'tiktok',
-      type: 'CAROUSEL',
-      items: [],
-      totalAvailable: 0,
-      requestedIndex: null,
-      errorCode: 'BOT_VERIFICATION',
-      errorMessage: 'TikTok requested bot/CAPTCHA verification. WA AGENT does not bypass platform protections.',
-    };
-  }
-
   const urls: string[] = [];
   const seen = new Set<string>();
   const pushUrl = (u: string | undefined) => {
@@ -932,7 +1123,11 @@ export function parseTikTokPhotoHtml(html: string): CarouselResolutionResult {
     urls.push(clean);
   };
 
-  // Try structured JSON from __UNIVERSAL_DATA_FOR_REHYDRATION__
+  let structuredPrivate = false;
+  let structuredUnavailable = false;
+  let structuredStatusCode: number | null = null;
+
+  // 1. Try structured JSON from __UNIVERSAL_DATA_FOR_REHYDRATION__
   const rehydrationMatch = html.match(
     /<script[^>]+id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/i
   );
@@ -941,6 +1136,9 @@ export function parseTikTokPhotoHtml(html: string): CarouselResolutionResult {
       const data = JSON.parse(rehydrationMatch[1]) as Record<string, unknown>;
       const scope = data.__DEFAULT_SCOPE__ as Record<string, unknown> | undefined;
       const detail = scope?.['webapp.video-detail'] as Record<string, unknown> | undefined;
+      if (typeof detail?.statusCode === 'number') {
+        structuredStatusCode = detail.statusCode;
+      }
       const itemInfo = detail?.itemInfo as Record<string, unknown> | undefined;
       const itemStruct = itemInfo?.itemStruct as Record<string, unknown> | undefined;
       const imagePost = itemStruct?.imagePost as {
@@ -949,24 +1147,25 @@ export function parseTikTokPhotoHtml(html: string): CarouselResolutionResult {
       for (const img of imagePost?.images ?? []) {
         pushUrl(img?.imageURL?.urlList?.[0] ?? img?.displayImage?.urlList?.[0]);
       }
-      if (urls.length === 0 && (itemStruct?.privateItem === true || detail?.statusCode === 10204)) {
-        return {
-          ok: false,
-          platform: 'tiktok',
-          type: 'CAROUSEL',
-          items: [],
-          totalAvailable: 0,
-          requestedIndex: null,
-          errorCode: 'PRIVATE_VIDEO',
-          errorMessage: 'TikTok photo post is private or unavailable publicly.',
-        };
+      if (urls.length === 0) {
+        if (
+          itemStruct?.privateItem === true ||
+          detail?.statusCode === 10204 ||
+          detail?.statusCode === 10216 ||
+          detail?.statusCode === 10221 ||
+          detail?.statusCode === 10222
+        ) {
+          structuredPrivate = true;
+        } else if (detail?.statusCode === 10202 || detail?.statusCode === 10215 || detail?.statusCode === 10217) {
+          structuredUnavailable = true;
+        }
       }
     } catch {
       // fall through to SIGI_STATE / regex fallback below
     }
   }
 
-  // Fallback for SIGI_STATE (ItemModule) public JSON payloads
+  // 2. Fallback for SIGI_STATE (ItemModule) public JSON payloads
   if (urls.length === 0) {
     const sigiMatch = html.match(/<script[^>]+id="SIGI_STATE"[^>]*>([\s\S]*?)<\/script>/i);
     if (sigiMatch?.[1]) {
@@ -988,7 +1187,7 @@ export function parseTikTokPhotoHtml(html: string): CarouselResolutionResult {
     }
   }
 
-  // Fallback for inline imagePost JSON snippets in public HTML
+  // 3. Fallback for inline imagePost JSON snippets in public HTML
   if (urls.length === 0) {
     const imgUrlMatches = html.matchAll(/"imageURL"\s*:\s*\{\s*"urlList"\s*:\s*\[\s*"([^"]+)"/gi);
     for (const m of imgUrlMatches) {
@@ -997,7 +1196,32 @@ export function parseTikTokPhotoHtml(html: string): CarouselResolutionResult {
   }
 
   if (urls.length === 0) {
-    if (low.includes('log in to tiktok') || low.includes('please log in')) {
+    if (structuredPrivate) {
+      return {
+        ok: false,
+        platform: 'tiktok',
+        type: 'CAROUSEL',
+        items: [],
+        totalAvailable: 0,
+        requestedIndex: null,
+        errorCode: 'PRIVATE_VIDEO',
+        errorMessage: `TikTok photo post is private or restricted (statusCode=${structuredStatusCode ?? 'private'}).`,
+      };
+    }
+    const visibleText = extractVisibleText(html);
+    if (isTikTokChallengeHtml(html, visibleText)) {
+      return {
+        ok: false,
+        platform: 'tiktok',
+        type: 'CAROUSEL',
+        items: [],
+        totalAvailable: 0,
+        requestedIndex: null,
+        errorCode: 'BOT_VERIFICATION',
+        errorMessage: 'TikTok requested bot/CAPTCHA verification. WA AGENT does not bypass platform protections.',
+      };
+    }
+    if (visibleText.includes('log in to tiktok') || visibleText.includes('please log in')) {
       return {
         ok: false,
         platform: 'tiktok',
@@ -1009,6 +1233,18 @@ export function parseTikTokPhotoHtml(html: string): CarouselResolutionResult {
         errorMessage: 'TikTok requires login to access this photo post. WA AGENT does not bypass login.',
       };
     }
+    if (visibleText.includes('this account is private') || visibleText.includes('video currently unavailable')) {
+      return {
+        ok: false,
+        platform: 'tiktok',
+        type: 'CAROUSEL',
+        items: [],
+        totalAvailable: 0,
+        requestedIndex: null,
+        errorCode: 'PRIVATE_VIDEO',
+        errorMessage: 'TikTok photo post is private or unavailable publicly.',
+      };
+    }
     return {
       ok: false,
       platform: 'tiktok',
@@ -1017,7 +1253,9 @@ export function parseTikTokPhotoHtml(html: string): CarouselResolutionResult {
       totalAvailable: 0,
       requestedIndex: null,
       errorCode: 'UNAVAILABLE',
-      errorMessage: 'No public photo items were exposed by TikTok for this URL (may be deleted, private, or region-restricted).',
+      errorMessage: structuredUnavailable
+        ? `TikTok reported this photo post as unavailable (statusCode=${structuredStatusCode}).`
+        : 'TikTok returned a page shell without public photo metadata (no webapp.video-detail/imagePost exposed anonymously). WA AGENT does not bypass platform protections.',
     };
   }
 
@@ -1052,6 +1290,7 @@ export async function resolveTikTokPhotoCarousel(
     });
     return parseTikTokPhotoHtml(res.buffer.toString('utf8'));
   } catch (err) {
+    const classified = classifyPublicFetchError(err);
     return {
       ok: false,
       platform: 'tiktok',
@@ -1059,8 +1298,8 @@ export async function resolveTikTokPhotoCarousel(
       items: [],
       totalAvailable: 0,
       requestedIndex: null,
-      errorCode: 'NETWORK_ERROR',
-      errorMessage: `Failed to fetch public TikTok photo page: ${sanitizeErrorMessage(err)}`,
+      errorCode: classified.errorCode,
+      errorMessage: `Failed to fetch public TikTok photo page: ${classified.message}`,
     };
   }
 }
@@ -1073,29 +1312,6 @@ export function parseInstagramMediaHtml(
   html: string,
   requestedIndex: number | null = null
 ): CarouselResolutionResult {
-  const low = html.toLowerCase();
-  if (
-    low.includes('checkpoint_required') ||
-    low.includes('captcha') ||
-    low.includes('verify your account') ||
-    low.includes('confirm you are human')
-  ) {
-    return {
-      ok: false,
-      platform: 'instagram',
-      type: 'CAROUSEL',
-      items: [],
-      totalAvailable: 0,
-      requestedIndex,
-      errorCode: 'BOT_VERIFICATION',
-      errorMessage: 'Instagram requested bot/CAPTCHA verification. WA AGENT does not bypass platform protections.',
-    };
-  }
-  const isLoginWall =
-    low.includes('loginform') ||
-    low.includes('please log in to view') ||
-    (low.includes('accounts/login') && !low.includes('display_url') && !low.includes('edge_sidecar_to_children'));
-
   const items: ResolvedCarouselItem[] = [];
   const seen = new Set<string>();
   const pushItem = (rawUrl: string | undefined, kind: 'IMAGE' | 'VIDEO') => {
@@ -1181,7 +1397,25 @@ export function parseInstagramMediaHtml(
   }
 
   if (items.length === 0) {
-    if (low.includes('this account is private') || low.includes('sorry, this page isn')) {
+    const visibleText = extractVisibleText(html);
+    if (isInstagramChallengeHtml(html, visibleText)) {
+      return {
+        ok: false,
+        platform: 'instagram',
+        type: 'CAROUSEL',
+        items: [],
+        totalAvailable: 0,
+        requestedIndex,
+        errorCode: 'BOT_VERIFICATION',
+        errorMessage: 'Instagram requested bot/CAPTCHA verification. WA AGENT does not bypass platform protections.',
+      };
+    }
+    if (
+      visibleText.includes('this account is private') ||
+      visibleText.includes("sorry, this page isn't available") ||
+      visibleText.includes('sorry, this page isn’t available') ||
+      /"is_private"\s*:\s*true/i.test(html)
+    ) {
       return {
         ok: false,
         platform: 'instagram',
@@ -1193,6 +1427,12 @@ export function parseInstagramMediaHtml(
         errorMessage: 'Instagram post is private or unavailable publicly.',
       };
     }
+    const isLoginWall =
+      /<form[^>]+id=["']loginForm["']/i.test(html) ||
+      /"message"\s*:\s*"login_required"/i.test(html) ||
+      /"require_login"\s*:\s*true/i.test(html) ||
+      visibleText.includes('please log in to view') ||
+      visibleText.includes('log in to instagram');
     if (isLoginWall) {
       return {
         ok: false,
@@ -1213,7 +1453,7 @@ export function parseInstagramMediaHtml(
       totalAvailable: 0,
       requestedIndex,
       errorCode: 'UNAVAILABLE',
-      errorMessage: 'Instagram did not expose public direct media URLs for this post (may require sign-in or be removed).',
+      errorMessage: 'Instagram did not expose public direct media URLs in the HTML page (may require fallback extraction, sign-in, or be removed).',
     };
   }
 
@@ -1268,6 +1508,7 @@ export async function resolveInstagramMediaItems(
     });
     return parseInstagramMediaHtml(res.buffer.toString('utf8'), requestedIndex);
   } catch (err) {
+    const classified = classifyPublicFetchError(err);
     return {
       ok: false,
       platform: 'instagram',
@@ -1275,8 +1516,246 @@ export async function resolveInstagramMediaItems(
       items: [],
       totalAvailable: 0,
       requestedIndex,
-      errorCode: 'NETWORK_ERROR',
-      errorMessage: `Failed to fetch public Instagram post page: ${sanitizeErrorMessage(err)}`,
+      errorCode: classified.errorCode,
+      errorMessage: `Failed to fetch public Instagram post page: ${classified.message}`,
+    };
+  }
+}
+
+interface YtDlpThumbEntry {
+  url?: string;
+  width?: number;
+  height?: number;
+}
+
+interface YtDlpFormatEntry {
+  url?: string;
+  ext?: string;
+  vcodec?: string;
+  acodec?: string;
+  height?: number;
+  width?: number;
+}
+
+interface YtDlpInstagramEntry {
+  _type?: string;
+  url?: string;
+  ext?: string;
+  formats?: YtDlpFormatEntry[];
+  thumbnails?: YtDlpThumbEntry[];
+  thumbnail?: string;
+  entries?: YtDlpInstagramEntry[];
+}
+
+/**
+ * Selects the best full-resolution uncropped Instagram image URL from yt-dlp thumbnails.
+ * Prefers original URLs without Instagram `stp=` resize/crop parameters, then largest area.
+ */
+export function pickBestInstagramThumbnailUrl(thumbnails: YtDlpThumbEntry[] | undefined, fallback?: string): string | null {
+  const candidates = (thumbnails ?? []).filter((t): t is YtDlpThumbEntry & { url: string } =>
+    typeof t?.url === 'string' && /^https?:\/\//i.test(t.url)
+  );
+  if (candidates.length === 0) {
+    return typeof fallback === 'string' && /^https?:\/\//i.test(fallback) ? fallback : null;
+  }
+
+  const score = (t: YtDlpThumbEntry & { url: string }): number => {
+    try {
+      const parsed = new URL(t.url);
+      const stp = parsed.searchParams.get('stp');
+      const area = (Number(t.width) || 0) * (Number(t.height) || 0);
+      if (!stp) return 10_000_000 + area;
+      if (area > 0) return area;
+      const sizeMatch = stp.match(/[ps](\d+)x(\d+)/i);
+      const parsedArea = sizeMatch ? Number(sizeMatch[1]) * Number(sizeMatch[2]) : 0;
+      const isCropped = /(^|_)c\d+/i.test(stp);
+      return isCropped ? parsedArea : parsedArea + 500_000;
+    } catch {
+      return 0;
+    }
+  };
+
+  candidates.sort((a, b) => score(b) - score(a));
+  return candidates[0].url;
+}
+
+function pickBestInstagramVideoUrl(entry: YtDlpInstagramEntry): string | null {
+  const fmts = (entry.formats ?? []).filter(
+    (f): f is YtDlpFormatEntry & { url: string } =>
+      typeof f?.url === 'string' &&
+      /^https?:\/\//i.test(f.url) &&
+      f.vcodec !== 'none'
+  );
+  if (fmts.length === 0) {
+    return typeof entry.url === 'string' && /\.(mp4|mov|webm)(\?|$)/i.test(entry.url) ? entry.url : null;
+  }
+  const muxedMp4 = fmts
+    .filter((f) => f.ext === 'mp4' && f.acodec && f.acodec !== 'none')
+    .sort((a, b) => (Number(b.height) || 0) - (Number(a.height) || 0));
+  if (muxedMp4[0]) return muxedMp4[0].url;
+  const anyMp4 = fmts
+    .filter((f) => f.ext === 'mp4')
+    .sort((a, b) => (Number(b.height) || 0) - (Number(a.height) || 0));
+  if (anyMp4[0]) return anyMp4[0].url;
+  return fmts[fmts.length - 1].url;
+}
+
+/**
+ * Parses anonymous `yt-dlp --ignore-no-formats-error --dump-single-json --no-download`
+ * output for Instagram posts/carousels (supports photos, videos, mixed carousels, and img_index).
+ */
+export function parseYtDlpInstagramJson(
+  rawJson: string,
+  requestedIndex: number | null = null
+): CarouselResolutionResult {
+  let parsed: YtDlpInstagramEntry;
+  try {
+    parsed = JSON.parse(rawJson) as YtDlpInstagramEntry;
+  } catch {
+    return {
+      ok: false,
+      platform: 'instagram',
+      type: 'CAROUSEL',
+      items: [],
+      totalAvailable: 0,
+      requestedIndex,
+      errorCode: 'UNAVAILABLE',
+      errorMessage: 'Instagram public metadata response was invalid JSON.',
+    };
+  }
+
+  const rawEntries =
+    parsed._type === 'playlist' && Array.isArray(parsed.entries)
+      ? parsed.entries.filter((e): e is YtDlpInstagramEntry => Boolean(e && typeof e === 'object'))
+      : [parsed];
+
+  const items: ResolvedCarouselItem[] = [];
+  for (const entry of rawEntries) {
+    const videoUrl = pickBestInstagramVideoUrl(entry);
+    if (videoUrl) {
+      items.push({ index: items.length + 1, url: videoUrl, kind: 'VIDEO' });
+      continue;
+    }
+    const imgUrl = pickBestInstagramThumbnailUrl(entry.thumbnails, entry.thumbnail);
+    if (imgUrl && !/^https?:\/\/(www\.)?instagram\.com\/(p|reel|reels)\//i.test(imgUrl)) {
+      items.push({ index: items.length + 1, url: imgUrl, kind: 'IMAGE' });
+    }
+  }
+
+  if (items.length === 0) {
+    return {
+      ok: false,
+      platform: 'instagram',
+      type: 'CAROUSEL',
+      items: [],
+      totalAvailable: 0,
+      requestedIndex,
+      errorCode: 'UNAVAILABLE',
+      errorMessage: 'Instagram did not expose any public image or video slides anonymously.',
+    };
+  }
+
+  if (requestedIndex !== null) {
+    if (requestedIndex < 1 || requestedIndex > items.length) {
+      return {
+        ok: false,
+        platform: 'instagram',
+        type: items.length > 1 ? 'CAROUSEL' : items[0].kind,
+        items: [],
+        totalAvailable: items.length,
+        requestedIndex,
+        errorCode: 'INDEX_OUT_OF_RANGE',
+        errorMessage: `Requested img_index=${requestedIndex} is out of range (post has ${items.length} publicly available item(s)).`,
+      };
+    }
+    const picked = items[requestedIndex - 1];
+    return {
+      ok: true,
+      platform: 'instagram',
+      type: picked.kind,
+      items: [picked],
+      totalAvailable: items.length,
+      requestedIndex,
+    };
+  }
+
+  return {
+    ok: true,
+    platform: 'instagram',
+    type: items.length > 1 ? 'CAROUSEL' : items[0].kind,
+    items,
+    totalAvailable: items.length,
+    requestedIndex: null,
+  };
+}
+
+/**
+ * Resolves public Instagram posts/carousels (including photo slides where yt-dlp normally
+ * errors with "No video formats found") via anonymous `yt-dlp --ignore-no-formats-error --dump-single-json`.
+ * Strictly zero cookies, zero login, zero CAPTCHA/rate-limit bypass.
+ */
+export async function resolveInstagramMediaViaYtDlp(
+  caps: BotPlatformCapabilities,
+  rawUrl: string,
+  requestedIndex: number | null = null,
+  opts?: { timeoutMs?: number }
+): Promise<CarouselResolutionResult> {
+  const resolved = resolveYtDlpInvocation(caps);
+  if (!resolved.ok) {
+    return {
+      ok: false,
+      platform: 'instagram',
+      type: 'CAROUSEL',
+      items: [],
+      totalAvailable: 0,
+      requestedIndex,
+      errorCode: 'UNAVAILABLE',
+      errorMessage: resolved.errorMessage ?? 'yt-dlp is not available for Instagram carousel fallback.',
+    };
+  }
+  try {
+    const res = await runMediaCommand(
+      resolved.command,
+      [
+        ...resolved.prefixArgs,
+        '--no-warnings',
+        '--ignore-no-formats-error',
+        '--dump-single-json',
+        '--no-download',
+        '--socket-timeout',
+        '15',
+        '--retries',
+        '1',
+        rawUrl,
+      ],
+      { timeoutMs: opts?.timeoutMs ?? 45_000, retries: 0, maxBuffer: 12 * 1024 * 1024 }
+    );
+    return parseYtDlpInstagramJson(res.stdout, requestedIndex);
+  } catch (err) {
+    const classified = classifyYtDlpError(err);
+    const mappedCode: CarouselResolutionResult['errorCode'] =
+      classified.category === 'BOT_VERIFICATION'
+        ? 'BOT_VERIFICATION'
+        : classified.category === 'LOGIN_REQUIRED'
+          ? 'LOGIN_REQUIRED'
+          : classified.category === 'PRIVATE_VIDEO'
+            ? 'PRIVATE_VIDEO'
+            : classified.category === 'RATE_LIMITED'
+              ? 'RATE_LIMITED'
+              : classified.category === 'UNSUPPORTED_FORMAT'
+                ? 'UNSUPPORTED_FORMAT'
+                : classified.category === 'NETWORK_ERROR'
+                  ? 'NETWORK_ERROR'
+                  : 'UNAVAILABLE';
+    return {
+      ok: false,
+      platform: 'instagram',
+      type: 'CAROUSEL',
+      items: [],
+      totalAvailable: 0,
+      requestedIndex,
+      errorCode: mappedCode,
+      errorMessage: classified.userMessage,
     };
   }
 }
@@ -1313,3 +1792,146 @@ export async function sendCarouselGradually(
   }
   return { sent, failed, errors };
 }
+
+export interface CarouselDeliveryItemResult {
+  index: number;
+  kind: 'IMAGE' | 'VIDEO';
+  ok: boolean;
+  messageId: string | null;
+  error: string | null;
+}
+
+export interface CarouselDeliverySummary {
+  total: number;
+  sent: number;
+  acknowledged: number;
+  failed: number;
+  itemResults: CarouselDeliveryItemResult[];
+  errors: string[];
+}
+
+/**
+ * Sequentially downloads, validates, and delivers ALL resolved Instagram carousel items
+ * (images + videos in original order) with strict per-item acknowledgement verification
+ * and fault isolation. Never crops images, never converts videos to photos, never drops
+ * remaining items when one item fails, and spaces sends politely without parallel bursts.
+ */
+export async function deliverInstagramCarouselItems(
+  items: ResolvedCarouselItem[],
+  opts: {
+    accountId: string;
+    capabilities: BotPlatformCapabilities;
+    maxVideoBytes: number;
+    sendMedia: (payload: {
+      kind: 'image' | 'video';
+      buffer: Buffer;
+      mimeType: string;
+      fileName: string;
+    }) => Promise<{ messageId: string | null; confirmed: boolean; error?: string | null }>;
+    fetchImpl?: FetchLike;
+    delayMs?: number;
+    videoTimeoutMs?: number;
+  }
+): Promise<CarouselDeliverySummary> {
+  const delayMs = opts.delayMs ?? 350;
+  let sent = 0;
+  let acknowledged = 0;
+  let failed = 0;
+  const itemResults: CarouselDeliveryItemResult[] = [];
+  const errors: string[] = [];
+
+  const igTempDir = items.some((i) => i.kind === 'VIDEO')
+    ? createAccountMediaTempDir(opts.accountId, 'ig-carousel')
+    : null;
+
+  try {
+    for (let pos = 0; pos < items.length; pos += 1) {
+      const item = items[pos];
+      if (pos > 0 && delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      try {
+        if (item.kind === 'IMAGE') {
+          const img = await fetchValidatedImage(item.url, { fetchImpl: opts.fetchImpl });
+          const sendRes = await opts.sendMedia({
+            kind: 'image',
+            buffer: img.buffer,
+            mimeType: img.mimeType,
+            fileName: `slide-${item.index}.${img.ext}`,
+          });
+          if (!sendRes || sendRes.confirmed !== true || !sendRes.messageId) {
+            throw new Error(sendRes?.error || 'WhatsApp did not acknowledge image delivery.');
+          }
+          sent += 1;
+          acknowledged += 1;
+          itemResults.push({
+            index: item.index,
+            kind: 'IMAGE',
+            ok: true,
+            messageId: sendRes.messageId,
+            error: null,
+          });
+        } else {
+          if (!igTempDir) {
+            throw new Error('Video temporary directory is unavailable.');
+          }
+          const vid = await fetchValidatedMediaToFile(item.url, igTempDir, {
+            expectedKind: 'VIDEO',
+            maxBytes: opts.maxVideoBytes,
+            fetchImpl: opts.fetchImpl,
+          });
+          const playable = await ensurePlayableWhatsAppMp4(opts.capabilities, vid.filePath, igTempDir, {
+            timeoutMs: opts.videoTimeoutMs ?? 120_000,
+          });
+          if (!playable.ok) {
+            throw new Error(playable.error || 'Video slide failed MP4 integrity verification.');
+          }
+          const buffer = fs.readFileSync(playable.filePath);
+          const sendRes = await opts.sendMedia({
+            kind: 'video',
+            buffer,
+            mimeType: playable.mimeType,
+            fileName: `slide-${item.index}.mp4`,
+          });
+          if (!sendRes || sendRes.confirmed !== true || !sendRes.messageId) {
+            throw new Error(sendRes?.error || 'WhatsApp did not acknowledge video delivery.');
+          }
+          sent += 1;
+          acknowledged += 1;
+          itemResults.push({
+            index: item.index,
+            kind: 'VIDEO',
+            ok: true,
+            messageId: sendRes.messageId,
+            error: null,
+          });
+        }
+      } catch (itemErr) {
+        const msg = sanitizeErrorMessage(itemErr);
+        failed += 1;
+        errors.push(`Slide ${item.index}: ${msg}`);
+        itemResults.push({
+          index: item.index,
+          kind: item.kind,
+          ok: false,
+          messageId: null,
+          error: msg,
+        });
+      }
+    }
+  } finally {
+    if (igTempDir) {
+      fs.rmSync(igTempDir, { recursive: true, force: true });
+    }
+  }
+
+  return {
+    total: items.length,
+    sent,
+    acknowledged,
+    failed,
+    itemResults,
+    errors,
+  };
+}
+

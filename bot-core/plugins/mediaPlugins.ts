@@ -20,14 +20,17 @@ import { validateExternalHttpUrl } from '../security.ts';
 import { withDecryptedCookiesFile } from './cookiesHelper.ts';
 import { classifyYtDlpError } from './ytdlpHelper.ts';
 import {
+  classifyPublicFetchError,
   createAccountMediaTempDir,
+  deliverInstagramCarouselItems,
   detectMediaFileSignature,
   detectMediaSignature,
   ensurePlayableWhatsAppMp4,
   fetchValidatedImage,
-  fetchValidatedMediaToFile,
+  parseDlCommandInput,
   resolveCanonicalRedirectUrl,
   resolveInstagramMediaItems,
+  resolveInstagramMediaViaYtDlp,
   resolveMediaSourceType,
   resolveTikTokPhotoCarousel,
   sendCarouselGradually,
@@ -701,17 +704,18 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
           'pin',
           'pinterest',
         ],
-        description: 'Download video from a supported HTTP(S) URL via yt-dlp multi-attempt fallback.',
-        usage: '.dl <https://...>',
+        description: 'Download video or carousel media from a supported HTTP(S) URL.',
+        usage: '.dl <https://...> [--slide=N]',
         category: 'Download',
         permission: 'all',
         requires: ['yt-dlp'],
         handler: async (ctx) => {
           if (!ctx.rawArgs) {
-            await ctx.reply(`Usage: ${ctx.prefix}${ctx.command} <url>`);
+            await ctx.reply(`Usage: ${ctx.prefix}${ctx.command} <url> [--slide=N]`);
             return;
           }
-          const check = validateExternalHttpUrl(ctx.rawArgs);
+          const dlInput = parseDlCommandInput(ctx.rawArgs);
+          const check = validateExternalHttpUrl(dlInput.url);
           if (!check.ok) {
             await ctx.reply(`[RESOLVER] ${check.error}`);
             return;
@@ -765,88 +769,81 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
             return;
           }
 
-          // 2. Instagram Photo / Carousel (/p/...) with optional ?img_index=N (supports mixed photo+video slides)
+          // 2. Instagram Photo / Carousel (/p/...) — sends ALL slides by default (never filtered by URL ?img_index=).
+          //    Single-slide selection only activates when explicitly passed (e.g. `--slide=3`, `--index=3`, or trailing `3`).
           if (sourceInfo.isInstagramPost) {
-            if (sourceInfo.invalidImgIndex) {
-              await ctx.reply('[RESOLVER:INDEX_OUT_OF_RANGE] Invalid img_index parameter; use a positive integer (1, 2, 3, ...).');
+            if (dlInput.invalidSlideIndex) {
+              await ctx.reply('[RESOLVER:INDEX_OUT_OF_RANGE] Invalid slide selection; use a positive integer (e.g., --slide=3).');
               return;
             }
-            const igResolved = await resolveInstagramMediaItems(urlStr, sourceInfo.imgIndex);
+            const explicitIndex = dlInput.explicitSlideIndex;
+            let igResolved = await resolveInstagramMediaItems(urlStr, explicitIndex);
+            // Instagram's public HTML SPA shell often omits carousel JSON; fall back to anonymous
+            // yt-dlp metadata extraction (no cookies, no login/CAPTCHA bypass) before giving up.
+            if (!igResolved.ok && igResolved.errorCode === 'UNAVAILABLE' && ctx.capabilities.ytDlp) {
+              igResolved = await resolveInstagramMediaViaYtDlp(ctx.capabilities, urlStr, explicitIndex);
+            }
             if (igResolved.ok) {
-              let sent = 0;
-              let failed = 0;
-              const errors: string[] = [];
-              const igTempDir = igResolved.items.some((i) => i.kind === 'VIDEO')
-                ? createAccountMediaTempDir(ctx.accountId, 'ig-carousel')
-                : null;
-              try {
-                for (const item of igResolved.items) {
-                  try {
-                    if (item.kind === 'IMAGE') {
-                      const img = await fetchValidatedImage(item.url);
-                      const sendRes = await ctx.sendMedia({
-                        kind: 'image',
-                        buffer: img.buffer,
-                        mimeType: img.mimeType,
-                        fileName: `slide-${item.index}.${img.ext}`,
-                      });
-                      if (sendRes && sendRes.confirmed === false) {
-                        throw new Error(sendRes.error || 'WhatsApp did not acknowledge image delivery.');
-                      }
-                      sent += 1;
-                    } else if (igTempDir) {
-                      const vid = await fetchValidatedMediaToFile(item.url, igTempDir, {
-                        expectedKind: 'VIDEO',
-                        maxBytes: ctx.config.unlimitedMedia !== false ? 100 * 1024 * 1024 : ctx.config.maxMb * 1024 * 1024,
-                      });
-                      const playable = await ensurePlayableWhatsAppMp4(ctx.capabilities, vid.filePath, igTempDir, {
-                        timeoutMs: 120_000,
-                      });
-                      if (!playable.ok) {
-                        throw new Error(playable.error || 'Video slide failed MP4 integrity verification.');
-                      }
-                      const buffer = fs.readFileSync(playable.filePath);
-                      const sendRes = await ctx.sendMedia({
-                        kind: 'video',
-                        buffer,
-                        mimeType: playable.mimeType,
-                        fileName: `slide-${item.index}.mp4`,
-                      });
-                      if (sendRes && sendRes.confirmed === false) {
-                        throw new Error(sendRes.error || 'WhatsApp did not acknowledge video delivery.');
-                      }
-                      sent += 1;
-                    }
-                  } catch (itemErr) {
-                    failed += 1;
-                    errors.push(`Slide ${item.index}: ${sanitizeErrorMessage(itemErr)}`);
-                  }
-                }
-              } finally {
-                if (igTempDir) {
-                  fs.rmSync(igTempDir, { recursive: true, force: true });
-                }
-              }
-              if (sent === 0) {
+              const delivery = await deliverInstagramCarouselItems(igResolved.items, {
+                accountId: ctx.accountId,
+                capabilities: ctx.capabilities,
+                maxVideoBytes: ctx.config.unlimitedMedia !== false ? 100 * 1024 * 1024 : ctx.config.maxMb * 1024 * 1024,
+                sendMedia: (payload) => ctx.sendMedia(payload),
+              });
+              if (delivery.sent === 0) {
                 await ctx.reply(
-                  `[DOWNLOAD:UNAVAILABLE] Failed to download/deliver Instagram media (${errors[0] ?? 'no valid media bytes'}).`
+                  `[DOWNLOAD:UNAVAILABLE] Failed to deliver Instagram media (0/${delivery.total} sent, ${delivery.failed} failed): ${delivery.errors[0] ?? 'no valid media bytes'}`
                 );
-              } else if (failed > 0) {
-                await ctx.reply(`Sent ${sent}/${igResolved.items.length} Instagram item(s). ${failed} item(s) failed.`);
+              } else if (delivery.failed > 0) {
+                await ctx.reply(
+                  `Sent ${delivery.sent}/${delivery.total} Instagram item(s) (${delivery.acknowledged} acknowledged). ${delivery.failed} failed: ${delivery.errors.slice(0, 3).join('; ')}`
+                );
+              } else if (delivery.total > 1) {
+                await ctx.reply(
+                  `Sent ${delivery.sent}/${delivery.total} Instagram item(s) (${delivery.acknowledged} acknowledged, 0 failed).`
+                );
               }
               return;
-            } else if (igResolved.errorCode === 'INDEX_OUT_OF_RANGE') {
-              await ctx.reply(`[RESOLVER:INDEX_OUT_OF_RANGE] ${igResolved.errorMessage}`);
-              return;
-            } else if (
+            }
+            if (
+              igResolved.errorCode === 'INDEX_OUT_OF_RANGE' ||
               igResolved.errorCode === 'BOT_VERIFICATION' ||
               igResolved.errorCode === 'PRIVATE_VIDEO' ||
-              igResolved.errorCode === 'LOGIN_REQUIRED'
+              igResolved.errorCode === 'LOGIN_REQUIRED' ||
+              igResolved.errorCode === 'RATE_LIMITED' ||
+              !ctx.capabilities.ytDlp
             ) {
-              await ctx.reply(`[RESOLVER:${igResolved.errorCode}] ${igResolved.errorMessage}`);
+              await ctx.reply(`[RESOLVER:${igResolved.errorCode ?? 'UNAVAILABLE'}] ${igResolved.errorMessage ?? 'Instagram post is unavailable anonymously.'}`);
               return;
             }
             // Otherwise fall through to yt-dlp for public video posts
+          }
+
+          // 3. Direct public image/GIF URLs — validate magic bytes and send directly (never FFmpeg video)
+          if (sourceInfo.platform === 'other' && (sourceInfo.type === 'IMAGE' || sourceInfo.type === 'GIF')) {
+            try {
+              const img = await fetchValidatedImage(urlStr, {
+                maxBytes: ctx.config.unlimitedMedia !== false ? 25 * 1024 * 1024 : Math.min(ctx.config.maxMb, 25) * 1024 * 1024,
+              });
+              const sendRes = await ctx.sendMedia({
+                kind: 'image',
+                buffer: img.buffer,
+                mimeType: img.mimeType,
+                fileName: `media.${img.ext}`,
+              });
+              if (sendRes && sendRes.confirmed === false) {
+                await ctx.reply(
+                  `[SEND] Image downloaded but WhatsApp did not confirm delivery: ${sendRes.error ?? 'missing acknowledgement ID.'}`
+                );
+              }
+            } catch (imgErr) {
+              const classified = classifyPublicFetchError(imgErr);
+              const isCorrupt = /not a valid image/i.test(classified.message);
+              const code = isCorrupt ? 'CORRUPT_MEDIA' : classified.errorCode;
+              const stage = isCorrupt ? 'VALIDATION' : code === 'NETWORK_ERROR' ? 'DOWNLOAD' : 'RESOLVER';
+              await ctx.reply(`[${stage}:${code}] ${classified.message}`);
+            }
+            return;
           }
 
           if (!ctx.capabilities.ytDlp) {
@@ -883,7 +880,7 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
             } catch (err) {
               const classified = classifyYtDlpError(err, { prefix: ctx.prefix });
               const stage =
-                /BOT_VERIFICATION|LOGIN_REQUIRED|PRIVATE_VIDEO|UNSUPPORTED_FORMAT|UNAVAILABLE/.test(classified.category)
+                /BOT_VERIFICATION|LOGIN_REQUIRED|PRIVATE_VIDEO|RATE_LIMITED|UNSUPPORTED_FORMAT|UNAVAILABLE/.test(classified.category)
                   ? 'RESOLVER'
                   : classified.category === 'FFMPEG_ERROR'
                     ? 'CONVERSION'

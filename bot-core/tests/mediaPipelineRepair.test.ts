@@ -4,16 +4,23 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  classifyPublicFetchError,
   createAccountMediaTempDir,
+  deliverInstagramCarouselItems,
   detectMediaSignature,
   ensurePlayableWhatsAppMp4,
   fetchValidatedImage,
   fetchValidatedMediaToFile,
   hasMp4FastStart,
+  parseDlCommandInput,
   parseInstagramMediaHtml,
   parseTikTokPhotoHtml,
+  parseYtDlpInstagramJson,
+  pickBestInstagramThumbnailUrl,
   resolveCanonicalRedirectUrl,
+  resolveInstagramMediaItems,
   resolveMediaSourceType,
+  resolveTikTokPhotoCarousel,
   sendCarouselGradually,
 } from '../mediaPipeline.ts';
 import { MediaEngine } from '../mediaEngine.ts';
@@ -91,7 +98,8 @@ test('resolveMediaSourceType: accurately classifies TikTok photo/video, Instagra
   assert.equal(igCarousel.platform, 'instagram');
   assert.equal(igCarousel.isInstagramPost, true);
   assert.equal(igCarousel.imgIndex, 3);
-  assert.equal(igCarousel.type, 'IMAGE');
+  // Default /p/ posts stay CAROUSEL even when share URL includes ?img_index=3
+  assert.equal(igCarousel.type, 'CAROUSEL');
 
   const igCarouselAll = resolveMediaSourceType('https://www.instagram.com/p/DZwjB-jEw0B/');
   assert.equal(igCarouselAll.platform, 'instagram');
@@ -638,19 +646,27 @@ test('.s+a local execution: reply/caption video with audio, missing audio fallba
   }
 });
 
-test('.dl validation: invalid img_index rejected cleanly and unconfirmed send never fakes success', async () => {
+test('.dl validation: invalid explicit slide selector rejected cleanly while URL query ?img_index=0 does not break default carousel', async () => {
   const media = new MediaEngine();
   const plugins = createMediaPlugins(media);
   const dlPlugin = plugins.find((p) => p.id === 'download')!;
   const dlCmd = dlPlugin.commands.find((c) => c.name === 'dl')!;
 
-  const badIdx = makeMinimalCtx(
-    { command: 'dl', rawArgs: 'https://www.instagram.com/p/DZwjB-jEw0B/?img_index=0' },
+  const badExplicitFlag = makeMinimalCtx(
+    { command: 'dl', rawArgs: 'https://www.instagram.com/p/DZwjB-jEw0B/ --slide=0' },
     media
   );
-  await dlCmd.handler(badIdx.ctx);
-  assert.ok(badIdx.replies.some((r) => /INDEX_OUT_OF_RANGE/i.test(r)));
-  assert.equal(badIdx.sentMedia.length, 0);
+  await dlCmd.handler(badExplicitFlag.ctx);
+  assert.ok(badExplicitFlag.replies.some((r) => /INDEX_OUT_OF_RANGE/i.test(r)));
+  assert.equal(badExplicitFlag.sentMedia.length, 0);
+
+  const badExplicitPos = makeMinimalCtx(
+    { command: 'dl', rawArgs: 'https://www.instagram.com/p/DZwjB-jEw0B/ --index=abc' },
+    media
+  );
+  await dlCmd.handler(badExplicitPos.ctx);
+  assert.ok(badExplicitPos.replies.some((r) => /INDEX_OUT_OF_RANGE/i.test(r)));
+  assert.equal(badExplicitPos.sentMedia.length, 0);
 });
 
 test('Instagram parser: checkpoint/CAPTCHA challenges classify as BOT_VERIFICATION', () => {
@@ -662,4 +678,431 @@ test('Instagram parser: checkpoint/CAPTCHA challenges classify as BOT_VERIFICATI
   assert.equal(captchaRes.ok, false);
   assert.equal(captchaRes.errorCode, 'BOT_VERIFICATION');
 });
+
+test('False-positive BOT_VERIFICATION regression: webpack/SDK config strings never mask TikTok or Instagram payloads', () => {
+  // 1. TikTok HTML with webpack "captcha-ie" chunk manifest + real slides -> PASS
+  const ttWithChunkAndSlides = `
+    <html><head><title>TikTok - Make Your Day</title></head><body>
+      <script>{"chunks":{"captcha-ie":["static/js/async/captcha-ie.dda808ed.js"],"captcha-in":["static/js/async/captcha-in.js"]}}</script>
+      <script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">${JSON.stringify({
+        __DEFAULT_SCOPE__: {
+          'webapp.video-detail': {
+            itemInfo: {
+              itemStruct: {
+                imagePost: {
+                  images: [
+                    { imageURL: { urlList: ['https://p16-sign.tiktokcdn.com/real1.webp'] } },
+                    { imageURL: { urlList: ['https://p16-sign.tiktokcdn.com/real2.webp'] } },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      })}</script>
+    </body></html>`;
+  const ttOk = parseTikTokPhotoHtml(ttWithChunkAndSlides);
+  assert.equal(ttOk.ok, true);
+  assert.equal(ttOk.type, 'CAROUSEL');
+  assert.equal(ttOk.items.length, 2);
+
+  // 2. TikTok empty SPA shell with webpack "captcha-ie" & i18n "This account is private" -> UNAVAILABLE (not BOT_VERIFICATION or PRIVATE_VIDEO)
+  const ttShell = `
+    <html><head><title>TikTok - Make Your Day</title></head><body>
+      <script>{"captcha-ie":["static/js/async/captcha-ie.dda808ed.js"],"This account is private":"This account is private"}</script>
+      <script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">${JSON.stringify({
+        __DEFAULT_SCOPE__: { 'webapp.app-context': { botType: 'others' } },
+      })}</script>
+    </body></html>`;
+  const ttShellRes = parseTikTokPhotoHtml(ttShell);
+  assert.equal(ttShellRes.ok, false);
+  assert.equal(ttShellRes.errorCode, 'UNAVAILABLE');
+
+  // 3. Real TikTok CAPTCHA DOM container -> BOT_VERIFICATION
+  const ttRealCaptcha = '<html><head><title>Security Check</title></head><body><div id="captcha-verify-image"></div></body></html>';
+  assert.equal(parseTikTokPhotoHtml(ttRealCaptcha).errorCode, 'BOT_VERIFICATION');
+
+  // 4. TikTok structured statusCode 10204 -> PRIVATE_VIDEO; 10202 -> UNAVAILABLE
+  const ttPriv = `<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">${JSON.stringify({
+    __DEFAULT_SCOPE__: { 'webapp.video-detail': { statusCode: 10204 } },
+  })}</script>`;
+  assert.equal(parseTikTokPhotoHtml(ttPriv).errorCode, 'PRIVATE_VIDEO');
+  const ttGone = `<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">${JSON.stringify({
+    __DEFAULT_SCOPE__: { 'webapp.video-detail': { statusCode: 10202 } },
+  })}</script>`;
+  assert.equal(parseTikTokPhotoHtml(ttGone).errorCode, 'UNAVAILABLE');
+
+  // 5. Instagram SPA shell containing "arkose_captcha" / "google_recaptcha" SDK names -> UNAVAILABLE (not BOT_VERIFICATION)
+  const igShell = `
+    <html><head><title>Instagram</title></head><body>
+      <script>["amazon_media","arkose_captcha","google_recaptcha","whatsapp_arkose_captcha"]</script>
+    </body></html>`;
+  const igShellRes = parseInstagramMediaHtml(igShell, 3);
+  assert.equal(igShellRes.ok, false);
+  assert.equal(igShellRes.errorCode, 'UNAVAILABLE');
+
+  // 6. Instagram JSON login_required -> LOGIN_REQUIRED
+  assert.equal(parseInstagramMediaHtml('{"message":"login_required","status":"fail"}', 3).errorCode, 'LOGIN_REQUIRED');
+});
+
+test('parseYtDlpInstagramJson & pickBestInstagramThumbnailUrl: prefers full-res uncropped URL, preserves order, handles mixed media and img_index', () => {
+  const best = pickBestInstagramThumbnailUrl([
+    { url: 'https://scontent.cdninstagram.com/v/t51/img.webp?stp=dst-webp_s320x320' },
+    { url: 'https://scontent.cdninstagram.com/v/t51/img.webp?stp=c0.236.1440.1440a_dst-webp_s1080x1080' },
+    { url: 'https://scontent.cdninstagram.com/v/t51/img_orig.webp' },
+    { url: 'https://scontent.cdninstagram.com/v/t51/img.webp?stp=dst-webp_p1080x1080' },
+  ]);
+  assert.equal(best, 'https://scontent.cdninstagram.com/v/t51/img_orig.webp');
+
+  const mixedPayload = JSON.stringify({
+    _type: 'playlist',
+    id: 'DZwjB-jEw0B',
+    entries: [
+      {
+        id: 's1',
+        formats: [],
+        thumbnails: [
+          { url: 'https://scontent.cdninstagram.com/s1_orig.webp' },
+          { url: 'https://scontent.cdninstagram.com/s1_small.webp?stp=dst-webp_s320x320' },
+        ],
+      },
+      {
+        id: 's2',
+        formats: [
+          { ext: 'mp4', vcodec: 'avc1', acodec: 'mp4a', height: 1080, url: 'https://scontent.cdninstagram.com/s2.mp4' },
+        ],
+      },
+      {
+        id: 's3',
+        formats: [],
+        thumbnails: [
+          { url: 'https://scontent.cdninstagram.com/s3_orig.webp' },
+          { url: 'https://scontent.cdninstagram.com/s3_crop.webp?stp=c0.236.1440.1440a_dst-webp_s1080x1080' },
+        ],
+      },
+    ],
+  });
+
+  const all = parseYtDlpInstagramJson(mixedPayload, null);
+  assert.equal(all.ok, true);
+  assert.equal(all.type, 'CAROUSEL');
+  assert.deepEqual(
+    all.items.map((i) => ({ index: i.index, kind: i.kind, url: i.url })),
+    [
+      { index: 1, kind: 'IMAGE', url: 'https://scontent.cdninstagram.com/s1_orig.webp' },
+      { index: 2, kind: 'VIDEO', url: 'https://scontent.cdninstagram.com/s2.mp4' },
+      { index: 3, kind: 'IMAGE', url: 'https://scontent.cdninstagram.com/s3_orig.webp' },
+    ]
+  );
+
+  const slide3 = parseYtDlpInstagramJson(mixedPayload, 3);
+  assert.equal(slide3.ok, true);
+  assert.equal(slide3.items.length, 1);
+  assert.equal(slide3.items[0].index, 3);
+  assert.equal(slide3.items[0].url, 'https://scontent.cdninstagram.com/s3_orig.webp');
+
+  const oor = parseYtDlpInstagramJson(mixedPayload, 9);
+  assert.equal(oor.ok, false);
+  assert.equal(oor.errorCode, 'INDEX_OUT_OF_RANGE');
+
+  const invalidJson = parseYtDlpInstagramJson('not-json', null);
+  assert.equal(invalidJson.ok, false);
+  assert.equal(invalidJson.errorCode, 'UNAVAILABLE');
+});
+
+test('HTTP status classification, RATE_LIMITED non-retry policy, bounded 5xx retry, and unconfirmed send failure', async () => {
+  // 1. RATE_LIMITED (429) -> zero retry
+  let calls429 = 0;
+  const res429 = await resolveTikTokPhotoCarousel('https://www.tiktok.com/@u/photo/123', async () => {
+    calls429 += 1;
+    return new Response('Too many requests', { status: 429 });
+  });
+  assert.equal(res429.ok, false);
+  assert.equal(res429.errorCode, 'RATE_LIMITED');
+  assert.equal(calls429, 1);
+
+  // 2. LOGIN_REQUIRED (401) -> zero retry
+  let calls401 = 0;
+  const res401 = await resolveInstagramMediaItems('https://www.instagram.com/p/abc/', null, async () => {
+    calls401 += 1;
+    return new Response('Unauthorized', { status: 401 });
+  });
+  assert.equal(res401.ok, false);
+  assert.equal(res401.errorCode, 'LOGIN_REQUIRED');
+  assert.equal(calls401, 1);
+
+  // 3. UNAVAILABLE (404) -> zero retry
+  let calls404 = 0;
+  const res404 = await resolveInstagramMediaItems('https://www.instagram.com/p/missing/', null, async () => {
+    calls404 += 1;
+    return new Response('Not Found', { status: 404 });
+  });
+  assert.equal(res404.ok, false);
+  assert.equal(res404.errorCode, 'UNAVAILABLE');
+  assert.equal(calls404, 1);
+
+  // 4. Transient 503 -> bounded single retry succeeds
+  let calls503 = 0;
+  const resRetry = await resolveTikTokPhotoCarousel('https://www.tiktok.com/@u/photo/456', async () => {
+    calls503 += 1;
+    if (calls503 === 1) return new Response('Service Unavailable', { status: 503 });
+    return new Response(
+      `<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">${JSON.stringify({
+        __DEFAULT_SCOPE__: {
+          'webapp.video-detail': {
+            itemInfo: { itemStruct: { imagePost: { images: [{ imageURL: { urlList: ['https://p16.tiktokcdn.com/a.jpg'] } }] } } },
+          },
+        },
+      })}</script>`,
+      { status: 200 }
+    );
+  });
+  assert.equal(calls503, 2);
+  assert.equal(resRetry.ok, true);
+  assert.equal(resRetry.items.length, 1);
+
+  // 5. Timeout classification
+  const timeoutCls = classifyPublicFetchError(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+  assert.equal(timeoutCls.errorCode, 'NETWORK_ERROR');
+
+  // 6. yt-dlp RATE_LIMITED classification & never retryable
+  const ytRate = classifyYtDlpError({ stderr: 'ERROR: HTTP Error 429: Too Many Requests' });
+  assert.equal(ytRate.category, 'RATE_LIMITED');
+  assert.equal(isRetryableYtDlpError({ stderr: 'ERROR: HTTP Error 429: Too Many Requests' }), false);
+
+  // 7. sendCarouselGradually never fakes success when WhatsApp send fails / is unconfirmed
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  const failSendSummary = await sendCarouselGradually(
+    [{ index: 1, url: 'https://example.com/ok.png', kind: 'IMAGE' }],
+    async () => {
+      throw new Error('WhatsApp did not acknowledge image delivery.');
+    },
+    { fetchImpl: async () => new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } }) }
+  );
+  assert.equal(failSendSummary.sent, 0);
+  assert.equal(failSendSummary.failed, 1);
+});
+
+test('Instagram carousel .dl regression: ?img_index=3&avpt=... sends ALL 7 slides sequentially with ack verification', async () => {
+  const media = new MediaEngine();
+  const caps = media.getCapabilities();
+  assert.ok(caps.ffmpeg && caps.ffprobe, 'FFmpeg/FFprobe required for mixed video slide verification');
+  const plugins = createMediaPlugins(media);
+  const dlPlugin = plugins.find((p) => p.id === 'download')!;
+  const dlCmd = dlPlugin.commands.find((c) => c.name === 'dl')!;
+
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  const sevenUrls = Array.from({ length: 7 }, (_, i) => `https://scontent.cdninstagram.com/v/t51/dzwj-slide-${i + 1}.png`);
+  const sevenHtml = `<script>${JSON.stringify({
+    edge_sidecar_to_children: {
+      edges: sevenUrls.map((url) => ({ node: { is_video: false, display_url: url } })),
+    },
+  })}</script>`;
+
+  // 1. parseDlCommandInput ignores URL query ?img_index=3 and only activates explicit selectors
+  const defaultInput = parseDlCommandInput(
+    'https://www.instagram.com/p/DZwjB-jEw0B/?img_index=3&avpt=MWptZnoweTltNnhscw=='
+  );
+  assert.equal(defaultInput.explicitSlideIndex, null);
+  assert.equal(defaultInput.invalidSlideIndex, false);
+  assert.equal(parseDlCommandInput('https://www.instagram.com/p/DZwjB-jEw0B/ --slide=3').explicitSlideIndex, 3);
+  assert.equal(parseDlCommandInput('https://www.instagram.com/p/DZwjB-jEw0B/ --index 5').explicitSlideIndex, 5);
+  assert.equal(parseDlCommandInput('https://www.instagram.com/p/DZwjB-jEw0B/ 2').explicitSlideIndex, 2);
+  assert.equal(parseDlCommandInput('https://www.instagram.com/p/DZwjB-jEw0B/ 0').invalidSlideIndex, true);
+
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes('instagram.com/p/DZwjB-jEw0B')) {
+        return new Response(sevenHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      if (u.includes('scontent.cdninstagram.com/v/t51/dzwj-slide-')) {
+        return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } });
+      }
+      throw new Error(`Unexpected fetch URL in unit test: ${u}`);
+    }) as typeof fetch;
+
+    // 2. End-to-end .dl with ?img_index=3&avpt=... -> ALL 7 slides sent & acknowledged in order
+    const callOrder: string[] = [];
+    const ackIds: string[] = [];
+    const withImgIdx = makeMinimalCtx(
+      {
+        command: 'dl',
+        rawArgs: 'https://www.instagram.com/p/DZwjB-jEw0B/?img_index=3&avpt=MWptZnoweTltNnhscw==',
+        sendMedia: async (payload) => {
+          const name = payload.fileName ?? '';
+          callOrder.push(name);
+          const id = `ack-${callOrder.length}`;
+          ackIds.push(id);
+          return { messageId: id, confirmed: true, targetJid: '628111222333@s.whatsapp.net' };
+        },
+      },
+      media
+    );
+    await dlCmd.handler(withImgIdx.ctx);
+    assert.equal(callOrder.length, 7, 'All 7 carousel slides must invoke sendMedia even with ?img_index=3 in URL');
+    assert.equal(ackIds.length, 7, 'All 7 carousel deliveries must be acknowledged');
+    assert.deepEqual(
+      callOrder,
+      ['slide-1.png', 'slide-2.png', 'slide-3.png', 'slide-4.png', 'slide-5.png', 'slide-6.png', 'slide-7.png']
+    );
+    assert.ok(withImgIdx.replies.some((r) => /Sent 7\/7 Instagram item\(s\) \(7 acknowledged, 0 failed\)/i.test(r)));
+
+    // 3. End-to-end .dl WITHOUT img_index -> ALSO sends all 7 slides
+    const noIdxOrder: string[] = [];
+    const withoutImgIdx = makeMinimalCtx(
+      {
+        command: 'dl',
+        rawArgs: 'https://www.instagram.com/p/DZwjB-jEw0B/',
+        sendMedia: async (payload) => {
+          noIdxOrder.push(payload.fileName ?? '');
+          return { messageId: `ack-n-${noIdxOrder.length}`, confirmed: true, targetJid: '628111222333@s.whatsapp.net' };
+        },
+      },
+      media
+    );
+    await dlCmd.handler(withoutImgIdx.ctx);
+    assert.equal(noIdxOrder.length, 7);
+    assert.deepEqual(
+      noIdxOrder,
+      ['slide-1.png', 'slide-2.png', 'slide-3.png', 'slide-4.png', 'slide-5.png', 'slide-6.png', 'slide-7.png']
+    );
+
+    // 4. Explicit single-slide selection (--slide=3) -> ONLY slide 3 sent (1/1)
+    const explicitOrder: string[] = [];
+    const explicitSlide3 = makeMinimalCtx(
+      {
+        command: 'dl',
+        rawArgs: 'https://www.instagram.com/p/DZwjB-jEw0B/ --slide=3',
+        sendMedia: async (payload) => {
+          explicitOrder.push(payload.fileName ?? '');
+          return { messageId: 'ack-single-3', confirmed: true, targetJid: '628111222333@s.whatsapp.net' };
+        },
+      },
+      media
+    );
+    await dlCmd.handler(explicitSlide3.ctx);
+    assert.deepEqual(explicitOrder, ['slide-3.png']);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 5. Partial failure isolation (slide 2 fails fetch, slide 5 unconfirmed ack) -> remaining 5 STILL sent
+  const partialSendNames: string[] = [];
+  const partialSummary = await deliverInstagramCarouselItems(
+    sevenUrls.map((url, idx) => ({ index: idx + 1, url, kind: 'IMAGE' as const })),
+    {
+      accountId: 'test-ig-partial',
+      capabilities: caps,
+      maxVideoBytes: 20 * 1024 * 1024,
+      delayMs: 0,
+      fetchImpl: async (url) => {
+        if (url.includes('dzwj-slide-2')) return new Response('Not Found', { status: 404 });
+        return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } });
+      },
+      sendMedia: async (payload) => {
+        partialSendNames.push(payload.fileName);
+        if (payload.fileName === 'slide-5.png') {
+          return { messageId: null, confirmed: false, error: 'Missing WhatsApp ack' };
+        }
+        return { messageId: `ok-${payload.fileName}`, confirmed: true };
+      },
+    }
+  );
+  assert.equal(partialSummary.total, 7);
+  assert.equal(partialSendNames.length, 6, 'Slide 2 failed download; remaining 6 must still attempt send');
+  assert.equal(partialSummary.sent, 5);
+  assert.equal(partialSummary.acknowledged, 5);
+  assert.equal(partialSummary.failed, 2);
+  assert.deepEqual(
+    partialSummary.itemResults.filter((r) => r.ok).map((r) => r.index),
+    [1, 3, 4, 6, 7]
+  );
+
+  // 6. All deliveries fail / unconfirmed -> reported as failed, zero fake success
+  const allFailSummary = await deliverInstagramCarouselItems(
+    sevenUrls.map((url, idx) => ({ index: idx + 1, url, kind: 'IMAGE' as const })),
+    {
+      accountId: 'test-ig-allfail',
+      capabilities: caps,
+      maxVideoBytes: 20 * 1024 * 1024,
+      delayMs: 0,
+      fetchImpl: async () => new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } }),
+      sendMedia: async () => ({ messageId: null, confirmed: false, error: 'Socket rejected send' }),
+    }
+  );
+  assert.equal(allFailSummary.total, 7);
+  assert.equal(allFailSummary.sent, 0);
+  assert.equal(allFailSummary.acknowledged, 0);
+  assert.equal(allFailSummary.failed, 7);
+
+  // 7. Mixed carousel (IMAGE + VIDEO + IMAGE) preserves exact count, order, and media kinds
+  const tmpDir = createAccountMediaTempDir('test-ig-mixed-fixture', 'unit');
+  try {
+    const mp4Path = path.join(tmpDir, 'clip.mp4');
+    await runMediaCommand(
+      caps.ffmpeg!,
+      [
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'color=c=purple:s=160x160:d=1',
+        '-f',
+        'lavfi',
+        '-i',
+        'sine=frequency=440:duration=1',
+        '-shortest',
+        '-c:v',
+        'libx264',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        '-movflags',
+        '+faststart',
+        mp4Path,
+      ],
+      { timeoutMs: 20_000 }
+    );
+    const mp4Bytes = fs.readFileSync(mp4Path);
+    const mixedSent: Array<{ fileName: string; kind: string; mimeType: string }> = [];
+    const mixedSummary = await deliverInstagramCarouselItems(
+      [
+        { index: 1, url: 'https://scontent.cdninstagram.com/mix-1.png', kind: 'IMAGE' },
+        { index: 2, url: 'https://scontent.cdninstagram.com/mix-2.mp4', kind: 'VIDEO' },
+        { index: 3, url: 'https://scontent.cdninstagram.com/mix-3.png', kind: 'IMAGE' },
+      ],
+      {
+        accountId: 'test-ig-mixed',
+        capabilities: caps,
+        maxVideoBytes: 20 * 1024 * 1024,
+        delayMs: 0,
+        fetchImpl: async (url) =>
+          url.endsWith('.mp4')
+            ? new Response(mp4Bytes, { status: 200, headers: { 'content-type': 'video/mp4' } })
+            : new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } }),
+        sendMedia: async (payload) => {
+          mixedSent.push({ fileName: payload.fileName, kind: payload.kind, mimeType: payload.mimeType });
+          return { messageId: `mix-${mixedSent.length}`, confirmed: true };
+        },
+      }
+    );
+    assert.equal(mixedSummary.total, 3);
+    assert.equal(mixedSummary.sent, 3);
+    assert.equal(mixedSummary.acknowledged, 3);
+    assert.equal(mixedSummary.failed, 0);
+    assert.deepEqual(mixedSent, [
+      { fileName: 'slide-1.png', kind: 'image', mimeType: 'image/png' },
+      { fileName: 'slide-2.mp4', kind: 'video', mimeType: 'video/mp4' },
+      { fileName: 'slide-3.png', kind: 'image', mimeType: 'image/png' },
+    ]);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
+
 
