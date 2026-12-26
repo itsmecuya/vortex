@@ -647,6 +647,10 @@ test('RELEASE FINALIZATION: Offline Signer 8-channel alignment, PROJECT_CHECKPOI
   const signerVault = fs.readFileSync(path.join(signerBase, 'Services/Ed25519KeyVaultService.cs'), 'utf8');
   assert.match(signerVault, /DataProtectionScope\.CurrentUser/);
   assert.match(signerVault, /ZeroMemory/);
+  assert.match(signerVault, /outPrefix\.StartsWith\(vaultPrefix/);
+  const signerWindow = fs.readFileSync(path.join(signerBase, 'MainWindow.xaml.cs'), 'utf8');
+  assert.match(signerWindow, /_loadedVault\.VaultDirectory,\s*normalizedVaultDir/);
+  assert.equal(fs.existsSync(path.resolve(root, 'docs/WINDOWS_OFFLINE_SIGNER_GUIDE.md')), true);
 
   // 2. Persistent checkpoint JSON validity, hash parity, reconciled metadata, and zero secrets
   const checkpointRaw = fs.readFileSync(path.resolve(root, 'docs/PROJECT_CHECKPOINT.json'), 'utf8');
@@ -657,12 +661,15 @@ test('RELEASE FINALIZATION: Offline Signer 8-channel alignment, PROJECT_CHECKPOI
   assert.equal(checkpoint.debugApplicationId, 'wa.agent.cuya');
   assert.equal(checkpoint.releaseApplicationId, 'wa.agent.cuya');
   assert.equal(checkpoint.repositoryBranch, 'main');
-  assert.equal(checkpoint.githubVerificationStatus, 'NOT_VERIFIED_IN_CONTAINER');
+  assert.equal(checkpoint.githubVerificationStatus, 'VERIFIED');
+  assert.equal(checkpoint.commitPushStatus, 'VERIFIED');
+  assert.equal(checkpoint.lastKnownCommit, '8c4397128e180988cc1aae8160e7178533be9fef');
   assert.equal(checkpoint.currentManifestHash, EXPECTED_PINNED_SHA256);
   assert.equal(checkpoint.officialChannelCount, 8);
   assert.equal(checkpoint.integrityStatus, 'CHANNEL_INTEGRITY_SHA256_ONLY');
   assert.equal(checkpoint.signingStatus, 'NOT_PROVISIONED');
   assert.equal(checkpoint.androidBuildStatus, 'BLOCKED');
+  assert.equal(checkpoint.androidPipelineStatus, 'PENDING');
   assert.equal(checkpoint.deviceValidationStatus, 'NOT_TESTED');
   assert.equal(checkpoint.liveValidationStatus, 'NOT_TESTED');
   const pemMarker = ['-----BEGIN ', 'PRIVATE KEY-----'].join('');

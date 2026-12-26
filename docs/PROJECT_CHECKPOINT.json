@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "checkpointId": "wa-agent-v1.0.0-audit-reconciled-2026-12-26",
+  "checkpointId": "wa-agent-v1.0.0-offline-signer-ready-2026-12-26",
   "projectVersion": "1.0.0",
   "product": "WA AGENT",
   "applicationId": "wa.agent.cuya",
@@ -11,11 +11,12 @@
   "repositoryUrl": "https://github.com/itsmecuya/vortex",
   "repositoryBranch": "main",
   "gitLocalMetadata": "ABSENT_IN_CONTAINER",
-  "githubVerificationStatus": "NOT_VERIFIED_IN_CONTAINER",
-  "lastKnownCommit": "unverified (no .git or GitHub access in container)",
-  "commitPushStatus": "PENDING_EXTERNAL_VERIFICATION",
-  "updatedAtUtc": "2026-12-26T11:45:00Z",
-  "activePhase": "LOCAL_AUDIT_COMPLETE_PRE_SIGNING",
+  "githubVerificationStatus": "VERIFIED",
+  "commitPushStatus": "VERIFIED",
+  "lastKnownCommit": "8c4397128e180988cc1aae8160e7178533be9fef",
+  "verificationSource": "USER_VERIFIED_GITHUB_MAIN_COMMIT",
+  "updatedAtUtc": "2026-12-26T11:56:00Z",
+  "activePhase": "READY_FOR_OFFLINE_ED25519_SIGNING",
   "completedPhases": [
     "GITHUB_IMPORT_MIGRATION",
     "MANIFEST_CLEANUP_9_TO_8_CHANNELS",
@@ -27,14 +28,15 @@
     "ANDROID_SINGLE_APP_IDENTITY_RECONCILIATION",
     "STATIC_SECURITY_AND_READ_RECEIPT_AUDIT",
     "GITIGNORE_SECRET_HARDENING",
-    "WINDOWS_OFFLINE_SIGNER_SOURCE_COMPLETION",
+    "GITHUB_MAIN_COMMIT_VERIFIED",
+    "WINDOWS_OFFLINE_SIGNER_SOURCE_AUDIT_AND_HARDENING",
+    "WINDOWS_OFFLINE_SIGNER_VISUAL_GUI_GUIDE",
     "GITHUB_ACTIONS_RELEASE_APK_VALIDATION_HARDENING",
     "CROSS_PLATFORM_DOCUMENTATION_UPDATE",
     "CHECKPOINT_METADATA_RECONCILIATION"
   ],
   "pendingPhases": [
-    "VERIFY_LATEST_MAIN_COMMIT_SHA_ON_GITHUB",
-    "OFFLINE_ED25519_KEYGEN_AND_SIGNING_ON_TRUSTED_WINDOWS_OR_LOCAL_MACHINE",
+    "OFFLINE_ED25519_KEYGEN_AND_SIGNING_ON_TRUSTED_WINDOWS_MACHINE",
     "PUBLIC_KEY_ANCHOR_PROVISIONING_AND_RECHECK",
     "DOTNET_8_WPF_BUILD_OF_OFFLINE_SIGNER_ON_WINDOWS",
     "ANDROID_APK_DEBUG_AND_RELEASE_BUILD_ON_GITHUB_ACTIONS",
@@ -44,31 +46,22 @@
   ],
   "failedTests": [],
   "pendingTests": [
-    "Live WhatsApp server check for read-only QueryId 6388546374527196 (requires paired session)",
     "Windows .NET 8 WPF build & runtime smoke test for WaAgentOfflineSigner",
     "Android Gradle assembleDebug / assembleRelease & validate-apk.mjs on real APK",
+    "Live WhatsApp server check for read-only QueryId 6388546374527196 (requires paired session)",
     "Physical device install, localhost:4822 WebView, foreground service, reboot/battery, and 16 KB page test (Redmi Note 8 Pro Android 13, Xiaomi 14)"
   ],
   "changedFiles": [
-    "android/app/build.gradle.kts",
-    ".gitignore",
-    "tools/offline-signer/WaAgentOfflineSigner/Models/SignerModels.cs",
-    "tools/offline-signer/WaAgentOfflineSigner/Services/CanonicalManifestService.cs",
-    "tools/offline-signer/WaAgentOfflineSigner/Services/Ed25519KeyVaultService.cs",
-    "tools/offline-signer/WaAgentOfflineSigner/Services/ManifestVerificationService.cs",
-    "tools/offline-signer/WaAgentOfflineSigner/MainWindow.xaml",
     "tools/offline-signer/WaAgentOfflineSigner/MainWindow.xaml.cs",
+    "tools/offline-signer/WaAgentOfflineSigner/Services/Ed25519KeyVaultService.cs",
     "tools/offline-signer/README.md",
-    ".github/workflows/build-apk.yml",
-    "bot-core/mexProtocol.ts",
-    "README.md",
-    "bot-core/tests/channelIntegrityAndAutoFollow.test.ts",
+    "docs/WINDOWS_OFFLINE_SIGNER_GUIDE.md",
     "docs/PROJECT_CHECKPOINT.json",
     "docs/PROJECT_COMPLETION_STATUS.md",
     "docs/PROJECT_HANDOFF.md",
     "docs/FINAL_RELEASE_CHECKLIST.md",
     "docs/RESUME_INSTRUCTIONS.md",
-    "docs/RELEASE_NOTES_v1.0.0.md"
+    "bot-core/tests/channelIntegrityAndAutoFollow.test.ts"
   ],
   "currentManifestHash": "7e1751151dc347594b00456a2d1e444f67b8596b1ed98988d617a7a6509f6922",
   "officialChannelCount": 8,
@@ -76,16 +69,17 @@
   "integrityStatus": "CHANNEL_INTEGRITY_SHA256_ONLY",
   "signingStatus": "NOT_PROVISIONED",
   "androidBuildStatus": "BLOCKED",
+  "androidPipelineStatus": "PENDING",
   "offlineSignerBuildStatus": "BLOCKED",
   "deviceValidationStatus": "NOT_TESTED",
   "liveValidationStatus": "NOT_TESTED",
   "blockedActions": [
     "Production Ed25519 private key generation prohibited inside cloud workspace",
-    "Android APK compilation blocked: java/javac/gradle/adb/ANDROID_HOME missing in container",
     "Windows Offline Signer WPF compilation blocked: dotnet (.NET 8 SDK / net8.0-windows) missing in Linux container",
+    "Android APK compilation blocked: java/javac/gradle/adb/ANDROID_HOME missing in container",
+    "GitHub Actions workflow execution pending until offline Ed25519 signing is completed",
     "Physical device testing blocked: no adb / physical devices attached",
-    "Live WhatsApp protocol verification blocked: existing account s1-5a3f01 is unlinked and no mutations/messages are allowed",
-    "GitHub remote inspection/commit/push prohibited in this audit turn and unavailable via container CLI"
+    "Live WhatsApp protocol verification blocked: existing account s1-5a3f01 is unlinked and no mutations/messages are allowed"
   ],
-  "nextRecommendedAction": "Commit/push local audit updates (especially android/app/build.gradle.kts removing .debug suffix, .gitignore, and reconciled docs) to itsmecuya/vortex branch main via GitHub panel when ready, perform offline Ed25519 signing outside the repo, paste ONLY Base64 SPKI public key into channelPublicKey.ts and ChannelTrustAnchor.kt, verify check-anchors and npm test, then dispatch .github/workflows/build-apk.yml and execute physical device QA on Redmi Note 8 Pro (Android 13) and Xiaomi 14."
+  "nextRecommendedAction": "On Windows 10/11, follow the visual zero-terminal guide in tools/offline-signer/README.md to open WaAgentOfflineSigner.csproj in Visual Studio 2022, generate an offline DPAPI Ed25519 vault outside the repo, sign config/channels.manifest.json, export the public-only bundle to a separate folder, and paste ONLY the public key SPKI Base64 + channels.manifest.sig/.sha256 into the project."
 }

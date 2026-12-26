@@ -11,7 +11,6 @@ namespace WaAgentOfflineSigner;
 public partial class MainWindow : Window
 {
     private KeypairVaultInfo? _loadedVault;
-    private ManifestValidationResult? _loadedManifest;
 
     public MainWindow()
     {
@@ -156,7 +155,9 @@ public partial class MainWindow : Window
                 return;
             }
 
-            if (_loadedVault == null)
+            string normalizedVaultDir = PathSecurityGuard.NormalizeFullPath(vaultDir);
+            if (_loadedVault == null ||
+                !string.Equals(_loadedVault.VaultDirectory, normalizedVaultDir, StringComparison.OrdinalIgnoreCase))
             {
                 ApplyLoadedVault(Ed25519KeyVaultService.LoadVaultMetadata(vaultDir));
             }
@@ -260,7 +261,6 @@ public partial class MainWindow : Window
     private void LoadAndValidateManifest(string path)
     {
         var result = CanonicalManifestService.ValidateAndCanonicalizeFile(path);
-        _loadedManifest = result;
         ChannelsListBox.Items.Clear();
 
         if (!result.Ok)

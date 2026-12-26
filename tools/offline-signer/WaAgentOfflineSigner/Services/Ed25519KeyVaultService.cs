@@ -169,6 +169,18 @@ public static class Ed25519KeyVaultService
             string sigB64 = Convert.ToBase64String(sigBytes);
             string safeOutDir = PathSecurityGuard.NormalizeFullPath(outputExportDirectory);
             PathSecurityGuard.EnsureNoReparsePoints(safeOutDir);
+            string vaultPrefix = safeVaultDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+            string outPrefix = safeOutDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+            if (outPrefix.StartsWith(vaultPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return new SignManifestResult(
+                    false,
+                    "Folder ekspor public-only harus terpisah dari folder vault DPAPI agar file vault tidak ikut terbagikan.",
+                    "", "", "", "", "", DateTimeOffset.UtcNow
+                );
+            }
             Directory.CreateDirectory(safeOutDir);
 
             string sigPath = PathSecurityGuard.ResolveSafeChildPath(safeOutDir, "channels.manifest.sig");
