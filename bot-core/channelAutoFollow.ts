@@ -13,9 +13,12 @@
  */
 import { sanitizeErrorMessage } from './logger.ts';
 import {
+  classifySubscribedMembership,
   executeReadOnlyWMexMetadataQuery,
+  executeReadOnlyWMexSubscribedQuery,
   isBaileysBinaryMexJsonError,
   type WMexSocketLike,
+  type WMexSubscribedDecodeResult,
 } from './mexProtocol.ts';
 import {
   verifyChannelIntegrity,
@@ -31,7 +34,12 @@ export type ChannelFollowStatus =
   | 'FOLLOWING'
   | 'FAILED'
   | 'UNKNOWN'
+  | 'NOT_FOUND'
   | 'BLOCKED_INTEGRITY';
+
+export type ChannelExistenceStatus = 'EXISTS' | 'NOT_FOUND' | 'UNKNOWN';
+export type ChannelMetadataStatus = 'ACTIVE' | 'NON_EXISTING' | 'UNKNOWN';
+export type ChannelSubscriptionStatus = 'SUBSCRIBER' | 'GUEST' | 'UNKNOWN';
 
 export type NewsletterErrorCategory =
   | 'network'
@@ -85,6 +93,11 @@ export interface ChannelRunItemState {
   channelName: string;
   status: ChannelFollowStatus;
   viewerRole: string | null;
+  existenceStatus?: ChannelExistenceStatus;
+  metadataStatus?: ChannelMetadataStatus;
+  subscriptionStatus?: ChannelSubscriptionStatus;
+  evidenceSource?: string | null;
+  inSubscribedList?: boolean | null;
   attempts: number;
   retryCount: number;
   lastCheckedAt: number | null;
@@ -448,6 +461,7 @@ function emptyCounts(): Record<ChannelFollowStatus, number> {
     FOLLOWING: 0,
     FAILED: 0,
     UNKNOWN: 0,
+    NOT_FOUND: 0,
     BLOCKED_INTEGRITY: 0,
   };
 }
@@ -485,6 +499,11 @@ export async function runOfficialChannelAutoFollow(
         channelName: opts.previousStates?.get(jid)?.channelName ?? jid,
         status: 'BLOCKED_INTEGRITY',
         viewerRole: null,
+        existenceStatus: 'UNKNOWN',
+        metadataStatus: 'UNKNOWN',
+        subscriptionStatus: 'UNKNOWN',
+        evidenceSource: 'manifest_integrity',
+        inSubscribedList: null,
         attempts: opts.previousStates?.get(jid)?.attempts ?? 0,
         retryCount: 0,
         lastCheckedAt: startedAt,
@@ -544,6 +563,43 @@ export async function runOfficialChannelAutoFollow(
 
   let aborted = false;
   let abortReason: string | null = null;
+  let subscribedCachePromise: Promise<WMexSubscribedDecodeResult | null> | null = null;
+  const getSubscribedListOnce = async (): Promise<WMexSubscribedDecodeResult | null> => {
+    if (!opts.socket || typeof opts.socket.query !== 'function') return null;
+    if (!subscribedCachePromise) {
+      subscribedCachePromise = executeReadOnlyWMexSubscribedQuery(opts.socket, { timeoutMs }).catch((err): WMexSubscribedDecodeResult => {
+        const rawCategory = classifyNewsletterError(err).category;
+        return {
+          ok: false,
+          format: 'iq_error',
+          category: rawCategory === 'account_state' ? 'unknown' : rawCategory,
+          error: sanitizeErrorMessage(err),
+          statusCode: null,
+        diagnostic: {
+          iqTag: null,
+          iqType: 'error',
+          iqAttrs: {},
+          childTags: [],
+          resultTag: null,
+          resultAttrs: {},
+          errorNode: null,
+          contentKind: 'empty',
+          byteLength: 0,
+          hex: '',
+          hexTruncated: false,
+          base64: '',
+          base64Truncated: false,
+          asciiPreview: '',
+          firstByteHex: null,
+          secondByteHex: null,
+          isUtf8JsonCandidate: false,
+          isArgoFormat: false,
+        },
+        };
+      });
+    }
+    return subscribedCachePromise;
+  };
   const channels = integrity.channels;
 
   for (let i = 0; i < channels.length; i += 1) {
@@ -566,7 +622,14 @@ export async function runOfficialChannelAutoFollow(
       lastFollowAt: number | null,
       lastError: string | null,
       errorCategory: NewsletterErrorCategory | null,
-      logMessage: string
+      logMessage: string,
+      dims?: {
+        existenceStatus?: ChannelExistenceStatus;
+        metadataStatus?: ChannelMetadataStatus;
+        subscriptionStatus?: ChannelSubscriptionStatus;
+        evidenceSource?: string | null;
+        inSubscribedList?: boolean | null;
+      }
     ) => {
       counts[status] += 1;
       const item: ChannelRunItemState = {
@@ -574,6 +637,11 @@ export async function runOfficialChannelAutoFollow(
         channelName,
         status,
         viewerRole,
+        existenceStatus: dims?.existenceStatus ?? 'UNKNOWN',
+        metadataStatus: dims?.metadataStatus ?? 'UNKNOWN',
+        subscriptionStatus: dims?.subscriptionStatus ?? 'UNKNOWN',
+        evidenceSource: dims?.evidenceSource ?? null,
+        inSubscribedList: dims?.inSubscribedList ?? null,
         attempts,
         retryCount,
         lastCheckedAt: checkedAt,
@@ -622,7 +690,10 @@ export async function runOfficialChannelAutoFollow(
       continue;
     }
 
-    let metaState: ReturnType<typeof extractSubscriptionStateFromMetadata> | null = null;
+    let metaState: (ReturnType<typeof extractSubscriptionStateFromMetadata> & {
+      evidenceSource?: string | null;
+      inSubscribedList?: boolean | null;
+    }) | null = null;
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
       if (!opts.isActive()) {
         aborted = true;
@@ -635,7 +706,11 @@ export async function runOfficialChannelAutoFollow(
           timeoutMs,
           `newsletterMetadata(${jid})`
         );
-        metaState = extractSubscriptionStateFromMetadata(rawMeta);
+        metaState = {
+          ...extractSubscriptionStateFromMetadata(rawMeta),
+          evidenceSource: 'newsletterMetadata',
+          inSubscribedList: null,
+        };
         if (metaState.channelName) channelName = metaState.channelName;
         // Do not retry non-error UNKNOWN roles or permanent errors
         if (metaState.subscription !== 'UNKNOWN') break;
@@ -658,12 +733,16 @@ export async function runOfficialChannelAutoFollow(
               timeoutMs,
             });
             if (fullDecoded.ok) {
-              metaState = extractSubscriptionStateFromMetadata(fullDecoded.data);
+              metaState = {
+                ...extractSubscriptionStateFromMetadata(fullDecoded.data),
+                evidenceSource: `w:mex_${fullDecoded.format}`,
+                inSubscribedList: null,
+              };
               if (metaState.channelName) channelName = metaState.channelName;
               break;
             }
             if (fullDecoded.format === 'argo_error' && fullDecoded.statusCode === 405) {
-              // Confirm existence/name via strictly read-only no_viewer probe; keep subscription UNKNOWN.
+              // Confirm existence/name via strictly read-only no_viewer probe; keep subscription UNKNOWN unless subscribed list explicitly proves membership.
               let detectedName: string | null = null;
               let detectedState: string | null = null;
               let noViewerNotFound = false;
@@ -690,16 +769,54 @@ export async function runOfficialChannelAutoFollow(
                   channelState: 'NON_EXISTING',
                   error: 'Channel state is NON_EXISTING on WhatsApp servers (confirmed via Argo w:mex).',
                   errorCategory: 'not_found',
+                  evidenceSource: 'w:mex_argo_no_viewer',
+                  inSubscribedList: null,
                 };
               } else {
-                metaState = {
-                  subscription: 'UNKNOWN',
-                  viewerRole: null,
-                  channelName: detectedName,
-                  channelState: detectedState,
-                  error: `WhatsApp w:mex rejected fetch_viewer_metadata (405 Not Allowed)${detectedState ? `, channel state=${detectedState}` : ''}; viewer_metadata unavailable, refusing blind follow.`,
-                  errorCategory: 'permission',
-                };
+                // Try read-only xwa2_newsletter_subscribed (6388546374527196) once per run.
+                const subRes = await getSubscribedListOnce();
+                if (subRes && subRes.ok) {
+                  const membership = classifySubscribedMembership(jid, subRes.items);
+                  if (membership.channelName && !detectedName) {
+                    detectedName = membership.channelName;
+                    channelName = membership.channelName;
+                  }
+                  if (membership.subscription === 'SUBSCRIBED') {
+                    metaState = {
+                      subscription: 'SUBSCRIBED',
+                      viewerRole: membership.viewerRole,
+                      channelName: detectedName,
+                      channelState: detectedState ?? membership.channelState,
+                      error: null,
+                      errorCategory: null,
+                      evidenceSource: membership.evidenceSource,
+                      inSubscribedList: true,
+                    };
+                  } else {
+                    metaState = {
+                      subscription: 'UNKNOWN',
+                      viewerRole: membership.viewerRole,
+                      channelName: detectedName,
+                      channelState: detectedState ?? membership.channelState,
+                      error: `WhatsApp w:mex rejected fetch_viewer_metadata (405 Not Allowed)${detectedState ? `, channel state=${detectedState}` : ''}; ${membership.reason}`,
+                      errorCategory: 'permission',
+                      evidenceSource: 'w:mex_405+xwa2_newsletter_subscribed',
+                      inSubscribedList: membership.inSubscribedList,
+                    };
+                  }
+                } else {
+                  const subNote = subRes ? `; subscribed-list fallback unavailable (${subRes.format}: ${subRes.error})` : '';
+                  metaState = {
+                    subscription: 'UNKNOWN',
+                    viewerRole: null,
+                    channelName: detectedName,
+                    channelState: detectedState,
+                    error: `WhatsApp w:mex rejected fetch_viewer_metadata (405 Not Allowed)${detectedState ? `, channel state=${detectedState}` : ''}${subNote}; viewer_metadata unavailable, refusing blind follow.`,
+                    errorCategory: 'permission',
+                    evidenceSource: 'w:mex_argo_no_viewer',
+                    inSubscribedList: null,
+                  };
+                }
               }
               break;
             }
@@ -710,6 +827,8 @@ export async function runOfficialChannelAutoFollow(
               channelState: null,
               error: fullDecoded.error,
               errorCategory: fullDecoded.category,
+              evidenceSource: `w:mex_${fullDecoded.format}`,
+              inSubscribedList: null,
             };
             break;
           } catch (fallbackErr) {
@@ -721,6 +840,8 @@ export async function runOfficialChannelAutoFollow(
               channelState: null,
               error: fbClassified.message,
               errorCategory: fbClassified.category,
+              evidenceSource: 'w:mex_argo_error',
+              inSubscribedList: null,
             };
             break;
           }
@@ -733,6 +854,8 @@ export async function runOfficialChannelAutoFollow(
           channelState: null,
           error: classified.message,
           errorCategory: classified.category,
+          evidenceSource: 'newsletterMetadata_error',
+          inSubscribedList: null,
         };
         if (classified.retryable && attempt < maxRetries && opts.isActive()) {
           retryCount += 1;
@@ -745,11 +868,33 @@ export async function runOfficialChannelAutoFollow(
 
     if (aborted) break;
 
+    const derivedMetadataStatus: ChannelMetadataStatus =
+      metaState?.channelState === 'ACTIVE'
+        ? 'ACTIVE'
+        : metaState?.channelState === 'NON_EXISTING' || metaState?.errorCategory === 'not_found'
+          ? 'NON_EXISTING'
+          : 'UNKNOWN';
+    const derivedExistenceStatus: ChannelExistenceStatus =
+      derivedMetadataStatus === 'NON_EXISTING'
+        ? 'NOT_FOUND'
+        : derivedMetadataStatus === 'ACTIVE' ||
+            metaState?.subscription === 'SUBSCRIBED' ||
+            metaState?.subscription === 'UNSUBSCRIBED'
+          ? 'EXISTS'
+          : 'UNKNOWN';
+
     if (!metaState || metaState.subscription === 'UNKNOWN') {
-      // Permanent 404/not_found is FAILED; transient/unverified status stays UNKNOWN (never blindly follow!)
+      // Permanent 404/not_found is FAILED (legacy compatible) with explicit existenceStatus=NOT_FOUND & metadataStatus=NON_EXISTING.
+      // Never classify NON_EXISTING or UNKNOWN as GUEST, and never blindly follow!
       if (metaState?.errorCategory === 'not_found') {
         attempts += 1;
-        record('FAILED', null, null, metaState.error, 'not_found', `Channel not found: ${metaState.error}`);
+        record('FAILED', null, null, metaState.error, 'not_found', `Channel not found: ${metaState.error}`, {
+          existenceStatus: 'NOT_FOUND',
+          metadataStatus: 'NON_EXISTING',
+          subscriptionStatus: 'UNKNOWN',
+          evidenceSource: metaState.evidenceSource ?? 'w:mex',
+          inSubscribedList: metaState.inSubscribedList ?? null,
+        });
       } else {
         record(
           'UNKNOWN',
@@ -757,7 +902,14 @@ export async function runOfficialChannelAutoFollow(
           null,
           metaState?.error ?? 'Subscription state could not be verified.',
           metaState?.errorCategory ?? 'unknown',
-          `Subscription check UNKNOWN — skipped follow (${metaState?.error ?? 'no role'}).`
+          `Subscription check UNKNOWN — skipped follow (${metaState?.error ?? 'no role'}).`,
+          {
+            existenceStatus: derivedExistenceStatus,
+            metadataStatus: derivedMetadataStatus,
+            subscriptionStatus: 'UNKNOWN',
+            evidenceSource: metaState?.evidenceSource ?? null,
+            inSubscribedList: metaState?.inSubscribedList ?? null,
+          }
         );
       }
       continue;
@@ -770,7 +922,14 @@ export async function runOfficialChannelAutoFollow(
         null,
         null,
         null,
-        `Verified already subscribed (${metaState.viewerRole}); skipped follow.`
+        `Verified already subscribed (${metaState.viewerRole}); skipped follow.`,
+        {
+          existenceStatus: 'EXISTS',
+          metadataStatus: derivedMetadataStatus,
+          subscriptionStatus: 'SUBSCRIBER',
+          evidenceSource: metaState.evidenceSource ?? 'newsletterMetadata',
+          inSubscribedList: metaState.inSubscribedList ?? null,
+        }
       );
       continue;
     }
@@ -860,7 +1019,14 @@ export async function runOfficialChannelAutoFollow(
         null,
         lastFollowError ?? 'Channel follow failed.',
         lastFollowCategory ?? 'unknown',
-        `Follow failed (${lastFollowCategory ?? 'unknown'}): ${lastFollowError ?? 'unknown error'}`
+        `Follow failed (${lastFollowCategory ?? 'unknown'}): ${lastFollowError ?? 'unknown error'}`,
+        {
+          existenceStatus: lastFollowCategory === 'not_found' ? 'NOT_FOUND' : derivedExistenceStatus,
+          metadataStatus: lastFollowCategory === 'not_found' ? 'NON_EXISTING' : derivedMetadataStatus,
+          subscriptionStatus: lastFollowCategory === 'not_found' ? 'UNKNOWN' : 'GUEST',
+          evidenceSource: metaState.evidenceSource ?? 'newsletterFollow',
+          inSubscribedList: metaState.inSubscribedList ?? null,
+        }
       );
     } else {
       record(
@@ -869,7 +1035,14 @@ export async function runOfficialChannelAutoFollow(
         Date.now(),
         null,
         null,
-        `Channel followed via newsletterFollow (${opts.trigger}).`
+        `Channel followed via newsletterFollow (${opts.trigger}).`,
+        {
+          existenceStatus: 'EXISTS',
+          metadataStatus: derivedMetadataStatus,
+          subscriptionStatus: 'SUBSCRIBER',
+          evidenceSource: 'newsletterFollow',
+          inSubscribedList: true,
+        }
       );
     }
 

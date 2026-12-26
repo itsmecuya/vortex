@@ -17,7 +17,6 @@ import {
 import type { WAMessage } from '@whiskeysockets/baileys';
 
 const EXPECTED_CUYARA_JIDS = [
-  '120363413806503179@newsletter',
   '120363413825701108@newsletter',
   '120363413566683030@newsletter',
   '120363431783625385@newsletter',
@@ -45,9 +44,9 @@ function attachMockConnectedSocket(runtime: WhatsAppAccountRuntime, mockSock: Re
   rt.connectedJid = '6280000000001@s.whatsapp.net';
 }
 
-test('Priority 1: AUTO_FOLLOW_CHANNELS matches all 9 verbatim CUYARA-Core @newsletter JIDs', () => {
+test('Priority 1: AUTO_FOLLOW_CHANNELS matches all 8 active verified CUYARA-Core @newsletter JIDs', () => {
   assert.deepEqual([...AUTO_FOLLOW_CHANNELS], EXPECTED_CUYARA_JIDS);
-  assert.equal(VERIFIED_CUYARA_CHANNELS.length, 9);
+  assert.equal(VERIFIED_CUYARA_CHANNELS.length, 8);
   const deduped = normalizePermanentNewsletterJids([
     EXPECTED_CUYARA_JIDS[0],
     EXPECTED_CUYARA_JIDS[0],
@@ -123,14 +122,14 @@ test('Priority 1: reconcileOfficialChannelFollows checks metadata, skips subscri
 
     // Read-only metadata inspection MUST perform zero newsletterFollow calls
     const inspected = await runtime.inspectOfficialChannelsMetadata();
-    assert.equal(inspected.length, 9);
+    assert.equal(inspected.length, 8);
     assert.equal(followCalls.length, 0);
 
     // Automatic reconciliation follows eligible channels safely (without re-following SUBSCRIBER or UNKNOWN)
     await runtime.reconcileOfficialChannelFollows({ trigger: 'reconnect', delayMs: 0, maxRetries: 0 });
 
     const states = new Map(db.listChannelFollowStates('ch_acc').map((s) => [s.channelJid, s]));
-    assert.equal(states.size, 9);
+    assert.equal(states.size, 8);
     // #0 already SUBSCRIBER -> not re-followed
     assert.equal(followCalls.includes(EXPECTED_CUYARA_JIDS[0]), false);
     assert.equal(states.get(EXPECTED_CUYARA_JIDS[0])?.status, 'followed');
@@ -152,9 +151,11 @@ test('Priority 1: reconcileOfficialChannelFollows checks metadata, skips subscri
 
     // Mid-loop disconnect aborts safely without throwing
     const partialCalls: string[] = [];
+    let disconnectMetaCalls = 0;
     const disconnectSock = {
-      newsletterMetadata: async (_t: string, jid: string) => {
-        if (jid === EXPECTED_CUYARA_JIDS[2]) {
+      newsletterMetadata: async (_t: string, _jid: string) => {
+        disconnectMetaCalls += 1;
+        if (disconnectMetaCalls === 2) {
           (runtime as unknown as { state: string }).state = 'DISCONNECTED';
         }
         return { viewer_metadata: { role: 'GUEST' } };

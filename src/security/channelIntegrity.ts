@@ -304,7 +304,7 @@ export function verifyChannelIntegrity(options?: VerifyChannelIntegrityOptions):
     }
   }
 
-  // 2. Canonicalize & validate exact 9 unique @newsletter IDs
+  // 2. Canonicalize & validate exact 8 unique @newsletter IDs
   const canon = canonicalizeChannelManifest(rawManifest);
   if (!canon.ok) {
     return fail(canon.reason, manifestPath);

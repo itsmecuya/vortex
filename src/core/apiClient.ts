@@ -1618,6 +1618,16 @@ export const vortexApi = {
         sourceNote: string;
         manualUnfollowCaveat: string;
         reconcileTriggers?: string[];
+        manifestChangeAudit?: Array<{
+          event: 'SERVER_CONFIRMED_NON_EXISTING';
+          removedChannelJid: string;
+          reason: string;
+          recordedAt: string;
+          previousCount: number;
+          newCount: number;
+          approvedByUser: boolean;
+          manifestUpdated: boolean;
+        }>;
       };
       integrity?: {
         ok: boolean;
@@ -1657,8 +1667,14 @@ export const vortexApi = {
             | 'FOLLOWING'
             | 'FAILED'
             | 'UNKNOWN'
+            | 'NOT_FOUND'
             | 'BLOCKED_INTEGRITY';
           viewerRole: string | null;
+          existenceStatus?: 'EXISTS' | 'NOT_FOUND' | 'UNKNOWN';
+          metadataStatus?: 'ACTIVE' | 'NON_EXISTING' | 'UNKNOWN';
+          subscriptionStatus?: 'SUBSCRIBER' | 'GUEST' | 'UNKNOWN';
+          evidenceSource?: string | null;
+          inSubscribedList?: boolean | null;
           attempts: number;
           retryCount: number;
           lastCheckedAt: number | null;
@@ -1697,6 +1713,11 @@ export const vortexApi = {
         channelName: string;
         channelState?: string | null;
         viewerRole: string | null;
+        existenceStatus?: 'EXISTS' | 'NOT_FOUND' | 'UNKNOWN';
+        metadataStatus?: 'ACTIVE' | 'NON_EXISTING' | 'UNKNOWN';
+        subscriptionStatus?: 'SUBSCRIBER' | 'GUEST' | 'UNKNOWN';
+        evidenceSource?: string | null;
+        inSubscribedList?: boolean | null;
         status: 'subscribed' | 'not_subscribed' | 'not_found' | 'unknown' | 'error';
         error: string | null;
       }>;

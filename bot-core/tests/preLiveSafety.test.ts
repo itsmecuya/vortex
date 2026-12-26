@@ -20,16 +20,15 @@ function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-test('Pre-live safety: channel follow policy enables verified automatic follow and keeps all 9 verified JIDs', () => {
+test('Pre-live safety: channel follow policy enables verified automatic follow and keeps all 8 active verified JIDs', () => {
   const policy = getChannelFollowPolicy();
   assert.equal(policy.automaticOnConnect, true);
   assert.equal(policy.explicitConfirmationRequired, false);
   assert.deepEqual(policy.reconcileTriggers, ['first_pairing', 'reconnect', 'manual_action']);
   assert.equal(policy.integrity.ok, true);
   assert.equal(policy.integrity.sha256Match, true);
-  assert.equal(VERIFIED_CUYARA_CHANNELS.length, 9);
+  assert.equal(VERIFIED_CUYARA_CHANNELS.length, 8);
   const expected = [
-    '120363413806503179@newsletter',
     '120363413825701108@newsletter',
     '120363413566683030@newsletter',
     '120363431783625385@newsletter',
@@ -126,7 +125,7 @@ test('Pre-live safety: connection open checks integrity fail-closed before Auto 
 
     await r.handleConnectionUpdate({ connection: 'open' });
     await runtime.waitForChannelFollowIdle();
-    assert.equal(metadataCalls, 9, 'connection open MUST inspect all 9 official channels');
+    assert.equal(metadataCalls, 8, 'connection open MUST inspect all 8 official channels');
     assert.equal(followCalls, 0, 'already-subscribed channels MUST NOT be re-followed');
 
     await assert.rejects(

@@ -9,7 +9,7 @@ import java.security.MessageDigest
 import java.util.Base64
 
 /**
- * Native Android Trust Anchor for WA AGENT's canonical 9-channel manifest.
+ * Native Android Trust Anchor for WA AGENT's canonical 8-channel manifest.
  *
  * Security & Compatibility:
  * - Contains NO private signing key.
@@ -17,7 +17,7 @@ import java.util.Base64
  *   works identically across ALL supported Android versions (minSdk 26 through targetSdk 36),
  *   without relying on Android 13 (API 33+) JCA Conscrypt Ed25519 support.
  * - Zero native `.so` libraries added by Tink, preserving 16 KB page alignment.
- * - Replicates exact backend canonicalization (schema validation, exact 9 unique @newsletter JIDs,
+ * - Replicates exact backend canonicalization (schema validation, exact 8 unique @newsletter JIDs,
  *   ASCII-lexicographical sort, compact JSON key order) before computing SHA-256 and verifying Ed25519.
  * - Base64 is strictly an encoding format for the 44-byte RFC 8410 DER SPKI public key and 64-byte signature.
  * - Strict fail-closed: any missing file, malformed JSON, schema mismatch, duplicate/altered JID,
@@ -25,7 +25,7 @@ import java.util.Base64
  * - Debug and release builds share this exact trust anchor with zero debug bypass.
  */
 object ChannelTrustAnchor {
-    const val EXPECTED_CHANNEL_COUNT: Int = 9
+    const val EXPECTED_CHANNEL_COUNT: Int = 8
     private val NEWSLETTER_JID_REGEX = Regex("""^\d{8,25}@newsletter$""")
     private val BASE64_REGEX = Regex("""^[A-Za-z0-9+/=]+$""")
 
@@ -38,7 +38,7 @@ object ChannelTrustAnchor {
 
     /** Reproducible SHA-256 digest of the canonical UTF-8 payload in config/channels.manifest.json. */
     const val PINNED_MANIFEST_SHA256: String =
-        "f5ca897ce567217b1a2d073d6b71ff2b8b79a8c0d39f7862a76a410dec36aef0"
+        "7e1751151dc347594b00456a2d1e444f67b8596b1ed98988d617a7a6509f6922"
 
     /**
      * Base64-encoded Ed25519 DER SubjectPublicKeyInfo (SPKI) public key (44 bytes).

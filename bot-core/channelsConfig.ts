@@ -4,16 +4,45 @@ import { verifyChannelIntegrity } from '../src/security/channelIntegrity.ts';
 /**
  * Official WhatsApp Channel Auto-Follow catalog.
  *
- * Verified verbatim from itsmecuya/CUYARA-Core (main/server/newsletterAutoFollow.ts, lines 12-22)
- * and cross-checked identical in itsmecuya/WA-AGENT (main/server/newsletterAutoFollow.ts).
+ * Derived from itsmecuya/CUYARA-Core (main/server/newsletterAutoFollow.ts) and updated
+ * after WhatsApp server confirmed 120363413806503179@newsletter as NON_EXISTING
+ * (user explicitly approved removal; see MANIFEST_CHANGE_AUDIT below).
  * Canonical signed manifest lives at config/channels.manifest.json.
  */
-export const EXPECTED_OFFICIAL_CHANNEL_COUNT = 9;
+export const EXPECTED_OFFICIAL_CHANNEL_COUNT = 8;
 
 export const NEWSLETTER_JID_PATTERN = /^\d{8,25}@newsletter$/;
 
+export interface ManifestChangeAuditEntry {
+  event: 'SERVER_CONFIRMED_NON_EXISTING';
+  removedChannelJid: string;
+  reason: string;
+  recordedAt: string;
+  previousCount: number;
+  newCount: number;
+  approvedByUser: boolean;
+  manifestUpdated: boolean;
+}
+
+/**
+ * Transparent, non-secret audit record for removed channel entries.
+ * Never delete account history or DB audit rows to hide removed IDs.
+ */
+export const MANIFEST_CHANGE_AUDIT: readonly ManifestChangeAuditEntry[] = Object.freeze([
+  Object.freeze({
+    event: 'SERVER_CONFIRMED_NON_EXISTING' as const,
+    removedChannelJid: '120363413806503179@newsletter',
+    reason:
+      'WhatsApp w:mex Argo response confirmed state.type="NON_EXISTING" (24-byte payload). Removed from active manifest with explicit user approval; no replacement added.',
+    recordedAt: '2026-12-26T00:00:00.000Z',
+    previousCount: 9,
+    newCount: 8,
+    approvedByUser: true,
+    manifestUpdated: true,
+  }),
+]);
+
 const RAW_PERMANENT_CHANNEL_IDS = [
-  '120363413806503179@newsletter',
   '120363413825701108@newsletter',
   '120363413566683030@newsletter',
   '120363431783625385@newsletter',
@@ -73,8 +102,9 @@ export function getChannelFollowPolicy() {
         ? `${VERIFIED_CUYARA_CHANNELS.length} dari ${EXPECTED_OFFICIAL_CHANNEL_COUNT} JID @newsletter resmi terverifikasi dengan SHA-256 + tanda tangan digital Ed25519.`
         : `${VERIFIED_CUYARA_CHANNELS.length} dari ${EXPECTED_OFFICIAL_CHANNEL_COUNT} JID @newsletter resmi terverifikasi dengan SHA-256 canonical manifest. Tanda tangan Ed25519 belum diprovisioning (menunggu signing key offline).`,
     manualUnfollowCaveat:
-      'Auto Follow dijalankan otomatis setelah pairing pertama & setiap reconnect saat koneksi READY serta integritas manifest lolos. Jika pengguna melakukan unfollow manual, status diperiksa ulang via newsletterMetadata dan diikuti kembali secara aman; jika status tidak terbaca (UNKNOWN), sistem tidak melakukan follow membabi buta.',
+      'Auto Follow dijalankan otomatis setelah pairing pertama & setiap reconnect saat koneksi READY serta integritas manifest lolos. Jika pengguna melakukan unfollow manual, status diperiksa ulang dan diikuti kembali hanya bila server membuktikan GUEST/NON_SUBSCRIBER; jika status tidak terbaca (UNKNOWN), sistem tidak melakukan follow membabi buta.',
     reconcileTriggers: ['first_pairing', 'reconnect', 'manual_action'] as const,
+    manifestChangeAudit: MANIFEST_CHANGE_AUDIT,
     integrity,
   };
 }

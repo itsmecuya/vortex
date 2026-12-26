@@ -7,15 +7,20 @@ import test from 'node:test';
 import {
   ARGO_HEADER_OOB_FIELD_ERRORS,
   canonicalizeChannelManifest,
+  classifySubscribedMembership,
   computeManifestSha256,
   decodeWMexResultNode,
+  decodeWMexSubscribedNode,
   DEFAULT_ACCOUNT_CONFIG,
   executeReadOnlyWMexMetadataQuery,
+  executeReadOnlyWMexSubscribedQuery,
   extractSubscriptionStateFromMetadata,
   isBaileysBinaryMexJsonError,
   MediaEngine,
   NEWSLETTER_METADATA_DATA_PATH,
   NEWSLETTER_METADATA_QUERY_ID,
+  NEWSLETTER_SUBSCRIBED_DATA_PATH,
+  NEWSLETTER_SUBSCRIBED_QUERY_ID,
   parseArgoEnvelope,
   PluginEngine,
   RedactedLogger,
@@ -25,9 +30,8 @@ import {
   type VerifyChannelIntegrityOptions,
 } from '../index.ts';
 
-const OFFICIAL_9_SORTED = [
+const OFFICIAL_8_SORTED = [
   '120363413566683030@newsletter',
-  '120363413806503179@newsletter',
   '120363413825701108@newsletter',
   '120363414419114178@newsletter',
   '120363430239458382@newsletter',
@@ -135,7 +139,7 @@ function makeJsonIqNode(payload: unknown) {
 function makeEphemeralValidIntegrity(): VerifyChannelIntegrityOptions {
   const payload = {
     algorithm: 'Ed25519',
-    channels: OFFICIAL_9_SORTED,
+    channels: OFFICIAL_8_SORTED,
     digestAlgorithm: 'SHA-256',
     packageId: 'wa.agent.cuya',
     product: 'WA AGENT',
@@ -160,7 +164,7 @@ test('W:MEX JSON fixtures: valid SUBSCRIBER, GUEST, GraphQL error, and null resp
   const subNode = makeJsonIqNode({
     data: {
       [NEWSLETTER_METADATA_DATA_PATH]: {
-        id: OFFICIAL_9_SORTED[0],
+        id: OFFICIAL_8_SORTED[0],
         thread_metadata: { name: { text: 'Official Sub' } },
         viewer_metadata: { role: 'SUBSCRIBER' },
       },
@@ -179,7 +183,7 @@ test('W:MEX JSON fixtures: valid SUBSCRIBER, GUEST, GraphQL error, and null resp
   const guestNode = makeJsonIqNode({
     data: {
       [NEWSLETTER_METADATA_DATA_PATH]: {
-        id: OFFICIAL_9_SORTED[1],
+        id: OFFICIAL_8_SORTED[1],
         thread_metadata: { name: { text: 'Official Guest' } },
         viewer_metadata: { role: 'GUEST' },
       },
@@ -238,7 +242,7 @@ test('W:MEX Argo real fixtures: 405 Not Allowed error & NON_EXISTING (both varia
 test('W:MEX Argo valid ACTIVE fixtures (direct + backrefs): decodes name/state, keeps viewer UNKNOWN', () => {
   for (const useBackref of [false, true]) {
     const buf = buildArgoActiveFixture({
-      jid: OFFICIAL_9_SORTED[0],
+      jid: OFFICIAL_8_SORTED[0],
       name: 'ITSME.CUYA Test 🔥',
       useBackref,
     });
@@ -310,7 +314,7 @@ test('W:MEX read-only query guard rejects mutations and handles timeout', async 
   // Non-allowlisted FOLLOW query_id MUST be rejected before touching socket.query
   await assert.rejects(
     () =>
-      executeReadOnlyWMexMetadataQuery(mockSocket, OFFICIAL_9_SORTED[0], {
+      executeReadOnlyWMexMetadataQuery(mockSocket, OFFICIAL_8_SORTED[0], {
         queryId: '24404358912487870',
       }),
     /Rejected non-allowlisted/
@@ -320,7 +324,7 @@ test('W:MEX read-only query guard rejects mutations and handles timeout', async 
   // Timeout works cleanly
   await assert.rejects(
     () =>
-      executeReadOnlyWMexMetadataQuery(mockSocket, OFFICIAL_9_SORTED[0], {
+      executeReadOnlyWMexMetadataQuery(mockSocket, OFFICIAL_8_SORTED[0], {
         queryId: NEWSLETTER_METADATA_QUERY_ID,
         timeoutMs: 500,
       }),
@@ -342,24 +346,21 @@ test('W:MEX scheduler regression: Baileys 7.3.1 binary fallback, zero blind foll
   const mockSock = {
     generateMessageTag: () => `t-${++queryCalls}`,
     newsletterMetadata: async (_t: 'jid' | 'invite', jid: string) => {
-      if (jid === OFFICIAL_9_SORTED[8] && networkFlakes < 1) {
+      if (jid === OFFICIAL_8_SORTED[7] && networkFlakes < 1) {
         networkFlakes += 1;
         throw new Error('ECONNRESET network glitch');
       }
-      throw new SyntaxError(
-        jid === OFFICIAL_9_SORTED[1]
-          ? `Unexpected token '\u0004', "\u0004\u0018NON_EXIS"... is not valid JSON`
-          : `Unexpected token '\u0004', "\u0004bNot Allo"... is not valid JSON`
-      );
+      throw new SyntaxError(`Unexpected token '\u0004', "\u0004bNot Allo"... is not valid JSON`);
     },
     query: async (node: { content: Array<{ content: Buffer }> }) => {
       const reqPayload = JSON.parse(node.content[0].content.toString('utf8')) as {
-        variables: { fetch_viewer_metadata?: boolean; input: { key: string } };
+        query_id: string;
+        variables: { fetch_viewer_metadata?: boolean; input?: { key: string } };
       };
-      const jid = reqPayload.variables.input.key;
-      if (jid === OFFICIAL_9_SORTED[1]) {
-        return makeArgoIqNode(hexToBuf(FIXTURE_ARGO_NON_EXISTING_FULL_HEX));
+      if (reqPayload.query_id === NEWSLETTER_SUBSCRIBED_QUERY_ID) {
+        return makeArgoIqNode(hexToBuf(FIXTURE_ARGO_NOT_ALLOWED_HEX));
       }
+      const jid = reqPayload.variables.input?.key ?? '';
       if (reqPayload.variables.fetch_viewer_metadata === true) {
         return makeArgoIqNode(hexToBuf(FIXTURE_ARGO_NOT_ALLOWED_HEX));
       }
@@ -386,24 +387,23 @@ test('W:MEX scheduler regression: Baileys 7.3.1 binary fallback, zero blind foll
 
   // Zero blind follows!
   assert.equal(followCalls.length, 0);
-  // 8 ACTIVE (viewer_metadata 405 -> UNKNOWN) + 1 NON_EXISTING (FAILED/not_found)
+  // All 8 ACTIVE channels (viewer_metadata 405 + subscribed fallback 405 -> UNKNOWN, EXISTS/ACTIVE separated)
   assert.equal(summary.counts.UNKNOWN, 8);
-  assert.equal(summary.counts.FAILED, 1);
+  assert.equal(summary.counts.FAILED, 0);
   assert.equal(summary.counts.FOLLOWED, 0);
   assert.equal(summary.counts.ALREADY_FOLLOWED, 0);
   assert.equal(summary.counts.BLOCKED_INTEGRITY, 0);
 
-  const nonExistItem = summary.items.find((it) => it.channelJid === OFFICIAL_9_SORTED[1]);
-  assert.equal(nonExistItem?.status, 'FAILED');
-  assert.equal(nonExistItem?.errorCategory, 'not_found');
-
-  const activeItem = summary.items.find((it) => it.channelJid === OFFICIAL_9_SORTED[0]);
+  const activeItem = summary.items.find((it) => it.channelJid === OFFICIAL_8_SORTED[0]);
   assert.equal(activeItem?.status, 'UNKNOWN');
   assert.equal(activeItem?.errorCategory, 'permission');
-  assert.equal(activeItem?.channelName, `Verified ${OFFICIAL_9_SORTED[0].slice(-14, -11)}`);
+  assert.equal(activeItem?.existenceStatus, 'EXISTS');
+  assert.equal(activeItem?.metadataStatus, 'ACTIVE');
+  assert.equal(activeItem?.subscriptionStatus, 'UNKNOWN');
+  assert.equal(activeItem?.channelName, `Verified ${OFFICIAL_8_SORTED[0].slice(-14, -11)}`);
 
-  // Transient network error on #9 retried once cleanly
-  const retriedItem = summary.items.find((it) => it.channelJid === OFFICIAL_9_SORTED[8]);
+  // Transient network error on #8 retried once cleanly
+  const retriedItem = summary.items.find((it) => it.channelJid === OFFICIAL_8_SORTED[7]);
   assert.equal(retriedItem?.retryCount, 1);
   assert.equal(retriedItem?.status, 'UNKNOWN');
 
@@ -457,4 +457,220 @@ test('W:MEX scheduler regression: Baileys 7.3.1 binary fallback, zero blind foll
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('W:MEX NON_EXISTING fixture in scheduler reports NOT_FOUND/NON_EXISTING/UNKNOWN without blind follow', async () => {
+  const followCalls: string[] = [];
+  const mockSock = {
+    generateMessageTag: () => 'ne-1',
+    newsletterMetadata: async () => {
+      throw new SyntaxError(`Unexpected token '\u0004', "\u0004\u0018NON_EXIS"... is not valid JSON`);
+    },
+    query: async () => makeArgoIqNode(hexToBuf(FIXTURE_ARGO_NON_EXISTING_FULL_HEX)),
+    newsletterFollow: async (jid: string) => {
+      followCalls.push(jid);
+      return {};
+    },
+  };
+  const validIntegrity = makeEphemeralValidIntegrity();
+  const summary = await runOfficialChannelAutoFollow({
+    accountId: 'acc_ne_fixture',
+    trigger: 'manual_action',
+    socket: mockSock,
+    isActive: () => true,
+    integrityOptions: validIntegrity,
+    delayMs: 0,
+    maxRetries: 0,
+  });
+  assert.equal(followCalls.length, 0);
+  assert.equal(summary.counts.FAILED, 8);
+  assert.equal(summary.items[0].errorCategory, 'not_found');
+  assert.equal(summary.items[0].existenceStatus, 'NOT_FOUND');
+  assert.equal(summary.items[0].metadataStatus, 'NON_EXISTING');
+  assert.equal(summary.items[0].subscriptionStatus, 'UNKNOWN');
+});
+
+test('W:MEX xwa2_newsletter_subscribed (6388546374527196): JSON decoding, classification safety, Argo rejection, timeout, and cached 405 fallback', async () => {
+  assert.equal(NEWSLETTER_SUBSCRIBED_QUERY_ID, '6388546374527196');
+  assert.equal(NEWSLETTER_SUBSCRIBED_DATA_PATH, 'xwa2_newsletter_subscribed');
+
+  // 1. Valid JSON list
+  const jsonNode = makeJsonIqNode({
+    data: {
+      [NEWSLETTER_SUBSCRIBED_DATA_PATH]: [
+        {
+          id: OFFICIAL_8_SORTED[0],
+          state: { type: 'ACTIVE' },
+          thread_metadata: { name: { text: 'Sub Role Channel' } },
+          viewer_metadata: { role: 'SUBSCRIBER' },
+        },
+        {
+          id: OFFICIAL_8_SORTED[1],
+          state: { type: 'ACTIVE' },
+          thread_metadata: { name: { text: 'No Role Channel' } },
+        },
+        {
+          id: OFFICIAL_8_SORTED[2],
+          state: { type: 'ACTIVE' },
+          viewer_metadata: { role: 'GUEST' }, // contradictory
+        },
+        {
+          id: OFFICIAL_8_SORTED[3],
+          state: { type: 'NON_EXISTING' }, // contradictory
+          viewer_metadata: { role: 'SUBSCRIBER' },
+        },
+      ],
+    },
+  });
+  const decoded = decodeWMexSubscribedNode(jsonNode);
+  assert.equal(decoded.ok, true);
+  if (!decoded.ok) return;
+  assert.equal(decoded.format, 'json');
+  assert.equal(decoded.items.length, 4);
+
+  // Present with SUBSCRIBER -> SUBSCRIBED
+  const c0 = classifySubscribedMembership(OFFICIAL_8_SORTED[0], decoded.items);
+  assert.equal(c0.subscription, 'SUBSCRIBED');
+  assert.equal(c0.inSubscribedList, true);
+  assert.equal(c0.viewerRole, 'SUBSCRIBER');
+
+  // Present without role -> SUBSCRIBED (membership confirmed by subscribed list)
+  const c1 = classifySubscribedMembership(OFFICIAL_8_SORTED[1], decoded.items);
+  assert.equal(c1.subscription, 'SUBSCRIBED');
+  assert.equal(c1.inSubscribedList, true);
+  assert.equal(c1.viewerRole, 'SUBSCRIBER');
+
+  // Contradictory GUEST role inside subscribed list -> UNKNOWN
+  const c2 = classifySubscribedMembership(OFFICIAL_8_SORTED[2], decoded.items);
+  assert.equal(c2.subscription, 'UNKNOWN');
+  assert.equal(c2.inSubscribedList, true);
+
+  // Contradictory NON_EXISTING state inside subscribed list -> UNKNOWN
+  const c3 = classifySubscribedMembership(OFFICIAL_8_SORTED[3], decoded.items);
+  assert.equal(c3.subscription, 'UNKNOWN');
+  assert.equal(c3.inSubscribedList, true);
+
+  // Absent from list -> UNKNOWN (NEVER assumes GUEST!)
+  const c4 = classifySubscribedMembership(OFFICIAL_8_SORTED[4], decoded.items);
+  assert.equal(c4.subscription, 'UNKNOWN');
+  assert.equal(c4.inSubscribedList, false);
+
+  // 2. Argo binary response -> binary_unverified -> UNKNOWN
+  const argoRes = decodeWMexSubscribedNode(makeArgoIqNode(hexToBuf(FIXTURE_ARGO_NON_EXISTING_FULL_HEX)));
+  assert.equal(argoRes.ok, false);
+  if (!argoRes.ok) assert.equal(argoRes.format, 'binary_unverified');
+
+  // 3. Argo 405 error -> argo_error -> UNKNOWN
+  const argoErr = decodeWMexSubscribedNode(makeArgoIqNode(hexToBuf(FIXTURE_ARGO_NOT_ALLOWED_HEX)));
+  assert.equal(argoErr.ok, false);
+  if (!argoErr.ok) {
+    assert.equal(argoErr.format, 'argo_error');
+    assert.equal(argoErr.statusCode, 405);
+  }
+
+  // 4. Malformed / non-array JSON
+  const nonArray = decodeWMexSubscribedNode(makeJsonIqNode({ data: { [NEWSLETTER_SUBSCRIBED_DATA_PATH]: { id: 'bad' } } }));
+  assert.equal(nonArray.ok, false);
+  if (!nonArray.ok) assert.equal(nonArray.format, 'malformed');
+
+  const brokenJson = decodeWMexSubscribedNode({
+    tag: 'iq',
+    attrs: { type: 'result' },
+    content: [{ tag: 'result', attrs: {}, content: Buffer.from('{broken', 'utf8') }],
+  });
+  assert.equal(brokenJson.ok, false);
+  if (!brokenJson.ok) assert.equal(brokenJson.format, 'malformed');
+
+  // 5. Read-only guard always emits type="get" with hardcoded subscribed query_id & timeout works
+  let rawCalled = false;
+  let capturedNode: { attrs: Record<string, string>; content: Array<{ tag: string; attrs: Record<string, string>; content: Buffer }> } | null = null;
+  await executeReadOnlyWMexSubscribedQuery({
+    generateMessageTag: () => 'sub-guard',
+    query: async (node) => {
+      capturedNode = node;
+      return jsonNode;
+    },
+  });
+  assert.ok(capturedNode);
+  const inspectedNode = capturedNode as { attrs: Record<string, string>; content: Array<{ tag: string; attrs: Record<string, string>; content: Buffer }> };
+  assert.equal(inspectedNode.attrs.type, 'get');
+  assert.equal(inspectedNode.content[0].attrs.query_id, NEWSLETTER_SUBSCRIBED_QUERY_ID);
+  assert.equal(inspectedNode.content[0].content.toString('utf8'), '{"variables":{}}');
+
+  await assert.rejects(
+    () =>
+      executeReadOnlyWMexSubscribedQuery(
+        {
+          generateMessageTag: () => 'sub-timeout',
+          query: async () => {
+            rawCalled = true;
+            return new Promise(() => undefined);
+          },
+        },
+        { timeoutMs: 500 }
+      ),
+    /Timeout/
+  );
+  assert.equal(rawCalled, true);
+
+  // 6. Scheduler integration: caches SINGLE xwa2_newsletter_subscribed call on 405 fallback & NEVER blindly follows absent channels
+  let subscribedQueryCalls = 0;
+  const followCalls: string[] = [];
+  const mockSock = {
+    generateMessageTag: () => `s-${Math.random()}`,
+    newsletterMetadata: async () => {
+      throw new SyntaxError(`Unexpected token '\u0004', "\u0004bNot Allo"... is not valid JSON`);
+    },
+    query: async (node: { tag: string; attrs: Record<string, string>; content: Array<{ tag: string; attrs: Record<string, string>; content: Buffer }> }) => {
+      assert.equal(node.attrs.type, 'get', 'All w:mex fallback queries MUST be read-only get');
+      const req = JSON.parse(node.content[0].content.toString('utf8')) as {
+        query_id?: string;
+        variables: { fetch_viewer_metadata?: boolean; input?: { key: string } };
+      };
+      const qid = node.content[0].attrs.query_id ?? req.query_id;
+      if (qid === NEWSLETTER_SUBSCRIBED_QUERY_ID) {
+        subscribedQueryCalls += 1;
+        return jsonNode;
+      }
+      if (req.variables.fetch_viewer_metadata === true) {
+        return makeArgoIqNode(hexToBuf(FIXTURE_ARGO_NOT_ALLOWED_HEX));
+      }
+      const jid = req.variables.input?.key ?? '';
+      return makeArgoIqNode(buildArgoActiveFixture({ jid, name: `Active ${jid.slice(-14, -11)}`, useBackref: true }));
+    },
+    newsletterFollow: async (jid: string) => {
+      followCalls.push(jid);
+      return {};
+    },
+  };
+
+  const validIntegrity = makeEphemeralValidIntegrity();
+  const summary = await runOfficialChannelAutoFollow({
+    accountId: 'acc_sub_fallback',
+    trigger: 'reconnect',
+    socket: mockSock,
+    isActive: () => true,
+    integrityOptions: validIntegrity,
+    delayMs: 0,
+    maxRetries: 0,
+  });
+
+  assert.equal(subscribedQueryCalls, 1, 'xwa2_newsletter_subscribed MUST be queried once and cached per run');
+  assert.equal(followCalls.length, 0, 'Absent/UNKNOWN channels MUST NEVER trigger blind follow');
+  assert.equal(summary.counts.ALREADY_FOLLOWED, 2); // #0 and #1
+  assert.equal(summary.counts.UNKNOWN, 6); // #2 (GUEST contradiction), #3 (NON_EXISTING contradiction), #4..#7 (absent)
+
+  const item0 = summary.items.find((i) => i.channelJid === OFFICIAL_8_SORTED[0]);
+  assert.equal(item0?.status, 'ALREADY_FOLLOWED');
+  assert.equal(item0?.subscriptionStatus, 'SUBSCRIBER');
+  assert.equal(item0?.existenceStatus, 'EXISTS');
+  assert.equal(item0?.metadataStatus, 'ACTIVE');
+  assert.equal(item0?.evidenceSource, NEWSLETTER_SUBSCRIBED_DATA_PATH);
+  assert.equal(item0?.inSubscribedList, true);
+
+  const item4 = summary.items.find((i) => i.channelJid === OFFICIAL_8_SORTED[4]);
+  assert.equal(item4?.status, 'UNKNOWN');
+  assert.equal(item4?.subscriptionStatus, 'UNKNOWN');
+  assert.equal(item4?.inSubscribedList, false);
+  assert.equal(item4?.evidenceSource, `w:mex_405+${NEWSLETTER_SUBSCRIBED_DATA_PATH}`);
 });

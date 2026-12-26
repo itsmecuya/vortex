@@ -81,6 +81,24 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
   const [filterAction, setFilterAction] = useState<'allow' | 'block'>('allow');
   const [filterExt, setFilterExt] = useState('');
   const [channelBusy, setChannelBusy] = useState<'inspect' | 'reconcile' | null>(null);
+  const [inspectResults, setInspectResults] = useState<
+    Record<
+      string,
+      {
+        channelName: string;
+        channelState?: string | null;
+        viewerRole: string | null;
+        existenceStatus?: 'EXISTS' | 'NOT_FOUND' | 'UNKNOWN';
+        metadataStatus?: 'ACTIVE' | 'NON_EXISTING' | 'UNKNOWN';
+        subscriptionStatus?: 'SUBSCRIBER' | 'GUEST' | 'UNKNOWN';
+        evidenceSource?: string | null;
+        inSubscribedList?: boolean | null;
+        status: 'subscribed' | 'not_subscribed' | 'not_found' | 'unknown' | 'error';
+        error: string | null;
+        inspectedAt: number;
+      }
+    >
+  >({});
 
   useEffect(() => {
     if (account) {
@@ -966,15 +984,24 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
       {tab === 'channels' && (() => {
         const integrity = channelsData?.integrity;
         const integrityOk = integrity ? integrity.ok : true;
+        const integrityBadge: 'VALID' | 'SHA256_ONLY' | 'SIGNATURE_REQUIRED' | 'INVALID' = !integrityOk
+          ? integrity?.signatureStatus === 'NOT_PROVISIONED' && integrity?.sha256Match
+            ? 'SIGNATURE_REQUIRED'
+            : 'INVALID'
+          : integrity?.ed25519Active
+            ? 'VALID'
+            : 'SHA256_ONLY';
+        const expectedCount = channelsData?.policy.expectedChannelCount ?? 8;
+        const verifiedCount = channelsData?.policy.verifiedChannelCount ?? 0;
         const connState = channelsData?.connectionState ?? account.runtime.state;
         const isConnected = connState === 'CONNECTED';
         const runItems = new Map(
           (channelsData?.summary?.items ?? []).map((item) => [item.channelJid, item])
         );
-        const statusTone = (status: string): 'success' | 'warning' | 'error' | 'neutral' => {
-          if (status === 'FOLLOWED' || status === 'ALREADY_FOLLOWED' || status === 'followed') return 'success';
-          if (status === 'FAILED' || status === 'BLOCKED_INTEGRITY' || status === 'failed') return 'error';
-          if (status === 'UNFOLLOWED' || status === 'UNKNOWN' || status === 'FOLLOWING') return 'warning';
+        const dimTone = (val: string): 'success' | 'warning' | 'error' | 'neutral' => {
+          if (val === 'EXISTS' || val === 'ACTIVE' || val === 'SUBSCRIBER' || val === 'VALID' || val === 'FOLLOWED' || val === 'ALREADY_FOLLOWED' || val === 'followed') return 'success';
+          if (val === 'NOT_FOUND' || val === 'NON_EXISTING' || val === 'INVALID' || val === 'FAILED' || val === 'BLOCKED_INTEGRITY' || val === 'failed') return 'error';
+          if (val === 'GUEST' || val === 'UNKNOWN' || val === 'SHA256_ONLY' || val === 'SIGNATURE_REQUIRED' || val === 'UNFOLLOWED' || val === 'FOLLOWING') return 'warning';
           return 'neutral';
         };
         const formatTs = (ts: number | null | undefined) =>
@@ -986,13 +1013,32 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
           setFeedback(null);
           try {
             const res = await vortexApi.inspectAccountChannels(account.id);
-            const subCount = res.metadata.filter((m) => m.status === 'subscribed').length;
-            const unkCount = res.metadata.filter((m) => m.status === 'unknown' || m.status === 'error').length;
+            const now = Date.now();
+            const map: typeof inspectResults = {};
+            for (const m of res.metadata) {
+              map[m.jid] = {
+                channelName: m.channelName,
+                channelState: m.channelState ?? null,
+                viewerRole: m.viewerRole,
+                existenceStatus: m.existenceStatus,
+                metadataStatus: m.metadataStatus,
+                subscriptionStatus: m.subscriptionStatus,
+                evidenceSource: m.evidenceSource ?? null,
+                inSubscribedList: m.inSubscribedList ?? null,
+                status: m.status,
+                error: m.error,
+                inspectedAt: now,
+              };
+            }
+            setInspectResults(map);
+            const subCount = res.metadata.filter((m) => (m.subscriptionStatus ?? (m.status === 'subscribed' ? 'SUBSCRIBER' : 'UNKNOWN')) === 'SUBSCRIBER').length;
+            const activeCount = res.metadata.filter((m) => (m.metadataStatus ?? (m.channelState === 'ACTIVE' ? 'ACTIVE' : 'UNKNOWN')) === 'ACTIVE').length;
+            const unkSubCount = res.metadata.filter((m) => (m.subscriptionStatus ?? 'UNKNOWN') === 'UNKNOWN').length;
             setFeedback({
-              kind: unkCount > 0 ? 'err' : 'ok',
+              kind: unkSubCount > 0 ? 'err' : 'ok',
               text: isId
-                ? `Inspeksi selesai: ${subCount}/${res.metadata.length} diikuti, ${unkCount} tidak terbaca/error.`
-                : `Inspection complete: ${subCount}/${res.metadata.length} subscribed, ${unkCount} unknown/error.`,
+                ? `Inspeksi selesai: ${activeCount}/${res.metadata.length} ACTIVE, ${subCount} SUBSCRIBER terkonfirmasi, ${unkSubCount} subscription UNKNOWN.`
+                : `Inspection complete: ${activeCount}/${res.metadata.length} ACTIVE, ${subCount} confirmed SUBSCRIBER, ${unkSubCount} subscription UNKNOWN.`,
             });
             await loadAll();
           } catch (err) {
@@ -1029,32 +1075,20 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
               <div className="flex items-center gap-2">
                 <Lock className="h-4 w-4 text-[var(--md-primary)]" />
                 <h3 className="text-sm font-bold text-[var(--md-on-surface)]">
-                  Auto Follow Official Channels ({channelsData?.policy.verifiedChannelCount ?? 0} / {channelsData?.policy.expectedChannelCount ?? 9})
+                  {expectedCount} Official Channels ({verifiedCount} / {expectedCount})
                 </h3>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <StatusPill tone={isConnected ? 'success' : 'neutral'}>{connState}</StatusPill>
-                <StatusPill
-                  tone={
-                    !integrityOk
-                      ? 'error'
-                      : integrity?.ed25519Active
-                        ? 'success'
-                        : 'warning'
-                  }
-                >
-                  {!integrityOk
-                    ? 'CHANNEL_INTEGRITY_INVALID'
-                    : integrity?.ed25519Active
-                      ? 'CHANNEL_INTEGRITY_VALID'
-                      : 'CHANNEL_INTEGRITY_SHA256_ONLY'}
+                <StatusPill tone={dimTone(integrityBadge)}>
+                  INTEGRITY: {integrityBadge}
                 </StatusPill>
               </div>
             </div>
 
             {!integrityOk && (
               <div className="rounded-xl px-3.5 py-2.5 bg-[var(--lg-error-bg)] border border-[var(--lg-error-border)] text-xs text-[var(--lg-error-text)]">
-                <strong>CHANNEL_INTEGRITY_INVALID:</strong> {integrity?.reason}{' '}
+                <strong>{integrityBadge}:</strong> {integrity?.reason}{' '}
                 {isId
                   ? 'Otomasi dan Auto Follow diblokir (fail-closed). Sesi WhatsApp, database, dan arsip tetap aman.'
                   : 'Automation and Auto Follow are blocked (fail-closed). WhatsApp session, database, and archives remain intact.'}
@@ -1064,16 +1098,16 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
             {integrityOk && !integrity?.ed25519Active && (
               <div className="rounded-xl px-3.5 py-2.5 bg-[var(--md-surface-container-low)] border border-[var(--lg-glass-border)] text-xs text-[var(--md-on-surface-variant)] space-y-1">
                 <div>
-                  <strong>{isId ? 'Kebijakan Aktif:' : 'Active Policy:'}</strong>{' '}
-                  <code>CHANNEL_INTEGRITY_SHA256_ONLY</code>{' '}
+                  <strong>{isId ? 'Status Integritas:' : 'Integrity Status:'}</strong>{' '}
+                  <code>SHA256_ONLY</code>{' '}
                   {isId
-                    ? '(manifest kanonis 9 saluran & SHA-256 cocok dengan trust anchor; tanda tangan Ed25519 belum diprovisioning).'
-                    : '(canonical 9-channel manifest & SHA-256 match trust anchor; Ed25519 signature not yet provisioned).'}
+                    ? `(manifest kanonis ${expectedCount} saluran & SHA-256 cocok dengan trust anchor; Ed25519 offline signing belum diprovisioning — menunggu signature valid).`
+                    : `(canonical ${expectedCount}-channel manifest & SHA-256 match trust anchor; offline Ed25519 signing is not yet provisioned — awaiting valid signature).`}
                 </div>
                 <div className="text-[11px] text-[var(--md-on-surface-muted)]">
                   {isId
-                    ? 'Verifikasi fail-closed tetap aktif: manifest yang diubah/rusak (CHANNEL_INTEGRITY_INVALID) atau mode strict Ed25519 selalu diblokir. Status subscription UNKNOWN tidak pernah memicu follow membabi buta.'
-                    : 'Fail-closed verification remains active: tampered/invalid manifests (CHANNEL_INTEGRITY_INVALID) or strict Ed25519 mode always block. UNKNOWN subscription status never triggers blind follow.'}
+                    ? 'ACTIVE tidak sama dengan SUBSCRIBER. Status subscription UNKNOWN tidak pernah diubah menjadi GUEST dan tidak pernah memicu follow membabi buta.'
+                    : 'ACTIVE does not mean SUBSCRIBER. UNKNOWN subscription status is never treated as GUEST and never triggers blind follow.'}
                 </div>
               </div>
             )}
@@ -1122,7 +1156,7 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
                   onClick={() => void handleReconcile()}
                 >
                   <Radio className={`h-3.5 w-3.5 ${channelBusy === 'reconcile' ? 'animate-spin' : ''}`} />
-                  {isId ? 'Rekonsiliasi 9 Saluran' : 'Reconcile 9 Channels'}
+                  {isId ? `Rekonsiliasi ${expectedCount} Saluran` : `Reconcile ${expectedCount} Channels`}
                 </GlassButton>
               </div>
             </div>
@@ -1134,49 +1168,104 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
                 <span>ALREADY_FOLLOWED: <strong>{channelsData.summary.counts.ALREADY_FOLLOWED ?? 0}</strong></span>
                 <span>UNKNOWN: <strong>{channelsData.summary.counts.UNKNOWN ?? 0}</strong></span>
                 <span>FAILED: <strong>{channelsData.summary.counts.FAILED ?? 0}</strong></span>
+                <span>NOT_FOUND: <strong>{channelsData.summary.counts.NOT_FOUND ?? 0}</strong></span>
                 <span>BLOCKED_INTEGRITY: <strong>{channelsData.summary.counts.BLOCKED_INTEGRITY ?? 0}</strong></span>
               </div>
             )}
 
             {channelsData && channelsData.channels.length > 0 && (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-2 border-t border-[var(--md-outline-variant)]">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t border-[var(--md-outline-variant)]">
                 {channelsData.channels.map((ch) => {
                   const st = channelsData.states?.find((s) => s.channelJid === ch.jid);
                   const run = runItems.get(ch.jid);
-                  const displayStatus = run?.status ?? st?.status ?? 'UNKNOWN';
-                  const lastErr = run?.lastError ?? st?.lastError ?? null;
+                  const insp = inspectResults[ch.jid];
+                  const lastFollowStatus = run?.status ?? st?.status ?? null;
+                  const existenceStatus: 'EXISTS' | 'NOT_FOUND' | 'UNKNOWN' =
+                    insp?.existenceStatus ?? run?.existenceStatus ?? 'UNKNOWN';
+                  const metadataStatus: 'ACTIVE' | 'NON_EXISTING' | 'UNKNOWN' =
+                    insp?.metadataStatus ?? run?.metadataStatus ?? 'UNKNOWN';
+                  const subscriptionStatus: 'SUBSCRIBER' | 'GUEST' | 'UNKNOWN' =
+                    insp?.subscriptionStatus ?? run?.subscriptionStatus ?? 'UNKNOWN';
+                  const evidenceSource = insp?.evidenceSource ?? run?.evidenceSource ?? null;
+                  const lastErr = insp?.error ?? run?.lastError ?? st?.lastError ?? null;
+                  const lastCheckedAt = insp?.inspectedAt ?? run?.lastCheckedAt ?? st?.lastAttemptAt ?? null;
+                  const displayName = insp?.channelName || run?.channelName || st?.channelName || ch.name;
                   return (
                     <div
                       key={ch.jid}
-                      className="flex flex-col gap-1 rounded-xl px-3 py-2.5 bg-[var(--md-surface-container-low)] border border-[var(--lg-glass-border)]"
+                      className="flex flex-col gap-2 rounded-xl px-3.5 py-3 bg-[var(--md-surface-container-low)] border border-[var(--lg-glass-border)]"
                     >
-                      <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
                           <div className="text-xs font-semibold text-[var(--md-on-surface)] truncate">
-                            {run?.channelName || st?.channelName || ch.name}
+                            {displayName}
                           </div>
                           <div className="text-[11px] font-mono text-[var(--md-on-surface-muted)] truncate">
                             {ch.jid}
                           </div>
                         </div>
-                        <StatusPill tone={statusTone(displayStatus)}>
-                          {displayStatus}
-                        </StatusPill>
+                        {lastFollowStatus && (
+                          <StatusPill tone={dimTone(lastFollowStatus)}>
+                            {lastFollowStatus}
+                          </StatusPill>
+                        )}
                       </div>
+
+                      <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                        <div className="flex items-center justify-between gap-1 rounded-lg px-2 py-1 bg-[var(--md-surface-container)]">
+                          <span className="text-[var(--md-on-surface-muted)]">Existence</span>
+                          <StatusPill tone={dimTone(existenceStatus)}>{existenceStatus}</StatusPill>
+                        </div>
+                        <div className="flex items-center justify-between gap-1 rounded-lg px-2 py-1 bg-[var(--md-surface-container)]">
+                          <span className="text-[var(--md-on-surface-muted)]">Metadata</span>
+                          <StatusPill tone={dimTone(metadataStatus)}>{metadataStatus}</StatusPill>
+                        </div>
+                        <div className="flex items-center justify-between gap-1 rounded-lg px-2 py-1 bg-[var(--md-surface-container)]">
+                          <span className="text-[var(--md-on-surface-muted)]">Subscription</span>
+                          <StatusPill tone={dimTone(subscriptionStatus)}>{subscriptionStatus}</StatusPill>
+                        </div>
+                        <div className="flex items-center justify-between gap-1 rounded-lg px-2 py-1 bg-[var(--md-surface-container)]">
+                          <span className="text-[var(--md-on-surface-muted)]">Integrity</span>
+                          <StatusPill tone={dimTone(integrityBadge)}>{integrityBadge}</StatusPill>
+                        </div>
+                      </div>
+
                       <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-[var(--md-on-surface-muted)]">
-                        <span>{isId ? 'Cek:' : 'Checked:'} {formatTs(run?.lastCheckedAt ?? st?.lastAttemptAt)}</span>
-                        <span>{isId ? 'Follow:' : 'Followed:'} {formatTs(run?.lastFollowAt)}</span>
-                        <span>{isId ? 'Retry:' : 'Retries:'} {run?.retryCount ?? 0}</span>
-                        {run?.viewerRole && <span>Role: {run.viewerRole}</span>}
+                        <span>{isId ? 'Inspeksi terakhir:' : 'Last inspection:'} {formatTs(lastCheckedAt)}</span>
+                        <span>{isId ? 'Status follow:' : 'Last follow:'} {lastFollowStatus ?? '—'}</span>
+                        <span>{isId ? 'Sumber bukti:' : 'Evidence:'} <code className="font-mono">{evidenceSource ?? 'uninspected'}</code></span>
+                        {(insp?.viewerRole ?? run?.viewerRole) && (
+                          <span>Role: <strong>{insp?.viewerRole ?? run?.viewerRole}</strong></span>
+                        )}
                       </div>
                       {lastErr && (
-                        <div className="text-[10px] font-mono text-[var(--lg-error-text)] truncate" title={lastErr}>
+                        <div className="text-[10px] font-mono text-[var(--lg-error-text)] break-words" title={lastErr}>
                           {lastErr}
                         </div>
                       )}
                     </div>
                   );
                 })}
+              </div>
+            )}
+
+            {channelsData?.policy.manifestChangeAudit && channelsData.policy.manifestChangeAudit.length > 0 && (
+              <div className="pt-2 border-t border-[var(--md-outline-variant)] space-y-1.5">
+                <div className="text-xs font-semibold text-[var(--md-on-surface)]">
+                  {isId ? 'Riwayat Pembersihan Manifest (Tidak Aktif)' : 'Manifest Removal Audit (Inactive)'}
+                </div>
+                {channelsData.policy.manifestChangeAudit.map((entry) => (
+                  <div
+                    key={`${entry.event}-${entry.removedChannelJid}`}
+                    className="rounded-lg px-3 py-2 bg-[var(--md-surface-container-low)] border border-[var(--lg-glass-border)] text-[10px] font-mono text-[var(--md-on-surface-muted)] space-y-0.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[var(--md-on-surface-variant)]">
+                      <strong>{entry.event} · {entry.removedChannelJid}</strong>
+                      <span>{entry.previousCount} → {entry.newCount} · {formatTs(Date.parse(entry.recordedAt))}</span>
+                    </div>
+                    <div>{entry.reason}</div>
+                  </div>
+                ))}
               </div>
             )}
 

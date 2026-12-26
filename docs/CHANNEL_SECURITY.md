@@ -1,20 +1,21 @@
 # WA AGENT — Official Channel Cryptographic Security Architecture
 
-This document defines the real file locations, cryptographic algorithm roles, verification flow, provisioning status, and update procedures protecting the **9 official WhatsApp channels** in **WA AGENT** (`wa.agent.cuya`).
+This document defines the real file locations, cryptographic algorithm roles, verification flow, provisioning status, and update procedures protecting the **8 official WhatsApp channels** in **WA AGENT** (`wa.agent.cuya`).
 
 ## 1. Exact File Inventory
 
 | Component | Actual Path | Purpose |
 | --- | --- | --- |
-| Canonical Channel Manifest | `config/channels.manifest.json` | Canonical UTF-8 JSON containing the 9 sorted `@newsletter` JIDs and metadata (`schemaVersion`, `product`, `packageId`, `algorithm`, `digestAlgorithm`). |
-| SHA-256 Digest File | `config/channels.manifest.sha256` | Reproducible hexadecimal SHA-256 digest of the canonical manifest bytes (`f5ca897ce567217b1a2d073d6b71ff2b8b79a8c0d39f7862a76a410dec36aef0`). |
+| Canonical Channel Manifest | `config/channels.manifest.json` | Canonical UTF-8 JSON containing the 8 sorted `@newsletter` JIDs and metadata (`schemaVersion`, `product`, `packageId`, `algorithm`, `digestAlgorithm`). |
+| SHA-256 Digest File | `config/channels.manifest.sha256` | Reproducible hexadecimal SHA-256 digest of the canonical manifest bytes (`7e1751151dc347594b00456a2d1e444f67b8596b1ed98988d617a7a6509f6922`). |
 | Digital Signature File | `config/channels.manifest.sig` | Base64-encoded 64-byte **Ed25519** digital signature over the canonical manifest bytes (currently placeholder `UNSIGNED_AWAITING_TRUSTED_SIGNING_KEY` until offline key provisioning is completed). |
-| Backend Public Key & Pin Anchor | `src/security/channelPublicKey.ts` | Independent trust anchor storing `PINNED_MANIFEST_SHA256`, `EXPECTED_MANIFEST_CHANNEL_COUNT = 9`, and `CHANNEL_MANIFEST_PUBLIC_KEY_SPKI_B64` (currently `null` until offline key generation). |
+| Backend Public Key & Pin Anchor | `src/security/channelPublicKey.ts` | Independent trust anchor storing `PINNED_MANIFEST_SHA256`, `EXPECTED_MANIFEST_CHANNEL_COUNT = 8`, and `CHANNEL_MANIFEST_PUBLIC_KEY_SPKI_B64` (currently `null` until offline key generation). |
 | Android Native Trust Anchor | `android/app/src/main/java/wa/agent/cuya/security/ChannelTrustAnchor.kt` | Mirrors the pinned SHA-256 digest and Ed25519 SPKI public key (`PUBLIC_KEY_SPKI_BASE64`, currently `""`) for native Kotlin verification via `SHA-256` and `Ed25519`. |
-| Runtime Integrity Verifier | `src/security/channelIntegrity.ts` | Fail-closed verifier enforcing schema validation, exact 9 unique `@newsletter` JIDs, canonical UTF-8 serialization, constant-time SHA-256 matching, and Ed25519 verification via `crypto.verify(null, ...)`. |
+| Runtime Integrity Verifier | `src/security/channelIntegrity.ts` | Fail-closed verifier enforcing schema validation, exact 8 unique `@newsletter` JIDs, canonical UTF-8 serialization, constant-time SHA-256 matching, and Ed25519 verification via `crypto.verify(null, ...)`. |
 | Offline Signing CLI Tool | `scripts/channel-signing.mjs` | Operator utility supporting `digest`, `keygen --out-dir`, `sign --private-key`, and `verify --public-key`. Refuses to create or read private keys inside the repository tree. |
-| Channel Catalog & Policy | `bot-core/channelsConfig.ts` | Exposes the 9 verified `@newsletter` JIDs and live policy metadata including `verifyChannelIntegrity()`. |
-| Auto Follow & Protocol Adapter | `bot-core/channelAutoFollow.ts` | Isolated Baileys `newsletterMetadata` / `newsletterFollow` adapter enforcing fail-closed integrity verification, safe non-JSON/binary parsing, `UNKNOWN` protection, retry/backoff, timeouts, rate limiting, and audit logging. |
+| Channel Catalog & Policy | `bot-core/channelsConfig.ts` | Exposes the 8 verified `@newsletter` JIDs, transparent `MANIFEST_CHANGE_AUDIT` removal entry (`SERVER_CONFIRMED_NON_EXISTING`), and live policy metadata including `verifyChannelIntegrity()`. |
+| Read-Only w:mex & Argo Adapter | `bot-core/mexProtocol.ts` | Strictly read-only `w:mex` adapter decoding Meta Argo binary metadata responses (`6563316087068696` / `xwa2_newsletter`) and providing verified `xwa2_newsletter_subscribed` (`6388546374527196`, from `tulir/whatsmeow/newsletter.go`) fallback when `fetch_viewer_metadata: true` returns `405 Not Allowed`. |
+| Auto Follow & Protocol Adapter | `bot-core/channelAutoFollow.ts` | Isolated Baileys `newsletterMetadata` / `newsletterFollow` adapter enforcing fail-closed integrity verification, safe non-JSON/binary parsing, `UNKNOWN` protection, retry/backoff, timeouts, rate limiting, and audit logging across 4 separated status dimensions (`EXISTENCE`, `METADATA`, `SUBSCRIPTION`, `INTEGRITY`). |
 | Private Signing Key | **External offline storage only** | Must **never** exist in the repository, APK, database, frontend bundle, environment variables of the app, or logs. |
 
 ## 2. Roles of Each Cryptographic Primitive
@@ -34,9 +35,9 @@ This document defines the real file locations, cryptographic algorithm roles, ve
 ```text
   config/channels.manifest.json
         │
-        ▼ (canonical UTF-8 JSON, sorted keys, sorted 9 unique @newsletter JIDs)
+        ▼ (canonical UTF-8 JSON, sorted keys, sorted 8 unique @newsletter JIDs)
   src/security/channelIntegrity.ts
-        ├──► 1. Check schemaVersion, product, packageId, algorithm, exact 9 IDs
+        ├──► 1. Check schemaVersion, product, packageId, algorithm, exact 8 IDs
         ├──► 2. Recompute SHA-256 ──► compare timing-safe with src/security/channelPublicKey.ts
         └──► 3. Check config/channels.manifest.sig + Ed25519 public key
                   ├── Valid signature & key ──► ED25519_AND_SHA256_VERIFIED (ok: true)
@@ -54,24 +55,44 @@ This document defines the real file locations, cryptographic algorithm roles, ve
         ▼ (per-account execution lock prevents duplicate concurrent runs)
   bot-core/channelAutoFollow.ts
         ├──► newsletterMetadata('jid', jid) with timeout + retry/backoff
+        │       ├── On Baileys JSON.parse error on Argo binary:
+        │       │       ├── w:mex metadata (6563316087068696, fetch_viewer_metadata: true)
+        │       │       │       ├── 405 Not Allowed ─► no_viewer metadata + single cached
+        │       │       │       │                      xwa2_newsletter_subscribed (6388546374527196)
+        │       │       │       │       ├── Present in valid JSON list (no GUEST/NON_EXISTING) ─► SUBSCRIBED (ALREADY_FOLLOWED)
+        │       │       │       │       ├── Absent from JSON list (inSubscribedList: false) ────► UNKNOWN (never guess GUEST!)
+        │       │       │       │       └── Argo binary / 405 / malformed ────────────────────► UNKNOWN (never blindly follow!)
+        │       │       │       └── NON_EXISTING ────► NOT_FOUND / FAILED (no blind follow)
         │       ├── SUBSCRIBER / ADMIN / OWNER ──► ALREADY_FOLLOWED (skip follow)
         │       ├── GUEST / NON_SUBSCRIBER ──────► newsletterFollow(jid)
         │       │       ├── OK & role not GUEST ─► FOLLOWED
         │       │       └── Error / GUEST role ──► FAILED
-        │       ├── 404 / not-found ─────────────► FAILED (no blind follow)
+        │       ├── 404 / not-found ─────────────► NOT_FOUND / FAILED (no blind follow)
         │       └── Missing role / non-JSON / err► UNKNOWN (never blindly follow!)
-        └──► Persist legacy-compatible state + rich 7-status summary & audit log
+        └──► Persist legacy-compatible state + rich status summary & audit log
 ```
+
+### Separated Status Dimensions (Dashboard & Diagnostics)
+
+- **EXISTENCE:** `EXISTS` | `NOT_FOUND` | `UNKNOWN`
+- **METADATA:** `ACTIVE` | `NON_EXISTING` | `UNKNOWN`
+- **SUBSCRIPTION:** `SUBSCRIBER` | `GUEST` | `UNKNOWN` (note: `ACTIVE` metadata never implies `GUEST`)
+- **INTEGRITY:** `VALID` | `SHA256_ONLY` | `SIGNATURE_REQUIRED` | `INVALID`
 
 ## 4. Current Honest Provisioning Status
 
-- **Canonical 9-channel manifest & SHA-256 pinning:** **Active** (`f5ca897ce567217b1a2d073d6b71ff2b8b79a8c0d39f7862a76a410dec36aef0`).
+- **Canonical 8-channel manifest & SHA-256 pinning:** **Active** (`7e1751151dc347594b00456a2d1e444f67b8596b1ed98988d617a7a6509f6922`).
+- **Manifest Removal Audit (`SERVER_CONFIRMED_NON_EXISTING`):**
+  - Removed ID: `120363413806503179@newsletter` (previous count: `9` → new count: `8`).
+  - Reason: WhatsApp `w:mex` Argo response confirmed `state.type="NON_EXISTING"` (24-byte payload). Removed from the active manifest with explicit user approval; no replacement added.
+  - Transparency: Recorded in `MANIFEST_CHANGE_AUDIT` (`bot-core/channelsConfig.ts`). No account databases or historical audit logs were deleted.
 - **Ed25519 offline signing key & signature:** **Not yet provisioned.**
   - `src/security/channelPublicKey.ts` has `CHANNEL_MANIFEST_PUBLIC_KEY_SPKI_B64 = null`.
   - `android/app/src/main/java/wa/agent/cuya/security/ChannelTrustAnchor.kt` has `PUBLIC_KEY_SPKI_BASE64 = ""`.
   - `config/channels.manifest.sig` contains `UNSIGNED_AWAITING_TRUSTED_SIGNING_KEY`.
   - No fake signature or private key has been fabricated or placed inside the repository.
   - Passing `{ requireSignature: true }` to `verifyChannelIntegrity()` fails closed until real offline provisioning is completed.
+- **Live `xwa2_newsletter_subscribed` (`6388546374527196`) verification:** Not yet verified against a live paired WhatsApp session in this environment. If WhatsApp returns unverified Argo binary instead of JSON, the adapter returns `binary_unverified` and keeps `SUBSCRIPTION = UNKNOWN` without blindly following.
 
 ## 5. Offline Key Provisioning & Channel ID Update Procedure
 
@@ -84,8 +105,8 @@ Run these commands locally **outside** the repository tree for the private key d
 2. **Anchor the public key** printed by step 1 into:
    - `src/security/channelPublicKey.ts` (`CHANNEL_MANIFEST_PUBLIC_KEY_SPKI_B64`)
    - `android/app/src/main/java/wa/agent/cuya/security/ChannelTrustAnchor.kt` (`PUBLIC_KEY_SPKI_BASE64`)
-3. **When updating any of the 9 official channel IDs:**
-   - Update `config/channels.manifest.json` (sorted canonical JSON with exact 9 `@newsletter` JIDs) and `bot-core/channelsConfig.ts`.
+3. **When updating any of the 8 official channel IDs:**
+   - Update `config/channels.manifest.json` (sorted canonical JSON with exact 8 `@newsletter` JIDs) and `bot-core/channelsConfig.ts`.
    - Recompute the SHA-256 digest:
      ```bash
      node scripts/channel-signing.mjs digest
@@ -118,7 +139,7 @@ Run these commands locally **outside** the repository tree for the private key d
 1. Complete offline Ed25519 provisioning so `check-anchors` reports `CHANNEL_INTEGRITY_VALID`.
 2. Build and install the APK on a dedicated test Android device (do **not** reset existing WhatsApp sessions or databases).
 3. Open **Automation Center → Official Channels** and verify `SHA-256` + `Ed25519 Key Fingerprint` display `CHANNEL_INTEGRITY_VALID`.
-4. Confirm initial pairing triggers **one** automatic check across all 9 channels (skipping already-followed channels, following only confirmed `GUEST`/`NON_SUBSCRIBER` channels, leaving `UNKNOWN` untouched).
-5. Manually unfollow **1** test channel in WhatsApp, trigger a reconnect (e.g., toggle airplane mode), and verify only that channel transitions back to `FOLLOWED` while the other 8 stay `ALREADY_FOLLOWED`.
+4. Confirm initial pairing triggers **one** automatic check across all 8 channels (skipping already-followed channels, following only confirmed `GUEST`/`NON_SUBSCRIBER` channels, leaving `UNKNOWN` untouched).
+5. Manually unfollow **1** test channel in WhatsApp, trigger a reconnect (e.g., toggle airplane mode), and verify only that channel transitions back to `FOLLOWED` while the other 7 stay `ALREADY_FOLLOWED`.
 6. Inspect the Recent Audit Log to verify zero duplicate follow executions and zero changes to `readReceiptPolicy: never`.
 

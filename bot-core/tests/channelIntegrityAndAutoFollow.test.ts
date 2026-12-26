@@ -5,9 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  AUTO_FOLLOW_CHANNELS,
   canonicalizeChannelManifest,
   computeManifestSha256,
   DEFAULT_ACCOUNT_CONFIG,
+  MANIFEST_CHANGE_AUDIT,
   MediaEngine,
   parseNewsletterProtocolResponse,
   PluginEngine,
@@ -18,9 +20,8 @@ import {
   WhatsAppAccountRuntime,
 } from '../index.ts';
 
-const OFFICIAL_9_SORTED = [
+const OFFICIAL_8_SORTED = [
   '120363413566683030@newsletter',
-  '120363413806503179@newsletter',
   '120363413825701108@newsletter',
   '120363414419114178@newsletter',
   '120363430239458382@newsletter',
@@ -30,7 +31,10 @@ const OFFICIAL_9_SORTED = [
   '120363434036429523@newsletter',
 ];
 
-function makeManifestObj(channels: string[] = OFFICIAL_9_SORTED) {
+const REMOVED_NON_EXISTING_ID = '120363413806503179@newsletter';
+const EXPECTED_PINNED_SHA256 = '7e1751151dc347594b00456a2d1e444f67b8596b1ed98988d617a7a6509f6922';
+
+function makeManifestObj(channels: string[] = OFFICIAL_8_SORTED) {
   return {
     algorithm: 'Ed25519',
     channels,
@@ -54,13 +58,29 @@ function makeEphemeralEd25519Pair() {
   };
 }
 
-test('CRYPTO: valid repo manifest, SHA-256 pin match, and honest Ed25519 unprovisioned state', () => {
+test('CRYPTO: valid repo 8-channel manifest, removed NON_EXISTING audit, SHA-256 pin match, and honest Ed25519 unprovisioned state', () => {
   const result = verifyChannelIntegrity();
   assert.equal(result.ok, true);
   assert.equal(result.code, 'OK');
   assert.equal(result.sha256Match, true);
-  assert.equal(result.channelCount, 9);
-  assert.deepEqual(result.channels, OFFICIAL_9_SORTED);
+  assert.equal(result.sha256, EXPECTED_PINNED_SHA256);
+  assert.equal(result.channelCount, 8);
+  assert.deepEqual(result.channels, OFFICIAL_8_SORTED);
+  assert.equal(new Set(result.channels).size, 8);
+  assert.equal(result.channels.includes(REMOVED_NON_EXISTING_ID), false);
+  assert.equal(AUTO_FOLLOW_CHANNELS.includes(REMOVED_NON_EXISTING_ID), false);
+  assert.equal(AUTO_FOLLOW_CHANNELS.length, 8);
+  assert.ok(
+    MANIFEST_CHANGE_AUDIT.some(
+      (entry) =>
+        entry.event === 'SERVER_CONFIRMED_NON_EXISTING' &&
+        entry.removedChannelJid === REMOVED_NON_EXISTING_ID &&
+        entry.previousCount === 9 &&
+        entry.newCount === 8 &&
+        entry.approvedByUser === true &&
+        entry.manifestUpdated === true
+    )
+  );
   assert.equal(result.signatureStatus, 'NOT_PROVISIONED');
   assert.equal(result.ed25519Active, false);
   assert.equal(result.protectionLevel, 'SHA256_PINNED_AWAITING_ED25519');
@@ -73,8 +93,8 @@ test('CRYPTO: valid repo manifest, SHA-256 pin match, and honest Ed25519 unprovi
 });
 
 test('CRYPTO: canonical ordering independence and real ephemeral Ed25519 sign/verify lifecycle', () => {
-  const reversed = [...OFFICIAL_9_SORTED].reverse();
-  const c1 = canonicalizeChannelManifest(makeManifestObj(OFFICIAL_9_SORTED));
+  const reversed = [...OFFICIAL_8_SORTED].reverse();
+  const c1 = canonicalizeChannelManifest(makeManifestObj(OFFICIAL_8_SORTED));
   const c2 = canonicalizeChannelManifest({
     schemaVersion: 1,
     product: 'WA AGENT',
@@ -114,7 +134,7 @@ test('CRYPTO: rejects altered, added, removed, duplicated IDs, malformed JSON, t
   const sigB64 = pair.sign(baseCanon.canonicalBytes);
 
   // Altered single ID
-  const altered = [...OFFICIAL_9_SORTED];
+  const altered = [...OFFICIAL_8_SORTED];
   altered[0] = '120363413566683031@newsletter';
   assert.equal(
     verifyChannelIntegrity({
@@ -126,27 +146,27 @@ test('CRYPTO: rejects altered, added, removed, duplicated IDs, malformed JSON, t
     'CHANNEL_INTEGRITY_INVALID'
   );
 
-  // Added 10th ID
+  // Added 9th ID (e.g. re-adding removed ID)
   assert.equal(
     verifyChannelIntegrity({
-      rawManifestContent: JSON.stringify(makeManifestObj([...OFFICIAL_9_SORTED, '120363999999999999@newsletter'])),
+      rawManifestContent: JSON.stringify(makeManifestObj([...OFFICIAL_8_SORTED, REMOVED_NON_EXISTING_ID])),
       expectedSha256: sha,
     }).code,
     'CHANNEL_INTEGRITY_INVALID'
   );
 
-  // Removed 1 ID (only 8)
+  // Removed 1 ID (only 7)
   assert.equal(
     verifyChannelIntegrity({
-      rawManifestContent: JSON.stringify(makeManifestObj(OFFICIAL_9_SORTED.slice(0, 8))),
+      rawManifestContent: JSON.stringify(makeManifestObj(OFFICIAL_8_SORTED.slice(0, 7))),
       expectedSha256: sha,
     }).code,
     'CHANNEL_INTEGRITY_INVALID'
   );
 
   // Duplicate ID
-  const dup = [...OFFICIAL_9_SORTED];
-  dup[8] = dup[0];
+  const dup = [...OFFICIAL_8_SORTED];
+  dup[7] = dup[0];
   assert.equal(
     verifyChannelIntegrity({
       rawManifestContent: JSON.stringify(makeManifestObj(dup)),
@@ -225,18 +245,18 @@ test('AUTO FOLLOW & BAILEYS ADAPTER: handles non-JSON binary, IQ errors, empty p
     isActive: () => true,
     socket: {
       newsletterMetadata: async (_t, jid) => {
-        if (jid === OFFICIAL_9_SORTED[0]) return { viewer_metadata: { role: 'SUBSCRIBER' } };
-        if (jid === OFFICIAL_9_SORTED[1]) return { viewer_metadata: { role: 'GUEST' } };
-        if (jid === OFFICIAL_9_SORTED[2]) return { viewer_metadata: { role: 'GUEST' } };
-        if (jid === OFFICIAL_9_SORTED[3]) return Buffer.from([0xde, 0xad, 0xbe, 0xef]); // non-JSON binary -> UNKNOWN
-        if (jid === OFFICIAL_9_SORTED[4]) return { thread_metadata: { name: { text: 'No Role' } } }; // missing role -> UNKNOWN
-        if (jid === OFFICIAL_9_SORTED[5]) return null; // empty -> UNKNOWN
-        if (jid === OFFICIAL_9_SORTED[6]) throw new Error('404 item-not-found'); // not_found -> FAILED
+        if (jid === OFFICIAL_8_SORTED[0]) return { viewer_metadata: { role: 'SUBSCRIBER' } };
+        if (jid === OFFICIAL_8_SORTED[1]) return { viewer_metadata: { role: 'GUEST' } };
+        if (jid === OFFICIAL_8_SORTED[2]) return { viewer_metadata: { role: 'GUEST' } };
+        if (jid === OFFICIAL_8_SORTED[3]) return Buffer.from([0xde, 0xad, 0xbe, 0xef]); // non-JSON binary -> UNKNOWN
+        if (jid === OFFICIAL_8_SORTED[4]) return { thread_metadata: { name: { text: 'No Role' } } }; // missing role -> UNKNOWN
+        if (jid === OFFICIAL_8_SORTED[5]) return null; // empty -> UNKNOWN
+        if (jid === OFFICIAL_8_SORTED[6]) throw new Error('404 item-not-found'); // not_found -> FAILED
         return { viewer_metadata: { role: 'SUBSCRIBER' } };
       },
       newsletterFollow: async (jid) => {
         followCalls.push(jid);
-        if (jid === OFFICIAL_9_SORTED[2]) {
+        if (jid === OFFICIAL_8_SORTED[2]) {
           // Server explicitly says still GUEST after follow -> MUST be FAILED, not faked FOLLOWED
           return { viewer_metadata: { role: 'GUEST' } };
         }
@@ -246,8 +266,8 @@ test('AUTO FOLLOW & BAILEYS ADAPTER: handles non-JSON binary, IQ errors, empty p
   });
 
   // Only #1 and #2 were confirmed GUEST -> follow called ONLY for them (never for UNKNOWN #3/#4/#5 or 404 #6)
-  assert.deepEqual(followCalls, [OFFICIAL_9_SORTED[1], OFFICIAL_9_SORTED[2]]);
-  assert.equal(summary.counts.ALREADY_FOLLOWED, 3);
+  assert.deepEqual(followCalls, [OFFICIAL_8_SORTED[1], OFFICIAL_8_SORTED[2]]);
+  assert.equal(summary.counts.ALREADY_FOLLOWED, 2);
   assert.equal(summary.counts.FOLLOWED, 1);
   assert.equal(summary.counts.FAILED, 2);
   assert.equal(summary.counts.UNKNOWN, 3);
@@ -279,7 +299,7 @@ test('AUTO FOLLOW: first pairing, reconnect skip vs manual unfollow, retry backo
       isActive: () => true,
       socket: {
         newsletterMetadata: async (_t, jid) => {
-          if (jid === OFFICIAL_9_SORTED[0]) {
+          if (jid === OFFICIAL_8_SORTED[0]) {
             metaAttempts += 1;
             if (metaAttempts <= 2) throw new Error('ECONNRESET transient network error');
           }
@@ -290,7 +310,7 @@ test('AUTO FOLLOW: first pairing, reconnect skip vs manual unfollow, retry backo
     });
     assert.equal(metaAttempts, 3);
     assert.deepEqual(sleeps, [50, 100]);
-    assert.equal(retrySummary.counts.ALREADY_FOLLOWED, 9);
+    assert.equal(retrySummary.counts.ALREADY_FOLLOWED, 8);
     assert.equal(retrySummary.items[0].retryCount, 2);
 
     // Timeout test
@@ -308,7 +328,7 @@ test('AUTO FOLLOW: first pairing, reconnect skip vs manual unfollow, retry backo
         newsletterFollow: async () => ({ ok: true }),
       },
     });
-    assert.equal(timeoutSummary.counts.UNKNOWN, 9);
+    assert.equal(timeoutSummary.counts.UNKNOWN, 8);
 
     // Two concurrent reconnect calls on acc_a MUST share ONE execution lock (no duplicate follows)
     const rtA = new WhatsAppAccountRuntime({
@@ -330,7 +350,7 @@ test('AUTO FOLLOW: first pairing, reconnect skip vs manual unfollow, retry backo
 
     const aFollows: string[] = [];
     const bFollows: string[] = [];
-    const aSubscribed = new Set<string>([OFFICIAL_9_SORTED[0], OFFICIAL_9_SORTED[1]]);
+    const aSubscribed = new Set<string>([OFFICIAL_8_SORTED[0], OFFICIAL_8_SORTED[1]]);
 
     (rtA as unknown as { attachSocketForTesting: (s: unknown, j: string) => void }).attachSocketForTesting(
       {
@@ -362,24 +382,24 @@ test('AUTO FOLLOW: first pairing, reconnect skip vs manual unfollow, retry backo
       rtA.reconcileOfficialChannelFollows({ trigger: 'reconnect', delayMs: 0 }),
     ]);
     assert.strictEqual(p1, p2, 'Concurrent reconnects MUST share the exact same in-flight promise');
-    assert.equal(aFollows.length, 7, 'Each unsubscribed channel MUST be followed exactly once');
+    assert.equal(aFollows.length, 6, 'Each unsubscribed channel MUST be followed exactly once');
 
     // Reconnect when all subscribed -> 0 follows
     aFollows.length = 0;
     const allOk = await rtA.reconcileOfficialChannelFollows({ trigger: 'reconnect', delayMs: 0 });
-    assert.equal(allOk?.counts.ALREADY_FOLLOWED, 9);
+    assert.equal(allOk?.counts.ALREADY_FOLLOWED, 8);
     assert.equal(aFollows.length, 0);
 
     // Manual unfollow on #3 -> reconnect re-follows ONLY #3
-    aSubscribed.delete(OFFICIAL_9_SORTED[3]);
+    aSubscribed.delete(OFFICIAL_8_SORTED[3]);
     const refollow = await rtA.reconcileOfficialChannelFollows({ trigger: 'reconnect', delayMs: 0 });
     assert.equal(refollow?.counts.FOLLOWED, 1);
-    assert.equal(refollow?.counts.ALREADY_FOLLOWED, 8);
-    assert.deepEqual(aFollows, [OFFICIAL_9_SORTED[3]]);
+    assert.equal(refollow?.counts.ALREADY_FOLLOWED, 7);
+    assert.deepEqual(aFollows, [OFFICIAL_8_SORTED[3]]);
 
     // Account B isolation
     const bSummary = await rtB.reconcileOfficialChannelFollows({ trigger: 'first_pairing', delayMs: 0 });
-    assert.equal(bSummary?.counts.ALREADY_FOLLOWED, 9);
+    assert.equal(bSummary?.counts.ALREADY_FOLLOWED, 8);
     assert.equal(bFollows.length, 0);
   } finally {
     db.close();
@@ -579,7 +599,7 @@ test('BACKEND/ANDROID PARITY: Tink API 26+ Ed25519Verify, RFC 8410 SPKI validati
     const canon = canonicalizeChannelManifest(makeManifestObj());
     assert.equal(canon.ok, true);
     const sha = computeManifestSha256(canon.canonicalBytes);
-    const tampered = [...OFFICIAL_9_SORTED];
+    const tampered = [...OFFICIAL_8_SORTED];
     tampered[0] = '120363413566683031@newsletter';
 
     const zip = new JSZip();

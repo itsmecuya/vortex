@@ -4,17 +4,17 @@
  * IMPORTANT:
  * - Contains NO private signing key.
  * - Base64 is strictly an encoding format for the Ed25519 SPKI public key, NOT encryption or signing.
- * - SHA-256 provides deterministic digest verification of the canonical 9-channel manifest.
+ * - SHA-256 provides deterministic digest verification of the canonical 8-channel manifest.
  * - Ed25519 provides asymmetric digital signature verification once an offline keypair is generated
  *   via `node scripts/channel-signing.mjs keygen --out-dir <DIR_OUTSIDE_REPO>` and provisioned here.
  */
 
-/** Expected canonical manifest count — must remain exactly 9 verified @newsletter JIDs. */
-export const EXPECTED_MANIFEST_CHANNEL_COUNT = 9;
+/** Expected canonical manifest count — must remain exactly 8 verified @newsletter JIDs. */
+export const EXPECTED_MANIFEST_CHANNEL_COUNT = 8;
 
 /** Reproducible SHA-256 hex digest of the canonical UTF-8 payload in config/channels.manifest.json. */
 export const PINNED_MANIFEST_SHA256 =
-  'f5ca897ce567217b1a2d073d6b71ff2b8b79a8c0d39f7862a76a410dec36aef0';
+  '7e1751151dc347594b00456a2d1e444f67b8596b1ed98988d617a7a6509f6922';
 
 /**
  * Base64-encoded Ed25519 SubjectPublicKeyInfo (DER SPKI) public key.

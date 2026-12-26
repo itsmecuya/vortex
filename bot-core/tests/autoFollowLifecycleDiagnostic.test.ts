@@ -20,9 +20,8 @@ import {
   type VerifyChannelIntegrityOptions,
 } from '../index.ts';
 
-const OFFICIAL_9_SORTED = [
+const OFFICIAL_8_SORTED = [
   '120363413566683030@newsletter',
-  '120363413806503179@newsletter',
   '120363413825701108@newsletter',
   '120363414419114178@newsletter',
   '120363430239458382@newsletter',
@@ -39,7 +38,7 @@ function makeTempDir(prefix: string): string {
 function makeEphemeralValidIntegrity(): VerifyChannelIntegrityOptions {
   const payload = {
     algorithm: 'Ed25519',
-    channels: OFFICIAL_9_SORTED,
+    channels: OFFICIAL_8_SORTED,
     digestAlgorithm: 'SHA-256',
     packageId: 'wa.agent.cuya',
     product: 'WA AGENT',
@@ -148,15 +147,15 @@ test('DIAGNOSTIC 1-3: first pairing, pairing-code identity deferral, reconnect, 
     await rt.handleConnectionUpdateForTesting({ connection: 'open' });
     await rt.waitForChannelFollowIdle();
 
-    assert.equal(followCalls.length, 9, 'First pairing must follow all 9 confirmed GUEST channels');
+    assert.equal(followCalls.length, 8, 'First pairing must follow all 8 confirmed GUEST channels');
     let snap = rt.getOfficialChannelStatusSnapshot();
     assert.equal(snap.summary?.trigger, 'first_pairing');
     assert.equal(snap.integrity.statusLabel, 'CHANNEL_INTEGRITY_VALID');
-    assert.equal(snap.summary?.counts.FOLLOWED, 9);
+    assert.equal(snap.summary?.counts.FOLLOWED, 8);
     assert.equal(readCalls.length, 0);
     assert.equal(rt.getSnapshot().readReceiptPolicy, 'never');
 
-    // 2. Reconnect on same account -> trigger='reconnect', all 9 verified ALREADY_FOLLOWED (0 follows)
+    // 2. Reconnect on same account -> trigger='reconnect', all 8 verified ALREADY_FOLLOWED (0 follows)
     followCalls.length = 0;
     const androidSock2 = makeMockSocket({ subscribed, followCalls, readCalls, registered: true });
     (rt as unknown as { sock: unknown }).sock = androidSock2;
@@ -166,12 +165,12 @@ test('DIAGNOSTIC 1-3: first pairing, pairing-code identity deferral, reconnect, 
     assert.equal(followCalls.length, 0);
     snap = rt.getOfficialChannelStatusSnapshot();
     assert.equal(snap.summary?.trigger, 'reconnect');
-    assert.equal(snap.summary?.counts.ALREADY_FOLLOWED, 9);
+    assert.equal(snap.summary?.counts.ALREADY_FOLLOWED, 8);
 
     // 3a. Local logout clears lifecycle, resets cached DB rows to 'pending' (zero deletes), and next pair is 'first_pairing'
     await rt.logoutAndClearAuth();
     const afterLogoutStates = db.listChannelFollowStates('lc_acc');
-    assert.equal(afterLogoutStates.length, 9, 'Logout must NOT delete channel_follow_states rows');
+    assert.equal(afterLogoutStates.length, 8, 'Logout must NOT delete channel_follow_states rows');
     assert.ok(afterLogoutStates.every((s) => s.status === 'pending'), 'Logout must mark cached states pending until re-verified');
     assert.ok(rt.getOfficialChannelStatusSnapshot().auditLog.some((e) => e.event === 'logout_reset'));
 
@@ -185,7 +184,7 @@ test('DIAGNOSTIC 1-3: first pairing, pairing-code identity deferral, reconnect, 
     await rt.handleConnectionUpdateForTesting({ connection: 'open' });
     await rt.waitForChannelFollowIdle();
 
-    assert.equal(newFollowCalls.length, 9, 'Re-pairing after logout must check & follow unsubscribed channels for the new session');
+    assert.equal(newFollowCalls.length, 8, 'Re-pairing after logout must check & follow unsubscribed channels for the new session');
     assert.equal(rt.getOfficialChannelStatusSnapshot().summary?.trigger, 'first_pairing');
 
     // 3b. Remote logged_out (401) also resets lifecycle cleanly
@@ -197,7 +196,7 @@ test('DIAGNOSTIC 1-3: first pairing, pairing-code identity deferral, reconnect, 
     assert.ok(db.listChannelFollowStates('lc_acc').every((s) => s.status === 'pending'));
 
     // Next pairing after remote logout triggers first_pairing again
-    const afterRemoteSub = new Set<string>(OFFICIAL_9_SORTED);
+    const afterRemoteSub = new Set<string>(OFFICIAL_8_SORTED);
     const afterRemoteCalls: string[] = [];
     (rt as unknown as { sock: unknown; stopping: boolean; desiredState: string }).sock = makeMockSocket({
       subscribed: afterRemoteSub,
@@ -208,7 +207,7 @@ test('DIAGNOSTIC 1-3: first pairing, pairing-code identity deferral, reconnect, 
     await rt.handleConnectionUpdateForTesting({ connection: 'open' });
     await rt.waitForChannelFollowIdle();
     assert.equal(rt.getOfficialChannelStatusSnapshot().summary?.trigger, 'first_pairing');
-    assert.equal(rt.getOfficialChannelStatusSnapshot().summary?.counts.ALREADY_FOLLOWED, 9);
+    assert.equal(rt.getOfficialChannelStatusSnapshot().summary?.counts.ALREADY_FOLLOWED, 8);
     assert.equal(afterRemoteCalls.length, 0);
 
     // Stop cleanly so no timers leak
@@ -270,8 +269,8 @@ test('DIAGNOSTIC 4-5: concurrent reconnect deduplication, stale hung lock cleare
     rt1.attachSocketForTesting(freshSock as never, '6280001@s.whatsapp.net');
 
     const freshSummary = await rt1.reconcileOfficialChannelFollows({ trigger: 'reconnect', delayMs: 0 });
-    assert.equal(freshSummary?.counts.FOLLOWED, 9, 'Fresh reconnect socket MUST NOT be blocked by stale hung lock');
-    assert.equal(freshFollows.length, 9);
+    assert.equal(freshSummary?.counts.FOLLOWED, 8, 'Fresh reconnect socket MUST NOT be blocked by stale hung lock');
+    assert.equal(freshFollows.length, 8);
     assert.ok(rt1.getOfficialChannelStatusSnapshot().auditLog.some((e) => e.event === 'stale_lock_cleared'));
 
     // Release old hung promise and confirm it cannot corrupt new state or follow anything
@@ -282,7 +281,7 @@ test('DIAGNOSTIC 4-5: concurrent reconnect deduplication, stale hung lock cleare
 
     // 4b. Concurrent reconnects on SAME socket share exact same promise and record lock_deduplicated
     const sameFollows: string[] = [];
-    const sameSub = new Set<string>([OFFICIAL_9_SORTED[0]]);
+    const sameSub = new Set<string>([OFFICIAL_8_SORTED[0]]);
     rt1.attachSocketForTesting(
       makeMockSocket({
         subscribed: sameSub,
@@ -299,17 +298,17 @@ test('DIAGNOSTIC 4-5: concurrent reconnect deduplication, stale hung lock cleare
       rt1.reconcileOfficialChannelFollows({ trigger: 'reconnect', delayMs: 0 }),
     ]);
     assert.strictEqual(pA, pB);
-    assert.equal(sameFollows.length, 8);
+    assert.equal(sameFollows.length, 7);
     assert.ok(rt1.getOfficialChannelStatusSnapshot().auditLog.some((e) => e.event === 'lock_deduplicated'));
 
     // 5. Account 2 isolation
     const acc2Follows: string[] = [];
     rt2.attachSocketForTesting(
-      makeMockSocket({ subscribed: new Set(OFFICIAL_9_SORTED), followCalls: acc2Follows }) as never,
+      makeMockSocket({ subscribed: new Set(OFFICIAL_8_SORTED), followCalls: acc2Follows }) as never,
       '6280002@s.whatsapp.net'
     );
     const s2 = await rt2.reconcileOfficialChannelFollows({ trigger: 'first_pairing', delayMs: 0 });
-    assert.equal(s2?.counts.ALREADY_FOLLOWED, 9);
+    assert.equal(s2?.counts.ALREADY_FOLLOWED, 8);
     assert.equal(acc2Follows.length, 0);
     assert.ok(db.listChannelAuditLogs('acc_1', 200).every((e) => e.accountId === 'acc_1'));
     assert.ok(db.listChannelAuditLogs('acc_2', 200).every((e) => e.accountId === 'acc_2'));
@@ -322,13 +321,13 @@ test('DIAGNOSTIC 4-5: concurrent reconnect deduplication, stale hung lock cleare
 test('DIAGNOSTIC 6-8: already followed, manual unfollow, nested Baileys metadata shape, and UNKNOWN never blindly follows', async () => {
   // Verify nested Baileys `{ result: { id, thread_metadata, viewer_metadata } }` shape
   const nestedSub = extractSubscriptionStateFromMetadata({
-    result: { id: OFFICIAL_9_SORTED[0], thread_metadata: { name: 'Nested Name' }, viewer_metadata: { role: 'SUBSCRIBER' } },
+    result: { id: OFFICIAL_8_SORTED[0], thread_metadata: { name: 'Nested Name' }, viewer_metadata: { role: 'SUBSCRIBER' } },
   });
   assert.equal(nestedSub.subscription, 'SUBSCRIBED');
   assert.equal(nestedSub.channelName, 'Nested Name');
 
   const nestedMissingRole = extractSubscriptionStateFromMetadata({
-    result: { id: OFFICIAL_9_SORTED[0], thread_metadata: { name: { text: 'No Role' } }, viewer_metadata: null },
+    result: { id: OFFICIAL_8_SORTED[0], thread_metadata: { name: { text: 'No Role' } }, viewer_metadata: null },
   });
   assert.equal(nestedMissingRole.subscription, 'UNKNOWN');
 
@@ -351,7 +350,7 @@ test('DIAGNOSTIC 6-8: already followed, manual unfollow, nested Baileys metadata
     // Pre-mark channel #2 as locally 'followed' to test manual unfollow recovery
     db.upsertChannelFollowState({
       accountId: 'sub_acc',
-      channelJid: OFFICIAL_9_SORTED[2],
+      channelJid: OFFICIAL_8_SORTED[2],
       channelName: 'Old Cached Name',
       status: 'followed',
       attempts: 1,
@@ -374,12 +373,12 @@ test('DIAGNOSTIC 6-8: already followed, manual unfollow, nested Baileys metadata
       makeMockSocket({
         followCalls,
         metaHandler: async (jid) => {
-          if (jid === OFFICIAL_9_SORTED[0]) return { viewer_metadata: { role: 'SUBSCRIBER' } }; // already followed
-          if (jid === OFFICIAL_9_SORTED[1]) return { result: { id: jid, viewer_metadata: { role: 'OWNER' } } }; // already followed
-          if (jid === OFFICIAL_9_SORTED[2]) return { thread_metadata: { name: { text: 'Unfollowed Live' } }, viewer_metadata: { role: 'GUEST' } }; // manual unfollow
-          if (jid === OFFICIAL_9_SORTED[3]) return null; // UNKNOWN
-          if (jid === OFFICIAL_9_SORTED[4]) return Buffer.from([0x01, 0x02, 0xff]); // non-JSON binary -> UNKNOWN
-          if (jid === OFFICIAL_9_SORTED[5]) return { viewer_metadata: {} }; // missing role -> UNKNOWN
+          if (jid === OFFICIAL_8_SORTED[0]) return { viewer_metadata: { role: 'SUBSCRIBER' } }; // already followed
+          if (jid === OFFICIAL_8_SORTED[1]) return { result: { id: jid, viewer_metadata: { role: 'OWNER' } } }; // already followed
+          if (jid === OFFICIAL_8_SORTED[2]) return { thread_metadata: { name: { text: 'Unfollowed Live' } }, viewer_metadata: { role: 'GUEST' } }; // manual unfollow
+          if (jid === OFFICIAL_8_SORTED[3]) return null; // UNKNOWN
+          if (jid === OFFICIAL_8_SORTED[4]) return Buffer.from([0x01, 0x02, 0xff]); // non-JSON binary -> UNKNOWN
+          if (jid === OFFICIAL_8_SORTED[5]) return { viewer_metadata: {} }; // missing role -> UNKNOWN
           return { viewer_metadata: { role: 'SUBSCRIBER' } };
         },
       }) as never,
@@ -387,9 +386,9 @@ test('DIAGNOSTIC 6-8: already followed, manual unfollow, nested Baileys metadata
     );
 
     const summary = await rt.reconcileOfficialChannelFollows({ trigger: 'reconnect', delayMs: 0 });
-    assert.deepEqual(followCalls, [OFFICIAL_9_SORTED[2]], 'Must re-follow ONLY confirmed GUEST channel, never UNKNOWN or SUBSCRIBER');
+    assert.deepEqual(followCalls, [OFFICIAL_8_SORTED[2]], 'Must re-follow ONLY confirmed GUEST channel, never UNKNOWN or SUBSCRIBER');
     assert.equal(summary?.counts.FOLLOWED, 1);
-    assert.equal(summary?.counts.ALREADY_FOLLOWED, 5);
+    assert.equal(summary?.counts.ALREADY_FOLLOWED, 4);
     assert.equal(summary?.counts.UNKNOWN, 3);
   } finally {
     db.close();
@@ -461,7 +460,7 @@ test('DIAGNOSTIC 9-11: integrity INVALID, SHA256_ONLY (default vs strict), and V
       channelAutoFollowTiming: { delayMs: 0, maxRetries: 0, sleepFn: async () => undefined },
     });
     rtShaDefault.attachSocketForTesting(
-      makeMockSocket({ subscribed: new Set(OFFICIAL_9_SORTED), followCalls: shaCalls }) as never
+      makeMockSocket({ subscribed: new Set(OFFICIAL_8_SORTED), followCalls: shaCalls }) as never
     );
     await rtShaDefault.handleConnectionUpdateForTesting({ connection: 'open' });
     await rtShaDefault.waitForChannelFollowIdle();
@@ -486,7 +485,7 @@ test('DIAGNOSTIC 9-11: integrity INVALID, SHA256_ONLY (default vs strict), and V
     rtValid.attachSocketForTesting(makeMockSocket({ followCalls: validCalls }) as never);
     await rtValid.handleConnectionUpdateForTesting({ connection: 'open' });
     await rtValid.waitForChannelFollowIdle();
-    assert.equal(validCalls.length, 9);
+    assert.equal(validCalls.length, 8);
     assert.equal(rtValid.getOfficialChannelStatusSnapshot().integrity.statusLabel, 'CHANNEL_INTEGRITY_VALID');
     assert.ok(
       rtValid.getOfficialChannelStatusSnapshot().auditLog.some(
@@ -522,13 +521,13 @@ test('DIAGNOSTIC 12-13: bounded scheduler retry after transient failure, crash l
     // 12. First pass fails transiently on #0 (ECONNRESET) -> scheduler schedules bounded retry & recovers automatically
     let passCount = 0;
     const followCalls: string[] = [];
-    const subscribed = new Set<string>(OFFICIAL_9_SORTED.slice(1));
+    const subscribed = new Set<string>(OFFICIAL_8_SORTED.slice(1));
     rt.attachSocketForTesting(
       makeMockSocket({
         subscribed,
         followCalls,
         metaHandler: async (jid) => {
-          if (jid === OFFICIAL_9_SORTED[0]) {
+          if (jid === OFFICIAL_8_SORTED[0]) {
             passCount += 1;
             if (passCount === 1) throw new Error('ECONNRESET transient socket hiccup Bearer secret-token-123456');
           }
@@ -547,7 +546,7 @@ test('DIAGNOSTIC 12-13: bounded scheduler retry after transient failure, crash l
       1500
     );
     assert.ok(completeEntry, 'Bounded retry scheduler must automatically recover transient UNKNOWN channel');
-    assert.deepEqual(followCalls, [OFFICIAL_9_SORTED[0]]);
+    assert.deepEqual(followCalls, [OFFICIAL_8_SORTED[0]]);
     assert.ok(rt.getOfficialChannelStatusSnapshot().auditLog.some((e) => e.event === 'scheduler_retry_scheduled'));
 
     // Zero secret leakage in persisted audit logs

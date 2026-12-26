@@ -69,11 +69,14 @@ import {
 } from './automationEngine.ts';
 import { VERIFIED_CUYARA_CHANNELS } from './channelsConfig.ts';
 import {
+  classifySubscribedMembership,
   executeReadOnlyWMexMetadataQuery,
+  executeReadOnlyWMexSubscribedQuery,
   isBaileysBinaryMexJsonError,
   type WMexMetadataVariant,
   type WMexRawDiagnostic,
   type WMexSocketLike,
+  type WMexSubscribedDecodeResult,
 } from './mexProtocol.ts';
 import {
   extractSubscriptionStateFromMetadata,
@@ -5201,6 +5204,11 @@ export class WhatsAppAccountRuntime {
       channelName: string;
       channelState?: string | null;
       viewerRole: string | null;
+      existenceStatus: 'EXISTS' | 'NOT_FOUND' | 'UNKNOWN';
+      metadataStatus: 'ACTIVE' | 'NON_EXISTING' | 'UNKNOWN';
+      subscriptionStatus: 'SUBSCRIBER' | 'GUEST' | 'UNKNOWN';
+      evidenceSource: string | null;
+      inSubscribedList: boolean | null;
       status: 'subscribed' | 'not_subscribed' | 'not_found' | 'unknown' | 'error';
       error: string | null;
       mexDiagnostic?: WMexRawDiagnostic;
@@ -5208,6 +5216,15 @@ export class WhatsAppAccountRuntime {
 
     const wantRaw = Boolean(options?.includeRawDiagnostic);
     const variant: WMexMetadataVariant = options?.variant ?? 'full';
+
+    let subscribedCachePromise: Promise<WMexSubscribedDecodeResult | null> | null = null;
+    const getSubscribedListOnce = async (): Promise<WMexSubscribedDecodeResult | null> => {
+      if (typeof sockAny.query !== 'function') return null;
+      if (!subscribedCachePromise) {
+        subscribedCachePromise = executeReadOnlyWMexSubscribedQuery(sockAny).catch(() => null);
+      }
+      return subscribedCachePromise;
+    };
 
     const runReadOnlyArgoCheck = async (
       jid: string,
@@ -5219,6 +5236,26 @@ export class WhatsAppAccountRuntime {
       if (decoded.ok) {
         const parsed = extractSubscriptionStateFromMetadata(decoded.data);
         if (parsed.channelName) channelName = parsed.channelName;
+        const metadataStatus =
+          parsed.channelState === 'ACTIVE'
+            ? 'ACTIVE'
+            : parsed.channelState === 'NON_EXISTING' || parsed.errorCategory === 'not_found'
+              ? 'NON_EXISTING'
+              : 'UNKNOWN';
+        const existenceStatus =
+          metadataStatus === 'NON_EXISTING'
+            ? 'NOT_FOUND'
+            : metadataStatus === 'ACTIVE' ||
+                parsed.subscription === 'SUBSCRIBED' ||
+                parsed.subscription === 'UNSUBSCRIBED'
+              ? 'EXISTS'
+              : 'UNKNOWN';
+        const subscriptionStatus =
+          parsed.subscription === 'SUBSCRIBED'
+            ? 'SUBSCRIBER'
+            : parsed.subscription === 'UNSUBSCRIBED'
+              ? 'GUEST'
+              : 'UNKNOWN';
         const status =
           parsed.errorCategory === 'not_found'
             ? 'not_found'
@@ -5232,6 +5269,11 @@ export class WhatsAppAccountRuntime {
           channelName,
           channelState: parsed.channelState ?? null,
           viewerRole: parsed.viewerRole,
+          existenceStatus,
+          metadataStatus,
+          subscriptionStatus,
+          evidenceSource: `w:mex_${decoded.format}`,
+          inSubscribedList: null,
           status,
           error: parsed.error,
           ...(wantRaw ? { mexDiagnostic: decoded.diagnostic } : {}),
@@ -5239,21 +5281,75 @@ export class WhatsAppAccountRuntime {
       }
 
       if (!wantRaw && decoded.format === 'argo_error' && decoded.statusCode === 405) {
-        // Confirm existence/name via strictly read-only no_viewer query; keep subscription UNKNOWN.
+        // Confirm existence/name via strictly read-only no_viewer query; try xwa2_newsletter_subscribed once.
         const infoDecoded = await executeReadOnlyWMexMetadataQuery(sockAny, jid, { variant: 'no_viewer' });
         if (infoDecoded.ok) {
           const infoParsed = extractSubscriptionStateFromMetadata(infoDecoded.data);
           if (infoParsed.channelName) channelName = infoParsed.channelName;
+          if (infoParsed.errorCategory === 'not_found') {
+            return {
+              jid,
+              channelName,
+              channelState: 'NON_EXISTING',
+              viewerRole: null,
+              existenceStatus: 'NOT_FOUND',
+              metadataStatus: 'NON_EXISTING',
+              subscriptionStatus: 'UNKNOWN',
+              evidenceSource: 'w:mex_argo_no_viewer',
+              inSubscribedList: null,
+              status: 'not_found',
+              error: infoParsed.error,
+            } as const;
+          }
+          const metadataStatus = infoParsed.channelState === 'ACTIVE' ? 'ACTIVE' : 'UNKNOWN';
+          const existenceStatus = metadataStatus === 'ACTIVE' ? 'EXISTS' : 'UNKNOWN';
+          const subRes = await getSubscribedListOnce();
+          if (subRes && subRes.ok) {
+            const membership = classifySubscribedMembership(jid, subRes.items);
+            if (membership.channelName && !infoParsed.channelName) {
+              channelName = membership.channelName;
+            }
+            if (membership.subscription === 'SUBSCRIBED') {
+              return {
+                jid,
+                channelName,
+                channelState: infoParsed.channelState ?? membership.channelState,
+                viewerRole: membership.viewerRole,
+                existenceStatus: 'EXISTS',
+                metadataStatus,
+                subscriptionStatus: 'SUBSCRIBER',
+                evidenceSource: membership.evidenceSource,
+                inSubscribedList: true,
+                status: 'subscribed',
+                error: null,
+              } as const;
+            }
+            return {
+              jid,
+              channelName,
+              channelState: infoParsed.channelState ?? membership.channelState,
+              viewerRole: membership.viewerRole,
+              existenceStatus,
+              metadataStatus,
+              subscriptionStatus: 'UNKNOWN',
+              evidenceSource: 'w:mex_405+xwa2_newsletter_subscribed',
+              inSubscribedList: membership.inSubscribedList,
+              status: 'unknown',
+              error: `WhatsApp w:mex rejected fetch_viewer_metadata (405 Not Allowed)${infoParsed.channelState ? `, channel state=${infoParsed.channelState}` : ''}; ${membership.reason}`,
+            } as const;
+          }
           return {
             jid,
             channelName,
             channelState: infoParsed.channelState ?? null,
             viewerRole: null,
-            status: infoParsed.errorCategory === 'not_found' ? 'not_found' : 'unknown',
-            error:
-              infoParsed.errorCategory === 'not_found'
-                ? infoParsed.error
-                : `WhatsApp w:mex rejected fetch_viewer_metadata (405 Not Allowed)${infoParsed.channelState ? `, channel state=${infoParsed.channelState}` : ''}; viewer_metadata unavailable, refusing blind follow.`,
+            existenceStatus,
+            metadataStatus,
+            subscriptionStatus: 'UNKNOWN',
+            evidenceSource: 'w:mex_argo_no_viewer',
+            inSubscribedList: null,
+            status: 'unknown',
+            error: `WhatsApp w:mex rejected fetch_viewer_metadata (405 Not Allowed)${infoParsed.channelState ? `, channel state=${infoParsed.channelState}` : ''}; viewer_metadata unavailable, refusing blind follow.`,
           } as const;
         }
       }
@@ -5263,6 +5359,11 @@ export class WhatsAppAccountRuntime {
         channelName,
         channelState: null,
         viewerRole: null,
+        existenceStatus: decoded.category === 'not_found' ? 'NOT_FOUND' : 'UNKNOWN',
+        metadataStatus: decoded.category === 'not_found' ? 'NON_EXISTING' : 'UNKNOWN',
+        subscriptionStatus: 'UNKNOWN',
+        evidenceSource: `w:mex_${decoded.format}`,
+        inSubscribedList: null,
         status: decoded.category === 'not_found' ? 'not_found' : 'error',
         error: decoded.error,
         ...(wantRaw ? { mexDiagnostic: decoded.diagnostic } : {}),
@@ -5284,6 +5385,11 @@ export class WhatsAppAccountRuntime {
             channelName,
             channelState: null,
             viewerRole: null,
+            existenceStatus: 'UNKNOWN',
+            metadataStatus: 'UNKNOWN',
+            subscriptionStatus: 'UNKNOWN',
+            evidenceSource: 'w:mex_argo_error',
+            inSubscribedList: null,
             status: 'error',
             error: sanitizeErrorMessage(err),
           });
@@ -5297,6 +5403,11 @@ export class WhatsAppAccountRuntime {
           channelName,
           channelState: null,
           viewerRole: null,
+          existenceStatus: 'UNKNOWN',
+          metadataStatus: 'UNKNOWN',
+          subscriptionStatus: 'UNKNOWN',
+          evidenceSource: 'unavailable',
+          inSubscribedList: null,
           status: 'unknown',
           error: 'newsletterMetadata API unavailable in current Baileys socket.',
         });
@@ -5306,11 +5417,36 @@ export class WhatsAppAccountRuntime {
         const rawMeta = await sockAny.newsletterMetadata('jid', jid);
         const parsed = extractSubscriptionStateFromMetadata(rawMeta);
         if (parsed.channelName) channelName = parsed.channelName;
+        const metadataStatus =
+          parsed.channelState === 'ACTIVE'
+            ? 'ACTIVE'
+            : parsed.channelState === 'NON_EXISTING' || parsed.errorCategory === 'not_found'
+              ? 'NON_EXISTING'
+              : 'UNKNOWN';
+        const existenceStatus =
+          metadataStatus === 'NON_EXISTING'
+            ? 'NOT_FOUND'
+            : metadataStatus === 'ACTIVE' ||
+                parsed.subscription === 'SUBSCRIBED' ||
+                parsed.subscription === 'UNSUBSCRIBED'
+              ? 'EXISTS'
+              : 'UNKNOWN';
+        const subscriptionStatus =
+          parsed.subscription === 'SUBSCRIBED'
+            ? 'SUBSCRIBER'
+            : parsed.subscription === 'UNSUBSCRIBED'
+              ? 'GUEST'
+              : 'UNKNOWN';
         results.push({
           jid,
           channelName,
           channelState: parsed.channelState ?? null,
           viewerRole: parsed.viewerRole,
+          existenceStatus,
+          metadataStatus,
+          subscriptionStatus,
+          evidenceSource: 'newsletterMetadata',
+          inSubscribedList: null,
           status:
             parsed.errorCategory === 'not_found'
               ? 'not_found'
@@ -5332,6 +5468,11 @@ export class WhatsAppAccountRuntime {
               channelName,
               channelState: null,
               viewerRole: null,
+              existenceStatus: 'UNKNOWN',
+              metadataStatus: 'UNKNOWN',
+              subscriptionStatus: 'UNKNOWN',
+              evidenceSource: 'w:mex_argo_error',
+              inSubscribedList: null,
               status: 'error',
               error: sanitizeErrorMessage(fallbackErr),
             });
@@ -5343,6 +5484,11 @@ export class WhatsAppAccountRuntime {
           channelName,
           channelState: null,
           viewerRole: null,
+          existenceStatus: 'UNKNOWN',
+          metadataStatus: 'UNKNOWN',
+          subscriptionStatus: 'UNKNOWN',
+          evidenceSource: 'newsletterMetadata_error',
+          inSubscribedList: null,
           status: 'error',
           error: sanitizeErrorMessage(err),
         });
@@ -5378,7 +5524,7 @@ export class WhatsAppAccountRuntime {
   }
 
   /**
-   * Reliable Auto Follow reconciliation for all 9 official WA AGENT channels.
+   * Reliable Auto Follow reconciliation for all 8 official WA AGENT channels.
    * Runs automatically on first_pairing & every reconnect, and on manual_action.
    * Guaranteed fail-closed, per-account locked, idempotent, retry/timeout/rate-limited, and audited.
    */

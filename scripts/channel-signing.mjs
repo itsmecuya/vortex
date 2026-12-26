@@ -113,8 +113,8 @@ function loadCanonicalManifest() {
     if (seen.has(ch)) throw new Error(`Duplicate newsletter JID: ${ch}`);
     seen.add(ch);
   }
-  if (parsed.channels.length !== 9) {
-    throw new Error(`Manifest must contain exactly 9 channels (got ${parsed.channels.length}).`);
+  if (parsed.channels.length !== 8) {
+    throw new Error(`Manifest must contain exactly 8 channels (got ${parsed.channels.length}).`);
   }
   const sorted = [...parsed.channels].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const canonical = JSON.stringify({

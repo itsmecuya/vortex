@@ -45,15 +45,30 @@ test('WA AGENT defaults: autoLikeStatus OFF, autoDownloadStatus ON, autoSyncCont
   assert.equal(DEFAULT_ACCOUNT_CONFIG.stickerAuthor, '@ITSME.CUYA - SURYA ALFARIZKY');
 });
 
-test('Official Channels policy: locked ON with all 9 verified CUYARA-Core @newsletter JIDs', () => {
+test('Official Channels policy: locked ON with all 8 active verified CUYARA-Core @newsletter JIDs and removal audit', () => {
   const policy = getChannelFollowPolicy();
   assert.equal(policy.lockedEnabled, true);
   assert.equal(policy.uiToggleAllowed, false);
   assert.equal(policy.expectedChannelCount, EXPECTED_OFFICIAL_CHANNEL_COUNT);
-  assert.equal(policy.expectedChannelCount, 9);
+  assert.equal(policy.expectedChannelCount, 8);
   assert.equal(policy.verifiedChannelCount, VERIFIED_CUYARA_CHANNELS.length);
-  assert.equal(VERIFIED_CUYARA_CHANNELS.length, 9);
+  assert.equal(VERIFIED_CUYARA_CHANNELS.length, 8);
   assert.equal(policy.sourceStatus, 'verified');
+  assert.equal(
+    VERIFIED_CUYARA_CHANNELS.some((c) => c.jid === '120363413806503179@newsletter'),
+    false
+  );
+  assert.ok(
+    policy.manifestChangeAudit.some(
+      (entry) =>
+        entry.event === 'SERVER_CONFIRMED_NON_EXISTING' &&
+        entry.removedChannelJid === '120363413806503179@newsletter' &&
+        entry.previousCount === 9 &&
+        entry.newCount === 8 &&
+        entry.approvedByUser === true &&
+        entry.manifestUpdated === true
+    )
+  );
   for (const ch of VERIFIED_CUYARA_CHANNELS) {
     assert.match(ch.jid, /^\d{8,25}@newsletter$/);
   }

@@ -32,8 +32,19 @@ export const NEWSLETTER_METADATA_QUERY_ID = '6563316087068696';
 /** Official Baileys 7.3.1 XWAPaths.xwa2_newsletter_metadata (MIT). */
 export const NEWSLETTER_METADATA_DATA_PATH = 'xwa2_newsletter';
 
+/**
+ * Upstream tulir/whatsmeow `newsletter.go` constant `querySubscribedNewsletters` (MPL-2.0).
+ * Fetches the authenticated account's subscribed newsletters list (variables: `{}`).
+ * Not yet included in Baileys 7.3.1 `QueryIds`. Read-only (`type="get"`).
+ */
+export const NEWSLETTER_SUBSCRIBED_QUERY_ID = '6388546374527196';
+export const NEWSLETTER_SUBSCRIBED_DATA_PATH = 'xwa2_newsletter_subscribed';
+
 /** Hardcoded read-only allowlist — mutations are structurally rejected. */
-const READ_ONLY_MEX_QUERY_IDS = new Set<string>([NEWSLETTER_METADATA_QUERY_ID]);
+const READ_ONLY_MEX_QUERY_IDS = new Set<string>([
+  NEWSLETTER_METADATA_QUERY_ID,
+  NEWSLETTER_SUBSCRIBED_QUERY_ID,
+]);
 
 /** Argo header flag byte observed on live w:mex responses (bit 2 = OutOfBandFieldErrors). */
 export const ARGO_HEADER_OOB_FIELD_ERRORS = 0x04;
@@ -918,6 +929,349 @@ export async function executeReadOnlyWMexMetadataQuery(
   }
 
   return decodeWMexResultNode(rawResult, NEWSLETTER_METADATA_DATA_PATH);
+}
+
+export interface SubscribedNewsletterEntry {
+  id: string;
+  stateType: string | null;
+  name: string | null;
+  viewerRole: string | null;
+}
+
+export type WMexSubscribedDecodeResult =
+  | {
+      ok: true;
+      format: 'json';
+      items: SubscribedNewsletterEntry[];
+      diagnostic: WMexRawDiagnostic;
+    }
+  | {
+      ok: false;
+      format: 'json_error' | 'argo_error' | 'iq_error' | 'binary_unverified' | 'empty' | 'malformed';
+      category: WMexErrorCategory;
+      error: string;
+      statusCode: number | null;
+      extensions?: Record<string, unknown>;
+      diagnostic: WMexRawDiagnostic;
+    };
+
+/**
+ * Strictly decodes a `xwa2_newsletter_subscribed` (`6388546374527196`) w:mex response.
+ * Accepts ONLY verified UTF-8 JSON arrays containing objects with string `id` fields.
+ * Refuses unverified Argo binary list layouts (`binary_unverified`) so no membership is guessed.
+ */
+export function decodeWMexSubscribedNode(rawNode: unknown): WMexSubscribedDecodeResult {
+  const diagnostic = inspectBinaryNodeForMex(rawNode);
+
+  if (diagnostic.iqType === 'error' || diagnostic.errorNode) {
+    const codeNum = Number(diagnostic.errorNode?.attrs?.code ?? 0);
+    const statusCode = Number.isFinite(codeNum) && codeNum > 0 ? codeNum : null;
+    const text = diagnostic.errorNode?.attrs?.text || diagnostic.errorNode?.textPreview || 'IQ error';
+    return {
+      ok: false,
+      format: 'iq_error',
+      category: classifyGraphQlErrorMessage(text, statusCode),
+      error: `w:mex IQ error${statusCode ? ` (${statusCode})` : ''}: ${text}`,
+      statusCode,
+      diagnostic,
+    };
+  }
+
+  const node = rawNode && typeof rawNode === 'object' ? (rawNode as BinaryNodeLike) : null;
+  const resultNode = getChildByTag(node, 'result');
+  if (!resultNode) {
+    return {
+      ok: false,
+      format: 'empty',
+      category: 'protocol',
+      error: 'w:mex subscribed query response did not contain a <result> child node.',
+      statusCode: null,
+      diagnostic,
+    };
+  }
+
+  const buf = toByteBuffer(resultNode.content);
+  if (!buf || buf.length === 0) {
+    return {
+      ok: false,
+      format: 'empty',
+      category: 'protocol',
+      error: 'w:mex subscribed query <result> content was empty.',
+      statusCode: null,
+      diagnostic,
+    };
+  }
+
+  if (diagnostic.isArgoFormat) {
+    const env = parseArgoEnvelope(buf);
+    if (env.ok) {
+      const errorDecode = decodeArgoPayload(buf, diagnostic, NEWSLETTER_SUBSCRIBED_DATA_PATH);
+      if (!errorDecode.ok && errorDecode.format === 'argo_error') {
+        return errorDecode;
+      }
+    }
+    return {
+      ok: false,
+      format: 'binary_unverified',
+      category: 'protocol',
+      error: `Unverified Argo binary layout for xwa2_newsletter_subscribed (${buf.length} bytes); refusing unsafe decode.`,
+      statusCode: null,
+      diagnostic,
+    };
+  }
+
+  if (!diagnostic.isUtf8JsonCandidate) {
+    return {
+      ok: false,
+      format: 'binary_unverified',
+      category: 'protocol',
+      error: `w:mex subscribed query returned non-JSON binary payload (${buf.length} bytes, format=${diagnostic.resultAttrs.format ?? 'none'}).`,
+      statusCode: null,
+      diagnostic,
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(buf.toString('utf8'));
+  } catch (err) {
+    return {
+      ok: false,
+      format: 'malformed',
+      category: 'protocol',
+      error: `w:mex subscribed query failed JSON.parse: ${err instanceof Error ? err.message : String(err)}`,
+      statusCode: null,
+      diagnostic,
+    };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      format: 'malformed',
+      category: 'protocol',
+      error: 'w:mex subscribed JSON response was not a plain object.',
+      statusCode: null,
+      diagnostic,
+    };
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  if (Array.isArray(obj.errors) && obj.errors.length > 0) {
+    const first = obj.errors[0] as { message?: unknown; extensions?: { error_code?: unknown } } | undefined;
+    const msg = obj.errors
+      .map((e) => (e && typeof e === 'object' ? String((e as { message?: unknown }).message ?? 'Unknown error') : 'Unknown error'))
+      .join(', ');
+    const codeRaw = Number(first?.extensions?.error_code ?? 0);
+    const statusCode = Number.isFinite(codeRaw) && codeRaw > 0 ? codeRaw : null;
+    return {
+      ok: false,
+      format: 'json_error',
+      category: classifyGraphQlErrorMessage(msg, statusCode),
+      error: `GraphQL server error${statusCode ? ` (${statusCode})` : ''}: ${msg}`,
+      statusCode,
+      diagnostic,
+    };
+  }
+
+  const dataRoot = obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : null;
+  if (!dataRoot || !(NEWSLETTER_SUBSCRIBED_DATA_PATH in dataRoot)) {
+    return {
+      ok: false,
+      format: 'malformed',
+      category: 'protocol',
+      error: `w:mex subscribed JSON missing data.${NEWSLETTER_SUBSCRIBED_DATA_PATH}.`,
+      statusCode: null,
+      diagnostic,
+    };
+  }
+
+  const rawList = dataRoot[NEWSLETTER_SUBSCRIBED_DATA_PATH];
+  if (!Array.isArray(rawList)) {
+    return {
+      ok: false,
+      format: 'malformed',
+      category: 'protocol',
+      error: `w:mex data.${NEWSLETTER_SUBSCRIBED_DATA_PATH} was not an array.`,
+      statusCode: null,
+      diagnostic,
+    };
+  }
+
+  const items: SubscribedNewsletterEntry[] = [];
+  for (const rawItem of rawList) {
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+      return {
+        ok: false,
+        format: 'malformed',
+        category: 'protocol',
+        error: `w:mex data.${NEWSLETTER_SUBSCRIBED_DATA_PATH} contained a non-object entry.`,
+        statusCode: null,
+        diagnostic,
+      };
+    }
+    const rec = rawItem as Record<string, unknown>;
+    const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+    if (!id) {
+      return {
+        ok: false,
+        format: 'malformed',
+        category: 'protocol',
+        error: `w:mex data.${NEWSLETTER_SUBSCRIBED_DATA_PATH} entry missing valid string id.`,
+        statusCode: null,
+        diagnostic,
+      };
+    }
+    const stateRaw = (rec.state as { type?: unknown } | null | undefined)?.type;
+    const stateType = typeof stateRaw === 'string' && stateRaw.trim() ? stateRaw.trim().toUpperCase() : null;
+    const threadMeta = rec.thread_metadata as { name?: { text?: unknown } | string | null } | undefined;
+    const name =
+      typeof threadMeta?.name === 'string'
+        ? threadMeta.name.trim() || null
+        : typeof threadMeta?.name?.text === 'string'
+          ? threadMeta.name.text.trim() || null
+          : null;
+    const viewerRaw = (rec.viewer_metadata as { role?: unknown } | null | undefined)?.role;
+    const viewerRole = typeof viewerRaw === 'string' && viewerRaw.trim() ? viewerRaw.trim().toUpperCase() : null;
+    items.push({ id, stateType, name, viewerRole });
+  }
+
+  return { ok: true, format: 'json', items, diagnostic };
+}
+
+/**
+ * Classifies one channel JID against a verified `xwa2_newsletter_subscribed` array.
+ * - Explicit match with non-contradicting role -> `SUBSCRIBED` (`evidenceSource: 'xwa2_newsletter_subscribed'`).
+ * - Contradictory explicit GUEST/NON_SUBSCRIBER role inside subscribed list -> `UNKNOWN`.
+ * - Absent from list -> `UNKNOWN` (records `inSubscribedList: false`; never assumes GUEST for blind follow).
+ */
+export function classifySubscribedMembership(
+  jid: string,
+  items: readonly SubscribedNewsletterEntry[]
+): {
+  subscription: 'SUBSCRIBED' | 'UNKNOWN';
+  inSubscribedList: boolean;
+  viewerRole: string | null;
+  channelName: string | null;
+  channelState: string | null;
+  evidenceSource: string;
+  reason: string | null;
+} {
+  const cleanJid = jid.trim();
+  const match = items.find((entry) => entry.id === cleanJid);
+  if (!match) {
+    return {
+      subscription: 'UNKNOWN',
+      inSubscribedList: false,
+      viewerRole: null,
+      channelName: null,
+      channelState: null,
+      evidenceSource: NEWSLETTER_SUBSCRIBED_DATA_PATH,
+      reason: 'Channel JID not present in xwa2_newsletter_subscribed response; keeping UNKNOWN pending explicit viewer role proof (no blind follow).',
+    };
+  }
+  if (match.stateType === 'NON_EXISTING') {
+    return {
+      subscription: 'UNKNOWN',
+      inSubscribedList: true,
+      viewerRole: match.viewerRole,
+      channelName: match.name,
+      channelState: 'NON_EXISTING',
+      evidenceSource: NEWSLETTER_SUBSCRIBED_DATA_PATH,
+      reason: 'Contradictory NON_EXISTING state inside subscribed list; keeping UNKNOWN.',
+    };
+  }
+  if (match.viewerRole && ['GUEST', 'NON_SUBSCRIBER', 'NOT_SUBSCRIBED'].includes(match.viewerRole)) {
+    return {
+      subscription: 'UNKNOWN',
+      inSubscribedList: true,
+      viewerRole: match.viewerRole,
+      channelName: match.name,
+      channelState: match.stateType,
+      evidenceSource: NEWSLETTER_SUBSCRIBED_DATA_PATH,
+      reason: `Contradictory viewer_metadata.role="${match.viewerRole}" inside xwa2_newsletter_subscribed; keeping UNKNOWN.`,
+    };
+  }
+  const roleAllowed = !match.viewerRole || ['SUBSCRIBER', 'ADMIN', 'OWNER'].includes(match.viewerRole);
+  if (!roleAllowed) {
+    return {
+      subscription: 'UNKNOWN',
+      inSubscribedList: true,
+      viewerRole: match.viewerRole,
+      channelName: match.name,
+      channelState: match.stateType,
+      evidenceSource: NEWSLETTER_SUBSCRIBED_DATA_PATH,
+      reason: `Unrecognized viewer_metadata.role="${match.viewerRole}" inside xwa2_newsletter_subscribed; keeping UNKNOWN.`,
+    };
+  }
+  return {
+    subscription: 'SUBSCRIBED',
+    inSubscribedList: true,
+    viewerRole: match.viewerRole ?? 'SUBSCRIBER',
+    channelName: match.name,
+    channelState: match.stateType,
+    evidenceSource: NEWSLETTER_SUBSCRIBED_DATA_PATH,
+    reason: null,
+  };
+}
+
+/**
+ * Sends a strictly read-only `w:mex` IQ `type="get"` for `xwa2_newsletter_subscribed` (`6388546374527196`).
+ * NEVER invokes follow/unfollow/join/leave mutations.
+ */
+export async function executeReadOnlyWMexSubscribedQuery(
+  socket: WMexSocketLike,
+  options?: {
+    timeoutMs?: number;
+  }
+): Promise<WMexSubscribedDecodeResult> {
+  if (typeof socket.query !== 'function') {
+    throw new Error('Baileys socket.query API unavailable for read-only w:mex subscribed query.');
+  }
+  if (!READ_ONLY_MEX_QUERY_IDS.has(NEWSLETTER_SUBSCRIBED_QUERY_ID)) {
+    throw new Error(`Rejected non-allowlisted w:mex query_id "${NEWSLETTER_SUBSCRIBED_QUERY_ID}" (read-only guard).`);
+  }
+  const msgTag =
+    typeof socket.generateMessageTag === 'function'
+      ? socket.generateMessageTag()
+      : `mex-sub-ro-${Date.now()}-${(fallbackTagCounter += 1)}`;
+  const iqNode = {
+    tag: 'iq',
+    attrs: {
+      id: msgTag,
+      type: 'get',
+      to: S_WHATSAPP_NET_JID,
+      xmlns: MEX_XMLNS,
+    },
+    content: [
+      {
+        tag: 'query',
+        attrs: {
+          query_id: NEWSLETTER_SUBSCRIBED_QUERY_ID,
+        },
+        content: Buffer.from(JSON.stringify({ variables: {} }), 'utf-8'),
+      },
+    ],
+  };
+
+  const timeoutMs = Math.max(500, Math.floor(options?.timeoutMs ?? 15_000));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let rawResult: unknown;
+  try {
+    rawResult = await Promise.race([
+      socket.query(iqNode),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`Timeout after ${timeoutMs}ms during read-only w:mex subscribed query`)),
+          timeoutMs
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+
+  return decodeWMexSubscribedNode(rawResult);
 }
 
 /**

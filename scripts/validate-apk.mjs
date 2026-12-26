@@ -96,7 +96,7 @@ export async function validateApkFile(apkPath) {
         parsed.algorithm !== 'Ed25519' ||
         parsed.digestAlgorithm !== 'SHA-256' ||
         !Array.isArray(parsed.channels) ||
-        parsed.channels.length !== 9
+        parsed.channels.length !== 8
       ) {
         errors.push('Bundled channel manifest failed schema/count validation.');
       } else {
