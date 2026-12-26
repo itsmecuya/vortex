@@ -37,3 +37,27 @@
 - **Multimodal AI & Document Studio:** Added `documentGenerator.ts` (7 pure-JS formats with CWE-1236 formula neutralization), `aiMultimodal.ts` (`FREE_ONLY` paid-block, zero silent fallback, Gemini `interactions.create` + Cloudflare FLUX + OpenAI-compat), `aiMediaStore.ts` (isolated `<dataDir>/ai-media/<accountId>/`), `AI_PROVIDER_CAPABILITY_MATRIX` (13 providers), `AiStudioView.tsx`, and `AiMediaLibraryPanel.tsx`. Total AI features expanded from `18` to `21`.
 - **Plugin Manifest & Isolation:** Added `validatePluginManifest()`, `FORBIDDEN_PLUGIN_PERMISSIONS`, SHA-256 integrity digest, invocation/error tracking, and `GET /api/accounts/:id/plugins/manifests`.
 - **Dependency Audit:** Documented 30-category matrix and `canvas` rejection rationale in `docs/DEPENDENCY_ECOSYSTEM.md`.
+
+---
+
+## Turn 4 Addendum — Media Repair Completion & Acceptance (2026-12-25)
+
+- **Repository Recovery:** Standardized on npm (`bun.lock` removed), added missing `.env.example` keys (`AUTH_DIR`, `GEMINI_API_KEY`, `PYTHON_PATH`), verified live SQLite `integrity_check = ok` (migrations `[1..9]`, account `s1-3e24d1` untouched) and `data/.master.key` untouched.
+- **Short TikTok Redirects & Photo Mode:** Added SSRF-checked `resolveCanonicalRedirectUrl()` in `mediaPipeline.ts` so `vt.tiktok.com` / `vm.tiktok.com` / `/t/...` resolve before routing in `.dl` and `.s+a`, plus `SIGI_STATE` / `displayImage` fallbacks in `parseTikTokPhotoHtml()`.
+- **Instagram Carousels & Reels:** Replaced truncated sidecar regex with balanced JSON parsing (`extractBalancedJsonValue`), added `carousel_media` + mixed photo/video carousel handling with streaming disk download (`fetchValidatedMediaToFile`), explicit invalid `img_index` errors, and stricter `ensurePlayableWhatsAppMp4()` even-dimension/H.264/AAC/`faststart` post-output verification.
+- **`.s+a` & Shared Engine Isolation:** Isolated `soundSticker.ts` temp files per account under `wa-agent-media/<accountId>/`, updated `MediaEngine` default temp root to `wa-agent-media`, added WebP/`OggS` magic-byte checks, explicit `[SEND]` error reporting on relay failure, and confirmed zero `node:child_process` imports outside `mediaExecEngine.ts`.
+- **YouTube Error Hygiene:** Broadened `BOT_VERIFICATION` / `LOGIN_REQUIRED` matching strictly ahead of `FFMPEG_ERROR` with zero bypasses.
+- **Verification:** `npm test` = `161/161 PASS`, `tsc --noEmit` = `0` errors, `vite build` = clean. See `docs/MEDIA_ENGINE_ACCEPTANCE.md` for full matrix.
+
+---
+
+## Turn 5 Addendum — Final Live Acceptance & Cross-Account Safety Audit (2026-12-25)
+
+- **Identity & Hygiene:** Confirmed `WA AGENT`, `wa.agent.cuya`, `version 1.0.0`, `versionCode 1`, zero user-visible `VORTEX`/`CUYARA` brand leaks in UI components.
+- **Live Data & Session Preserved:** `s1-3e24d1` (`CONNECTED`, `desiredState: RUNNING`, `hasAuthState: true`, `creds.json` 2733 bytes), `data/.master.key` (`0600`, 64 bytes), and `data/vortex.sqlite` (`integrity_check = ok`, `fk = []`, migrations `[1..9]`, 34 tables) untouched.
+- **Live Safety Checks:** `POST /api/accounts/s1-3e24d1/chats/test/mark-read` → **HTTP 403**; `GET /api/accounts/s1-3e24d1/owner-destination` → fail-closed `BLOCKED_CONFIG` (`MISSING_OWNER_NUMBER`, empty `ownerNumber`).
+- **Live Anonymous Media Probes:** `vt.tiktok.com/ZStdSuNj3/` resolved to `@giiftcs/photo/7686384270721502484` (`CAROUSEL`) then hit TikTok CAPTCHA (`BOT_VERIFICATION`, no bypass); Instagram `p/DZwjB-jEw0B/?img_index=3` and `reel/DfbZpiQKqLl/` returned honest `UNAVAILABLE`.
+- **AI/MCP/Security Audit:** Zero paid API calls; Multi API Key, Multi-Agent, Token Optimizer (`accountId`-keyed cache), and MCP (approval gate + `stdio` blocked) verified static/unit. Zero `node:child_process` imports outside `mediaExecEngine.ts`; zero leaked temp files in `/tmp/wa-agent-media`.
+- **Checks:** `npm test` = `161/161 PASS`, `tsc --noEmit` = `0` errors, `vite build` = clean. Full report in `docs/FINAL_ACCEPTANCE_REPORT.md`. Overall verdict: **PARTIAL** (pending Owner `ownerNumber` config, upstream public access, and Owner-approved live WhatsApp E2E test).
+
+

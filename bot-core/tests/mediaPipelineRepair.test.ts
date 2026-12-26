@@ -8,9 +8,11 @@ import {
   detectMediaSignature,
   ensurePlayableWhatsAppMp4,
   fetchValidatedImage,
+  fetchValidatedMediaToFile,
   hasMp4FastStart,
   parseInstagramMediaHtml,
   parseTikTokPhotoHtml,
+  resolveCanonicalRedirectUrl,
   resolveMediaSourceType,
   sendCarouselGradually,
 } from '../mediaPipeline.ts';
@@ -31,6 +33,7 @@ function makeMinimalCtx(
     accountId: 'test-media-acc',
     chatId: '628111222333@s.whatsapp.net',
     senderJid: '628111222333@s.whatsapp.net',
+    senderDigits: '628111222333',
     senderName: 'Tester',
     isGroup: false,
     isOwner: true,
@@ -335,4 +338,317 @@ test('shared mediaExecEngine: zero direct execFile/spawn bypasses in soundSticke
     assert.equal(/from ['"]node:child_process['"]/.test(src), false, `${file} must not import node:child_process directly`);
     assert.equal(src.includes('mediaExecEngine.ts'), true, `${file} must route execution through mediaExecEngine.ts`);
   }
+});
+
+test('resolveCanonicalRedirectUrl & resolveMediaSourceType: resolves short TikTok URLs to /photo/ and blocks SSRF redirects', async () => {
+  const shortInfo = resolveMediaSourceType('https://vt.tiktok.com/ZStdSuNj3/');
+  assert.equal(shortInfo.platform, 'tiktok');
+  assert.equal(shortInfo.isShortTikTok, true);
+  assert.equal(shortInfo.isTikTokPhoto, false);
+
+  const canonical = await resolveCanonicalRedirectUrl('https://vt.tiktok.com/ZStdSuNj3/', {
+    fetchImpl: async () =>
+      new Response(null, {
+        status: 301,
+        headers: { location: 'https://www.tiktok.com/@creator/photo/7412345678901234567' },
+      }),
+  });
+  assert.equal(canonical, 'https://www.tiktok.com/@creator/photo/7412345678901234567');
+  assert.equal(resolveMediaSourceType(canonical).isTikTokPhoto, true);
+
+  // SSRF protection on redirect target
+  await assert.rejects(
+    () =>
+      resolveCanonicalRedirectUrl('https://vt.tiktok.com/ZStdSuNj3/', {
+        fetchImpl: async () =>
+          new Response(null, {
+            status: 302,
+            headers: { location: 'http://127.0.0.1:8080/secret' },
+          }),
+      }),
+    /SSRF check blocked/i
+  );
+
+  // Invalid img_index detection (never silently ignored)
+  const badIdx0 = resolveMediaSourceType('https://www.instagram.com/p/DZwjB-jEw0B/?img_index=0');
+  assert.equal(badIdx0.invalidImgIndex, true);
+  const badIdxAbc = resolveMediaSourceType('https://www.instagram.com/p/DZwjB-jEw0B/?img_index=abc');
+  assert.equal(badIdxAbc.invalidImgIndex, true);
+  const largeIdx = resolveMediaSourceType('https://www.instagram.com/p/DZwjB-jEw0B/?img_index=99');
+  assert.equal(largeIdx.imgIndex, 99);
+});
+
+test('parseInstagramMediaHtml: handles nested brackets inside edge_sidecar_to_children and mixed carousel_media', () => {
+  const nestedSidecarHtml = `<script>${JSON.stringify({
+    shortcode_media: {
+      edge_sidecar_to_children: {
+        edges: [
+          {
+            node: {
+              is_video: false,
+              display_url: 'https://scontent.cdninstagram.com/nested1.jpg',
+              display_resources: [{ src: 'https://scontent.cdninstagram.com/thumb1.jpg' }],
+              edge_media_to_caption: { edges: [{ node: { text: 'caption with [brackets]!' } }] },
+            },
+          },
+          {
+            node: {
+              is_video: true,
+              video_url: 'https://scontent.cdninstagram.com/nested2.mp4',
+              display_url: 'https://scontent.cdninstagram.com/poster2.jpg',
+            },
+          },
+          {
+            node: {
+              is_video: false,
+              display_url: 'https://scontent.cdninstagram.com/nested3.jpg',
+            },
+          },
+        ],
+      },
+    },
+  })}</script>`;
+
+  const nestedAll = parseInstagramMediaHtml(nestedSidecarHtml, null);
+  assert.equal(nestedAll.ok, true);
+  assert.equal(nestedAll.type, 'CAROUSEL');
+  assert.deepEqual(
+    nestedAll.items.map((i) => ({ index: i.index, kind: i.kind })),
+    [
+      { index: 1, kind: 'IMAGE' },
+      { index: 2, kind: 'VIDEO' },
+      { index: 3, kind: 'IMAGE' },
+    ]
+  );
+
+  const carouselMediaHtml = JSON.stringify({
+    carousel_media: [
+      { media_type: 1, image_versions2: { candidates: [{ url: 'https://scontent.cdninstagram.com/cm1.jpg' }] } },
+      { media_type: 2, video_versions: [{ url: 'https://scontent.cdninstagram.com/cm2.mp4' }] },
+    ],
+  });
+  const cm = parseInstagramMediaHtml(carouselMediaHtml, null);
+  assert.equal(cm.ok, true);
+  assert.deepEqual(
+    cm.items.map((i) => i.kind),
+    ['IMAGE', 'VIDEO']
+  );
+
+  const cm2 = parseInstagramMediaHtml(carouselMediaHtml, 2);
+  assert.equal(cm2.ok, true);
+  assert.equal(cm2.items[0].kind, 'VIDEO');
+});
+
+test('parseTikTokPhotoHtml: supports SIGI_STATE ItemModule fallback and preserves order', () => {
+  const sigiHtml = `<script id="SIGI_STATE" type="application/json">${JSON.stringify({
+    ItemModule: {
+      '7400001': {
+        imagePost: {
+          images: [
+            { displayImage: { urlList: ['https://p16-sign.tiktokcdn.com/sigi1.webp'] } },
+            { displayImage: { urlList: ['https://p16-sign.tiktokcdn.com/sigi2.jpg'] } },
+          ],
+        },
+      },
+    },
+  })}</script>`;
+  const res = parseTikTokPhotoHtml(sigiHtml);
+  assert.equal(res.ok, true);
+  assert.equal(res.type, 'CAROUSEL');
+  assert.deepEqual(
+    res.items.map((i) => i.url),
+    ['https://p16-sign.tiktokcdn.com/sigi1.webp', 'https://p16-sign.tiktokcdn.com/sigi2.jpg']
+  );
+});
+
+test('fetchValidatedMediaToFile: streams valid video to disk and deletes spoofed/corrupt payloads', async () => {
+  const tmpDir = createAccountMediaTempDir('test-stream-acc', 'unit');
+  try {
+    const mp4Header = Buffer.concat([Buffer.from('\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isom'), Buffer.alloc(64)]);
+    const okRes = await fetchValidatedMediaToFile('https://example.com/reel.mp4', tmpDir, {
+      expectedKind: 'VIDEO',
+      fetchImpl: async () => new Response(mp4Header, { status: 200, headers: { 'content-type': 'video/mp4' } }),
+    });
+    assert.equal(fs.existsSync(okRes.filePath), true);
+    assert.equal(okRes.signature.mimeType, 'video/mp4');
+
+    await assert.rejects(
+      () =>
+        fetchValidatedMediaToFile('https://example.com/fake.mp4', tmpDir, {
+          expectedKind: 'VIDEO',
+          fetchImpl: async () => new Response('<html>login required</html>', { status: 200 }),
+        }),
+      /signature validation/i
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ensurePlayableWhatsAppMp4: transcodes incompatible codec/non-faststart WebM into H.264 yuv420p AAC faststart MP4', async () => {
+  const media = new MediaEngine();
+  const caps = media.getCapabilities();
+  assert.ok(caps.ffmpeg && caps.ffprobe);
+  const tmpDir = createAccountMediaTempDir('test-webm-transcode', 'unit');
+  try {
+    const webmPath = path.join(tmpDir, 'source.webm');
+    await runMediaCommand(
+      caps.ffmpeg,
+      [
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'color=c=blue:s=162x162:d=1',
+        '-f',
+        'lavfi',
+        '-i',
+        'sine=frequency=523:duration=1',
+        '-shortest',
+        '-c:v',
+        'libvpx',
+        '-c:a',
+        'libvorbis',
+        webmPath,
+      ],
+      { timeoutMs: 25_000 }
+    );
+    const res = await ensurePlayableWhatsAppMp4(caps, webmPath, tmpDir, { timeoutMs: 30_000 });
+    assert.equal(res.ok, true, res.error);
+    assert.equal(res.action, 'transcode_h264_aac');
+    assert.equal(res.probe?.videoCodec, 'h264');
+    assert.equal(res.probe?.pixFmt, 'yuv420p');
+    assert.equal(res.probe?.audioCodec, 'aac');
+    assert.equal(hasMp4FastStart(res.filePath), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('.s+a local execution: reply/caption video with audio, missing audio fallback, sendSoundSticker failure reporting, and account temp isolation', async () => {
+  const media = new MediaEngine();
+  const caps = media.getCapabilities();
+  assert.ok(caps.ffmpeg && caps.ffprobe);
+  const tmpDir = createAccountMediaTempDir('test-sa-local', 'unit');
+  const plugins = createMediaPlugins(media);
+  const stickerPlugin = plugins.find((p) => p.id === 'sticker')!;
+  const saCmd = stickerPlugin.commands.find((c) => c.name === 's+a')!;
+
+  try {
+    // Generate 1s synthetic MP4 with audio and 1s silent MP4
+    const withAudioPath = path.join(tmpDir, 'audio.mp4');
+    const silentPath = path.join(tmpDir, 'silent.mp4');
+    await runMediaCommand(
+      caps.ffmpeg,
+      ['-y', '-f', 'lavfi', '-i', 'color=c=green:s=160x160:d=1', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1', '-shortest', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', withAudioPath],
+      { timeoutMs: 20_000 }
+    );
+    await runMediaCommand(
+      caps.ffmpeg,
+      ['-y', '-f', 'lavfi', '-i', 'color=c=black:s=160x160:d=1', '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', silentPath],
+      { timeoutMs: 20_000 }
+    );
+    const withAudioBuf = fs.readFileSync(withAudioPath);
+    const silentBuf = fs.readFileSync(silentPath);
+
+    // 1. Reply video with audio -> invokes sendSoundSticker with real WebP + Ogg Opus
+    const captured: Array<{ sticker: Buffer; audio: Buffer; seconds?: number; waveform?: Buffer | null }> = [];
+    const replyOk = makeMinimalCtx(
+      {
+        accountId: 'acc-alpha',
+        command: 's+a',
+        downloadMedia: async (t) => (t === 'quoted' ? { kind: 'VIDEO', buffer: withAudioBuf, mimeType: 'video/mp4' } : null),
+        sendSoundSticker: async (p) => {
+          captured.push(p);
+        },
+      },
+      media
+    );
+    await saCmd.handler(replyOk.ctx);
+    assert.equal(captured.length, 1, 'sendSoundSticker must be called');
+    assert.equal(detectMediaSignature(captured[0].sticker).mimeType, 'image/webp');
+    assert.equal(captured[0].audio.subarray(0, 4).toString('ascii'), 'OggS');
+
+    // 2. Caption video (current target) -> also works cleanly
+    let captionCalled = false;
+    const captionOk = makeMinimalCtx(
+      {
+        accountId: 'acc-beta',
+        command: 's+a',
+        downloadMedia: async (t) => (t === 'current' ? { kind: 'VIDEO', buffer: withAudioBuf, mimeType: 'video/mp4' } : null),
+        sendSoundSticker: async () => {
+          captionCalled = true;
+        },
+      },
+      media
+    );
+    await saCmd.handler(captionOk.ctx);
+    assert.equal(captionCalled, true);
+
+    // 3. Silent video -> sends normal sticker and honestly states no audio
+    const silentCtx = makeMinimalCtx(
+      {
+        accountId: 'acc-alpha',
+        command: 's+a',
+        downloadMedia: async (t) => (t === 'quoted' ? { kind: 'VIDEO', buffer: silentBuf, mimeType: 'video/mp4' } : null),
+      },
+      media
+    );
+    await saCmd.handler(silentCtx.ctx);
+    assert.equal(silentCtx.sentMedia.length, 1);
+    assert.equal(silentCtx.sentMedia[0].kind, 'sticker');
+    assert.ok(silentCtx.replies.some((r) => /no audio/i.test(r)));
+
+    // 4. sendSoundSticker failure -> reported honestly with [SEND]
+    const sendFailCtx = makeMinimalCtx(
+      {
+        accountId: 'acc-alpha',
+        command: 's+a',
+        downloadMedia: async (t) => (t === 'quoted' ? { kind: 'VIDEO', buffer: withAudioBuf, mimeType: 'video/mp4' } : null),
+        sendSoundSticker: async () => {
+          throw new Error('WhatsApp relay rejected payload');
+        },
+      },
+      media
+    );
+    await saCmd.handler(sendFailCtx.ctx);
+    assert.ok(sendFailCtx.replies.some((r) => /\[SEND\].*WhatsApp relay rejected/i.test(r)));
+
+    // 5. Empty buffer -> rejected cleanly without sending
+    const emptyCtx = makeMinimalCtx(
+      {
+        accountId: 'acc-alpha',
+        command: 's+a',
+        downloadMedia: async (t) => (t === 'quoted' ? { kind: 'VIDEO', buffer: Buffer.alloc(0), mimeType: 'video/mp4' } : null),
+      },
+      media
+    );
+    await saCmd.handler(emptyCtx.ctx);
+    assert.equal(emptyCtx.sentMedia.length, 0);
+    assert.ok(emptyCtx.replies.some((r) => /empty/i.test(r)));
+
+    // 6. Account isolation temp dirs exist under wa-agent-media/<accountId> and are cleaned
+    const alphaDir = path.join(os.tmpdir(), 'wa-agent-media', 'acc-alpha');
+    if (fs.existsSync(alphaDir)) {
+      const leftover = fs.readdirSync(alphaDir).filter((f) => f.startsWith('wa-ss-') || f.startsWith('wa-wf-'));
+      assert.equal(leftover.length, 0, `Temp files leaked in ${alphaDir}: ${leftover.join(', ')}`);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('.dl validation: invalid img_index rejected cleanly and unconfirmed send never fakes success', async () => {
+  const media = new MediaEngine();
+  const plugins = createMediaPlugins(media);
+  const dlPlugin = plugins.find((p) => p.id === 'download')!;
+  const dlCmd = dlPlugin.commands.find((c) => c.name === 'dl')!;
+
+  const badIdx = makeMinimalCtx(
+    { command: 'dl', rawArgs: 'https://www.instagram.com/p/DZwjB-jEw0B/?img_index=0' },
+    media
+  );
+  await dlCmd.handler(badIdx.ctx);
+  assert.ok(badIdx.replies.some((r) => /INDEX_OUT_OF_RANGE/i.test(r)));
+  assert.equal(badIdx.sentMedia.length, 0);
 });

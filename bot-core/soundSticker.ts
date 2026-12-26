@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import {
   generateWAMessageContent,
@@ -9,7 +8,7 @@ import {
   type WAMessage,
   type WASocket,
 } from '@whiskeysockets/baileys';
-import { runMediaCommand } from './mediaExecEngine.ts';
+import { ensureWritableTempDir, runMediaCommand } from './mediaExecEngine.ts';
 
 async function execFileAsync(
   command: string,
@@ -267,8 +266,18 @@ export interface ExtractedSoundStickerAudio {
 /**
  * Generates a 32-bar loudness waveform (0..99) from an Ogg Opus file via FFmpeg s16le PCM.
  */
-export async function computeAudioWaveform(ffmpegPath: string, oggPath: string): Promise<Buffer | null> {
-  const pcmPath = path.join(os.tmpdir(), `vortex-wf-${crypto.randomBytes(6).toString('hex')}.pcm`);
+function resolveSoundStickerTempDir(accountId?: string): string {
+  const safeAccount = (accountId || 'shared').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32);
+  return ensureWritableTempDir(path.join('wa-agent-media', safeAccount));
+}
+
+export async function computeAudioWaveform(
+  ffmpegPath: string,
+  oggPath: string,
+  accountId?: string
+): Promise<Buffer | null> {
+  const tempRoot = resolveSoundStickerTempDir(accountId);
+  const pcmPath = path.join(tempRoot, `wa-wf-${crypto.randomBytes(6).toString('hex')}.pcm`);
   try {
     await execFileAsync(
       ffmpegPath,
@@ -304,11 +313,14 @@ export async function extractSoundStickerAudio(
   ffmpegPath: string,
   input: Buffer,
   inputExt: string,
-  maxSeconds = MAX_SOUND_SECONDS
+  maxSeconds = MAX_SOUND_SECONDS,
+  accountId?: string
 ): Promise<ExtractedSoundStickerAudio | null> {
   const id = crypto.randomBytes(6).toString('hex');
-  const inFile = path.join(os.tmpdir(), `vortex-ss-in-${id}.${inputExt || 'mp4'}`);
-  const outFile = path.join(os.tmpdir(), `vortex-ss-out-${id}.ogg`);
+  const safeExt = (inputExt || 'mp4').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || 'mp4';
+  const tempRoot = resolveSoundStickerTempDir(accountId);
+  const inFile = path.join(tempRoot, `wa-ss-in-${id}.${safeExt}`);
+  const outFile = path.join(tempRoot, `wa-ss-out-${id}.ogg`);
   const duration = Math.max(1, Math.min(maxSeconds || MAX_SOUND_SECONDS, MAX_SOUND_SECONDS));
   fs.writeFileSync(inFile, input);
   try {
@@ -342,11 +354,12 @@ export async function extractSoundStickerAudio(
       { timeout: 60_000 }
     );
     const audio = fs.readFileSync(outFile);
-    const realSeconds = oggOpusDuration(audio);
-    if (audio.length <= 1024 || (realSeconds !== null && realSeconds < 0.3)) {
+    const isOgg = audio.length > 4 && audio.subarray(0, 4).toString('ascii') === 'OggS';
+    const realSeconds = isOgg ? oggOpusDuration(audio) : null;
+    if (!isOgg || audio.length <= 1024 || (realSeconds !== null && realSeconds < 0.3)) {
       return null;
     }
-    const waveform = await computeAudioWaveform(ffmpegPath, outFile);
+    const waveform = await computeAudioWaveform(ffmpegPath, outFile, accountId);
     return {
       audio,
       seconds: Math.max(1, Math.round(realSeconds ?? duration)),
@@ -422,7 +435,7 @@ export async function sendSoundSticker(
   }
   options.onMessageId?.(built.key.id);
   const relayResult = await sock.relayMessage(jid, content as never, { messageId: built.key.id });
-  if (relayResult === undefined && !built.key.id) {
+  if (typeof relayResult === 'string' && !relayResult.trim()) {
     throw new Error('Sound sticker relay was not acknowledged by WhatsApp.');
   }
   built.message = { stickerMessage } as WAMessage['message'];

@@ -74,8 +74,8 @@ export class MediaEngine {
   private readonly tmpDir: string;
 
   constructor(tmpBaseDir?: string) {
-    this.tmpDir = tmpBaseDir ?? path.join(os.tmpdir(), 'vortex-media');
-    fs.mkdirSync(this.tmpDir, { recursive: true });
+    this.tmpDir = tmpBaseDir ?? path.join(os.tmpdir(), 'wa-agent-media');
+    fs.mkdirSync(this.tmpDir, { recursive: true, mode: 0o700 });
   }
 
   getCapabilities(): BotPlatformCapabilities {
@@ -235,11 +235,12 @@ export class MediaEngine {
   async extractAudioForSoundSticker(
     input: Buffer,
     inputExt: string,
-    maxSeconds = MAX_SOUND_SECONDS
+    maxSeconds = MAX_SOUND_SECONDS,
+    accountId?: string
   ): Promise<ExtractedSoundStickerAudio | null> {
     const caps = this.getCapabilities();
     if (!caps.ffmpeg) throw new Error('FFmpeg binary not found on this runtime.');
-    return extractSoundStickerAudio(caps.ffmpeg, input, inputExt, maxSeconds);
+    return extractSoundStickerAudio(caps.ffmpeg, input, inputExt, maxSeconds, accountId);
   }
 
   async extractAudioMp3(input: Buffer, inputExt: string, bitrateKbps = 128): Promise<Buffer> {

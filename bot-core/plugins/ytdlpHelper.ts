@@ -121,6 +121,7 @@ export function classifyYtDlpError(
     lower.includes('not a bot') ||
     lower.includes('confirm you’re not a bot') ||
     lower.includes("confirm you're not a bot") ||
+    lower.includes('bot check') ||
     lower.includes('captcha')
   ) {
     return {
@@ -133,6 +134,7 @@ export function classifyYtDlpError(
     lower.includes('login_required') ||
     lower.includes('login required') ||
     lower.includes('please log in') ||
+    lower.includes('please sign in') ||
     lower.includes('empty media response') ||
     lower.includes('requires authentication') ||
     lower.includes('sign in to view') ||

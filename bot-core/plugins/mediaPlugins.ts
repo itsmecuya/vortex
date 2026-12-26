@@ -22,23 +22,34 @@ import { classifyYtDlpError } from './ytdlpHelper.ts';
 import {
   createAccountMediaTempDir,
   detectMediaFileSignature,
+  detectMediaSignature,
   ensurePlayableWhatsAppMp4,
+  fetchValidatedImage,
+  fetchValidatedMediaToFile,
+  resolveCanonicalRedirectUrl,
   resolveInstagramMediaItems,
   resolveMediaSourceType,
   resolveTikTokPhotoCarousel,
   sendCarouselGradually,
 } from '../mediaPipeline.ts';
 import { cleanupPartialArtifacts } from '../mediaExecEngine.ts';
+import { sanitizeErrorMessage } from '../logger.ts';
 
 function extFromMime(mimeType: string): string {
   const lower = mimeType.toLowerCase();
   if (lower.includes('png')) return 'png';
   if (lower.includes('jpeg') || lower.includes('jpg')) return 'jpg';
   if (lower.includes('webp')) return 'webp';
+  if (lower.includes('avif')) return 'avif';
   if (lower.includes('gif')) return 'gif';
+  if (lower.includes('webm')) return 'webm';
+  if (lower.includes('quicktime') || lower.includes('mov')) return 'mov';
+  if (lower.includes('matroska') || lower.includes('mkv')) return 'mkv';
+  if (lower.includes('audio/mp4') || lower.includes('m4a')) return 'm4a';
   if (lower.includes('mp4')) return 'mp4';
   if (lower.includes('ogg') || lower.includes('opus')) return 'ogg';
   if (lower.includes('mpeg') || lower.includes('mp3')) return 'mp3';
+  if (lower.includes('flac')) return 'flac';
   if (lower.includes('wav')) return 'wav';
   return 'bin';
 }
@@ -126,7 +137,17 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
               await ctx.reply(`[RESOLVER] Invalid URL for ${ctx.prefix}s+a: ${urlCheck.error}`);
               return;
             }
-            const sourceInfo = resolveMediaSourceType(urlCheck.url.toString());
+            let targetUrl = urlCheck.url.toString();
+            let sourceInfo = resolveMediaSourceType(targetUrl);
+            if (sourceInfo.isShortTikTok) {
+              try {
+                targetUrl = await resolveCanonicalRedirectUrl(targetUrl);
+                sourceInfo = resolveMediaSourceType(targetUrl);
+              } catch (redirectErr) {
+                await ctx.reply(`[RESOLVER:NETWORK_ERROR] Failed to resolve short TikTok URL: ${sanitizeErrorMessage(redirectErr)}`);
+                return;
+              }
+            }
             if (sourceInfo.isTikTokPhoto || sourceInfo.type === 'IMAGE' || sourceInfo.type === 'CAROUSEL') {
               await ctx.reply(
                 `[RESOLVER:UNSUPPORTED_FORMAT] ${ctx.prefix}s+a requires a video or GIF with audio, not a photo/carousel post. Use ${ctx.prefix}dl for images.`
@@ -151,7 +172,7 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
                 `${Math.min(ctx.config.maxMb || 60, 60)}M`,
                 '-o',
                 path.join(urlTempDir, 'sa-input.%(ext)s'),
-                urlCheck.url.toString(),
+                targetUrl,
               ];
               try {
                 await runYtDlpWithFallback(ctx.capabilities, dlArgs, null, { rungTimeoutMs: 120_000 });
@@ -210,7 +231,12 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
             );
             return;
           }
-          const ext = extFromMime(downloaded.mimeType);
+          if (!downloaded.buffer || downloaded.buffer.length === 0) {
+            await ctx.reply('[VALIDATION:CORRUPT_MEDIA] Source video/GIF buffer is empty.');
+            return;
+          }
+          const detectedSig = detectMediaSignature(downloaded.buffer);
+          const ext = detectedSig.valid ? detectedSig.ext : extFromMime(downloaded.mimeType);
           let webp: Buffer;
           try {
             webp = await media.toStickerWebP(downloaded.buffer, {
@@ -228,16 +254,22 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
             );
             return;
           }
-          if (!webp || webp.length === 0) {
-            await ctx.reply('Stage [sticker_webp] failed: generated WebP buffer is empty.');
+          const webpSig = detectMediaSignature(webp);
+          if (!webp || webp.length === 0 || !webpSig.valid || webpSig.mimeType !== 'image/webp') {
+            await ctx.reply('Stage [sticker_webp] failed: generated WebP output is empty or invalid.');
             return;
           }
 
           let extracted: Awaited<ReturnType<MediaEngine['extractAudioForSoundSticker']>> = null;
           try {
-            extracted = await media.extractAudioForSoundSticker(downloaded.buffer, ext, MAX_SOUND_SECONDS);
+            extracted = await media.extractAudioForSoundSticker(
+              downloaded.buffer,
+              ext,
+              MAX_SOUND_SECONDS,
+              ctx.accountId
+            );
           } catch (err) {
-            const msg = err instanceof Error ? err.message : 'unknown FFmpeg error';
+            const msg = sanitizeErrorMessage(err);
             await ctx.sendMedia({ kind: 'sticker', buffer: webp, mimeType: 'image/webp' });
             await ctx.reply(`Stage [audio_opus] failed: ${msg.slice(0, 180)} — sent as a normal sticker.`);
             return;
@@ -250,12 +282,16 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
           }
 
           if (ctx.sendSoundSticker) {
-            await ctx.sendSoundSticker({
-              sticker: webp,
-              audio: extracted.audio,
-              seconds: extracted.seconds,
-              waveform: extracted.waveform,
-            });
+            try {
+              await ctx.sendSoundSticker({
+                sticker: webp,
+                audio: extracted.audio,
+                seconds: extracted.seconds,
+                waveform: extracted.waveform,
+              });
+            } catch (sendErr) {
+              await ctx.reply(`[SEND] Sound sticker failed to deliver: ${sanitizeErrorMessage(sendErr)}`);
+            }
             return;
           }
 
@@ -680,8 +716,22 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
             await ctx.reply(`[RESOLVER] ${check.error}`);
             return;
           }
-          const urlStr = check.url.toString();
-          const sourceInfo = resolveMediaSourceType(urlStr);
+          let urlStr = check.url.toString();
+          let sourceInfo = resolveMediaSourceType(urlStr);
+
+          // 0. Resolve short TikTok URLs (vt.tiktok.com / vm.tiktok.com / /t/...) BEFORE routing
+          //    so /photo/ slides never hit yt-dlp with "Unsupported URL".
+          if (sourceInfo.isShortTikTok) {
+            try {
+              urlStr = await resolveCanonicalRedirectUrl(urlStr);
+              sourceInfo = resolveMediaSourceType(urlStr);
+            } catch (redirectErr) {
+              await ctx.reply(
+                `[RESOLVER:NETWORK_ERROR] Failed to resolve short TikTok URL: ${sanitizeErrorMessage(redirectErr)}`
+              );
+              return;
+            }
+          }
 
           // 1. TikTok Photo Mode (/photo/) — resolve public slides, never force FFmpeg video/audio
           if (sourceInfo.isTikTokPhoto) {
@@ -693,16 +743,19 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
               return;
             }
             const summary = await sendCarouselGradually(resolved.items, async (img) => {
-              await ctx.sendMedia({
+              const sendRes = await ctx.sendMedia({
                 kind: 'image',
                 buffer: img.buffer,
                 mimeType: img.mimeType,
                 fileName: img.fileName,
               });
+              if (sendRes && sendRes.confirmed === false) {
+                throw new Error(sendRes.error || 'WhatsApp did not acknowledge image delivery.');
+              }
             });
             if (summary.sent === 0) {
               await ctx.reply(
-                `[DOWNLOAD:UNAVAILABLE] Failed to download TikTok photo slides (${summary.errors[0] ?? 'no valid image bytes'}).`
+                `[DOWNLOAD:UNAVAILABLE] Failed to download/deliver TikTok photo slides (${summary.errors[0] ?? 'no valid image bytes'}).`
               );
             } else if (summary.failed > 0) {
               await ctx.reply(
@@ -712,31 +765,76 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
             return;
           }
 
-          // 2. Instagram Photo / Carousel (/p/...) with optional ?img_index=N
+          // 2. Instagram Photo / Carousel (/p/...) with optional ?img_index=N (supports mixed photo+video slides)
           if (sourceInfo.isInstagramPost) {
+            if (sourceInfo.invalidImgIndex) {
+              await ctx.reply('[RESOLVER:INDEX_OUT_OF_RANGE] Invalid img_index parameter; use a positive integer (1, 2, 3, ...).');
+              return;
+            }
             const igResolved = await resolveInstagramMediaItems(urlStr, sourceInfo.imgIndex);
             if (igResolved.ok) {
-              const photoItems = igResolved.items.filter((i) => i.kind === 'IMAGE');
-              if (photoItems.length > 0) {
-                const summary = await sendCarouselGradually(photoItems, async (img) => {
-                  await ctx.sendMedia({
-                    kind: 'image',
-                    buffer: img.buffer,
-                    mimeType: img.mimeType,
-                    fileName: img.fileName,
-                  });
-                });
-                if (summary.sent === 0) {
-                  await ctx.reply(
-                    `[DOWNLOAD:UNAVAILABLE] Failed to download Instagram photo(s) (${summary.errors[0] ?? 'no valid image bytes'}).`
-                  );
-                } else if (summary.failed > 0) {
-                  await ctx.reply(
-                    `Sent ${summary.sent}/${photoItems.length} Instagram photo(s). ${summary.failed} item(s) failed.`
-                  );
+              let sent = 0;
+              let failed = 0;
+              const errors: string[] = [];
+              const igTempDir = igResolved.items.some((i) => i.kind === 'VIDEO')
+                ? createAccountMediaTempDir(ctx.accountId, 'ig-carousel')
+                : null;
+              try {
+                for (const item of igResolved.items) {
+                  try {
+                    if (item.kind === 'IMAGE') {
+                      const img = await fetchValidatedImage(item.url);
+                      const sendRes = await ctx.sendMedia({
+                        kind: 'image',
+                        buffer: img.buffer,
+                        mimeType: img.mimeType,
+                        fileName: `slide-${item.index}.${img.ext}`,
+                      });
+                      if (sendRes && sendRes.confirmed === false) {
+                        throw new Error(sendRes.error || 'WhatsApp did not acknowledge image delivery.');
+                      }
+                      sent += 1;
+                    } else if (igTempDir) {
+                      const vid = await fetchValidatedMediaToFile(item.url, igTempDir, {
+                        expectedKind: 'VIDEO',
+                        maxBytes: ctx.config.unlimitedMedia !== false ? 100 * 1024 * 1024 : ctx.config.maxMb * 1024 * 1024,
+                      });
+                      const playable = await ensurePlayableWhatsAppMp4(ctx.capabilities, vid.filePath, igTempDir, {
+                        timeoutMs: 120_000,
+                      });
+                      if (!playable.ok) {
+                        throw new Error(playable.error || 'Video slide failed MP4 integrity verification.');
+                      }
+                      const buffer = fs.readFileSync(playable.filePath);
+                      const sendRes = await ctx.sendMedia({
+                        kind: 'video',
+                        buffer,
+                        mimeType: playable.mimeType,
+                        fileName: `slide-${item.index}.mp4`,
+                      });
+                      if (sendRes && sendRes.confirmed === false) {
+                        throw new Error(sendRes.error || 'WhatsApp did not acknowledge video delivery.');
+                      }
+                      sent += 1;
+                    }
+                  } catch (itemErr) {
+                    failed += 1;
+                    errors.push(`Slide ${item.index}: ${sanitizeErrorMessage(itemErr)}`);
+                  }
                 }
-                return;
+              } finally {
+                if (igTempDir) {
+                  fs.rmSync(igTempDir, { recursive: true, force: true });
+                }
               }
+              if (sent === 0) {
+                await ctx.reply(
+                  `[DOWNLOAD:UNAVAILABLE] Failed to download/deliver Instagram media (${errors[0] ?? 'no valid media bytes'}).`
+                );
+              } else if (failed > 0) {
+                await ctx.reply(`Sent ${sent}/${igResolved.items.length} Instagram item(s). ${failed} item(s) failed.`);
+              }
+              return;
             } else if (igResolved.errorCode === 'INDEX_OUT_OF_RANGE') {
               await ctx.reply(`[RESOLVER:INDEX_OUT_OF_RANGE] ${igResolved.errorMessage}`);
               return;
@@ -800,7 +898,10 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
             const sig = detectMediaFileSignature(filePath);
             if (sig.valid && sig.kind === 'IMAGE') {
               const buffer = fs.readFileSync(filePath);
-              await ctx.sendMedia({ kind: 'image', buffer, mimeType: sig.mimeType, fileName: file });
+              const sendRes = await ctx.sendMedia({ kind: 'image', buffer, mimeType: sig.mimeType, fileName: file });
+              if (sendRes && sendRes.confirmed === false) {
+                await ctx.reply(`[SEND] Image downloaded but WhatsApp did not confirm delivery: ${sendRes.error ?? 'missing acknowledgement ID.'}`);
+              }
               return;
             }
 
@@ -814,12 +915,17 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
             }
             try {
               const buffer = fs.readFileSync(playable.filePath);
-              await ctx.sendMedia({
+              const sendRes = await ctx.sendMedia({
                 kind: 'video',
                 buffer,
                 mimeType: playable.mimeType,
                 fileName: path.basename(playable.filePath),
               });
+              if (sendRes && sendRes.confirmed === false) {
+                await ctx.reply(
+                  `[SEND] Media downloaded (${Math.round(playable.sizeBytes / 1024)} KB) but WhatsApp did not confirm delivery: ${sendRes.error ?? 'missing acknowledgement ID.'}`
+                );
+              }
             } catch (sendErr) {
               const msg = sendErr instanceof Error ? sendErr.message : String(sendErr);
               await ctx.reply(`[SEND] Media downloaded (${Math.round(playable.sizeBytes / 1024)} KB) but failed to deliver: ${msg}`);

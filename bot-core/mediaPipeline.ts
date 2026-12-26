@@ -23,6 +23,8 @@ export interface MediaSourceClassification {
   platform: MediaPlatform;
   type: ResolvedMediaType;
   imgIndex: number | null;
+  invalidImgIndex: boolean;
+  isShortTikTok: boolean;
   isTikTokPhoto: boolean;
   isInstagramPost: boolean;
   isInstagramReel: boolean;
@@ -43,7 +45,10 @@ export interface VideoProbeInfo {
   hasVideo: boolean;
   hasAudio: boolean;
   videoCodec: string | null;
+  videoProfile: string | null;
   audioCodec: string | null;
+  audioSampleRate: number;
+  audioChannels: number;
   pixFmt: string | null;
   width: number;
   height: number;
@@ -94,6 +99,8 @@ export function resolveMediaSourceType(rawUrl: string): MediaSourceClassificatio
       platform: 'other',
       type: 'UNKNOWN',
       imgIndex: null,
+      invalidImgIndex: false,
+      isShortTikTok: false,
       isTikTokPhoto: false,
       isInstagramPost: false,
       isInstagramReel: false,
@@ -104,15 +111,28 @@ export function resolveMediaSourceType(rawUrl: string): MediaSourceClassificatio
   const host = parsed.hostname.toLowerCase();
   const pathname = parsed.pathname.toLowerCase();
   const rawIdx = parsed.searchParams.get('img_index');
-  const imgIndex =
-    rawIdx && /^\d+$/.test(rawIdx) && Number(rawIdx) >= 1 && Number(rawIdx) <= 50 ? Number(rawIdx) : null;
+  let imgIndex: number | null = null;
+  let invalidImgIndex = false;
+  if (rawIdx !== null && rawIdx.trim() !== '') {
+    if (/^\d+$/.test(rawIdx.trim()) && Number(rawIdx.trim()) >= 1) {
+      imgIndex = Number(rawIdx.trim());
+    } else {
+      invalidImgIndex = true;
+    }
+  }
 
   if (/(^|\.)tiktok\.com$/i.test(host)) {
+    const isShortTikTok =
+      host === 'vt.tiktok.com' ||
+      host === 'vm.tiktok.com' ||
+      /^\/t\/[a-z0-9_-]+/i.test(pathname);
     const isTikTokPhoto = /\/photo\/\d+/i.test(pathname);
     return {
       platform: 'tiktok',
       type: isTikTokPhoto ? 'CAROUSEL' : /\/video\/\d+/i.test(pathname) ? 'VIDEO' : 'UNKNOWN',
       imgIndex: null,
+      invalidImgIndex: false,
+      isShortTikTok,
       isTikTokPhoto,
       isInstagramPost: false,
       isInstagramReel: false,
@@ -127,6 +147,8 @@ export function resolveMediaSourceType(rawUrl: string): MediaSourceClassificatio
       platform: 'instagram',
       type: isInstagramReel ? 'VIDEO' : isInstagramPost ? (imgIndex ? 'IMAGE' : 'CAROUSEL') : 'UNKNOWN',
       imgIndex,
+      invalidImgIndex,
+      isShortTikTok: false,
       isTikTokPhoto: false,
       isInstagramPost,
       isInstagramReel,
@@ -139,6 +161,8 @@ export function resolveMediaSourceType(rawUrl: string): MediaSourceClassificatio
       platform: 'youtube',
       type: 'VIDEO',
       imgIndex: null,
+      invalidImgIndex: false,
+      isShortTikTok: false,
       isTikTokPhoto: false,
       isInstagramPost: false,
       isInstagramReel: false,
@@ -151,6 +175,8 @@ export function resolveMediaSourceType(rawUrl: string): MediaSourceClassificatio
       platform: 'other',
       type: 'IMAGE',
       imgIndex: null,
+      invalidImgIndex: false,
+      isShortTikTok: false,
       isTikTokPhoto: false,
       isInstagramPost: false,
       isInstagramReel: false,
@@ -162,6 +188,8 @@ export function resolveMediaSourceType(rawUrl: string): MediaSourceClassificatio
       platform: 'other',
       type: 'GIF',
       imgIndex: null,
+      invalidImgIndex: false,
+      isShortTikTok: false,
       isTikTokPhoto: false,
       isInstagramPost: false,
       isInstagramReel: false,
@@ -173,6 +201,8 @@ export function resolveMediaSourceType(rawUrl: string): MediaSourceClassificatio
       platform: 'other',
       type: 'AUDIO',
       imgIndex: null,
+      invalidImgIndex: false,
+      isShortTikTok: false,
       isTikTokPhoto: false,
       isInstagramPost: false,
       isInstagramReel: false,
@@ -184,6 +214,8 @@ export function resolveMediaSourceType(rawUrl: string): MediaSourceClassificatio
       platform: 'other',
       type: 'VIDEO',
       imgIndex: null,
+      invalidImgIndex: false,
+      isShortTikTok: false,
       isTikTokPhoto: false,
       isInstagramPost: false,
       isInstagramReel: false,
@@ -195,11 +227,64 @@ export function resolveMediaSourceType(rawUrl: string): MediaSourceClassificatio
     platform: 'other',
     type: 'UNKNOWN',
     imgIndex,
+    invalidImgIndex,
+    isShortTikTok: false,
     isTikTokPhoto: false,
     isInstagramPost: false,
     isInstagramReel: false,
     isYouTube: false,
   };
+}
+
+/**
+ * Resolves HTTP redirects for short URLs (e.g., vt.tiktok.com/ZStdSuNj3/ -> /photo/...)
+ * strictly checking SSRF on every hop and aborting before downloading response bodies.
+ * Never sends cookies or bypasses platform protections.
+ */
+export async function resolveCanonicalRedirectUrl(
+  rawUrl: string,
+  opts?: { maxHops?: number; timeoutMs?: number; fetchImpl?: FetchLike }
+): Promise<string> {
+  const maxHops = Math.max(1, Math.min(8, opts?.maxHops ?? 5));
+  const timeoutMs = Math.max(1000, Math.min(20_000, opts?.timeoutMs ?? 10_000));
+  const fetchFn: FetchLike = opts?.fetchImpl ?? ((u, init) => fetch(u, init));
+  let currentUrl = rawUrl.trim();
+
+  for (let hop = 0; hop < maxHops; hop += 1) {
+    const check = validateExternalHttpUrl(currentUrl);
+    if (!check.ok) {
+      throw new Error(`SSRF check blocked redirect URL: ${check.error}`);
+    }
+    const res = await fetchFn(check.url.toString(), {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: {
+        'User-Agent': DEFAULT_PUBLIC_UA,
+        Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+      },
+    });
+    if (res.body && typeof res.body.cancel === 'function') {
+      await res.body.cancel().catch(() => undefined);
+    }
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) return check.url.toString();
+      const nextUrl = new URL(loc, check.url).toString();
+      const nextCheck = validateExternalHttpUrl(nextUrl);
+      if (!nextCheck.ok) {
+        throw new Error(`SSRF check blocked redirect target: ${nextCheck.error}`);
+      }
+      currentUrl = nextCheck.url.toString();
+      // Stop early once we know the canonical path is /photo/ or /video/
+      if (/tiktok\.com\/@[^/]+\/(photo|video)\/\d+/i.test(currentUrl)) {
+        return currentUrl;
+      }
+      continue;
+    }
+    return check.url.toString();
+  }
+  return currentUrl;
 }
 
 /**
@@ -310,7 +395,7 @@ export async function probeMediaFile(
         '-v',
         'error',
         '-show_entries',
-        'format=format_name,duration,size:stream=codec_type,codec_name,pix_fmt,width,height',
+        'format=format_name,duration,size:stream=codec_type,codec_name,profile,pix_fmt,width,height,sample_rate,channels',
         '-of',
         'json',
         filePath,
@@ -322,9 +407,12 @@ export async function probeMediaFile(
       streams?: Array<{
         codec_type?: string;
         codec_name?: string;
+        profile?: string;
         pix_fmt?: string;
         width?: number;
         height?: number;
+        sample_rate?: string;
+        channels?: number;
       }>;
     };
     const streams = data.streams ?? [];
@@ -338,7 +426,10 @@ export async function probeMediaFile(
       hasVideo: Boolean(vStream),
       hasAudio: Boolean(aStream),
       videoCodec: vStream?.codec_name ? String(vStream.codec_name).toLowerCase() : null,
+      videoProfile: vStream?.profile ? String(vStream.profile) : null,
       audioCodec: aStream?.codec_name ? String(aStream.codec_name).toLowerCase() : null,
+      audioSampleRate: Number(aStream?.sample_rate ?? 0) || 0,
+      audioChannels: Number(aStream?.channels ?? 0) || 0,
       pixFmt: vStream?.pix_fmt ? String(vStream.pix_fmt).toLowerCase() : null,
       width: Number(vStream?.width ?? 0) || 0,
       height: Number(vStream?.height ?? 0) || 0,
@@ -450,11 +541,14 @@ export async function ensurePlayableWhatsAppMp4(
 
   const isMp4Container = /mp4|mov/i.test(probe.formatName);
   const isH264 = probe.videoCodec === 'h264';
+  const isEvenDims = probe.width > 0 && probe.height > 0 && probe.width % 2 === 0 && probe.height % 2 === 0;
   const isYuv420p = !probe.pixFmt || probe.pixFmt === 'yuv420p';
-  const isAudioOk = !probe.hasAudio || probe.audioCodec === 'aac';
+  const isAudioOk =
+    !probe.hasAudio ||
+    (probe.audioCodec === 'aac' && (probe.audioChannels === 0 || probe.audioChannels <= 2));
   const fastStart = isMp4Container && hasMp4FastStart(inputPath);
 
-  if (isMp4Container && isH264 && isYuv420p && isAudioOk && fastStart) {
+  if (isMp4Container && isH264 && isEvenDims && isYuv420p && isAudioOk && fastStart) {
     return {
       ok: true,
       filePath: inputPath,
@@ -482,7 +576,7 @@ export async function ensurePlayableWhatsAppMp4(
     };
   }
 
-  const canRemuxOnly = isH264 && isYuv420p && isAudioOk;
+  const canRemuxOnly = isH264 && isEvenDims && isYuv420p && isAudioOk;
   const action: PlayableMp4Result['action'] = canRemuxOnly ? 'remux_faststart' : 'transcode_h264_aac';
   const outPath = path.join(workDir, `wa-playable-${crypto.randomBytes(4).toString('hex')}.mp4`);
   const args = canRemuxOnly
@@ -491,15 +585,21 @@ export async function ensurePlayableWhatsAppMp4(
         '-y',
         '-i',
         inputPath,
+        '-vf',
+        'scale=trunc(iw/2)*2:trunc(ih/2)*2',
         '-c:v',
         'libx264',
+        '-profile:v',
+        'main',
+        '-level',
+        '4.0',
         '-preset',
         'veryfast',
         '-crf',
         '23',
         '-pix_fmt',
         'yuv420p',
-        ...(probe.hasAudio ? ['-c:a', 'aac', '-b:a', '128k'] : ['-an']),
+        ...(probe.hasAudio ? ['-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2'] : ['-an']),
         '-movflags',
         '+faststart',
         outPath,
@@ -513,7 +613,16 @@ export async function ensurePlayableWhatsAppMp4(
     });
     const outProbe = await probeMediaFile(caps.ffprobe, outPath);
     const outCheck = verifyMediaFile(outPath, 512);
-    if (!outCheck.ok || !outProbe || !outProbe.hasVideo || outProbe.durationSec <= 0) {
+    const outValid =
+      outCheck.ok &&
+      Boolean(outProbe) &&
+      Boolean(outProbe?.hasVideo) &&
+      (outProbe?.durationSec ?? 0) > 0 &&
+      outProbe?.videoCodec === 'h264' &&
+      (!outProbe?.pixFmt || outProbe.pixFmt === 'yuv420p') &&
+      (!outProbe?.hasAudio || outProbe.audioCodec === 'aac') &&
+      hasMp4FastStart(outPath);
+    if (!outValid || !outProbe) {
       try {
         fs.unlinkSync(outPath);
       } catch {
@@ -527,7 +636,7 @@ export async function ensurePlayableWhatsAppMp4(
         durationSec: probe.durationSec,
         action,
         probe,
-        error: 'FFmpeg produced an invalid or unreadable MP4 output (original preserved).',
+        error: 'FFmpeg produced an invalid, incompatible, or non-faststart MP4 output (original preserved).',
       };
     }
     return {
@@ -653,6 +762,139 @@ export async function fetchValidatedImage(
   return { buffer: res.buffer, mimeType: sig.mimeType, ext: sig.ext };
 }
 
+/**
+ * Streams a public media URL directly to disk inside an isolated temp directory
+ * (no unlimited RAM buffering) and validates file signature before returning.
+ */
+export async function fetchValidatedMediaToFile(
+  rawUrl: string,
+  targetDir: string,
+  opts?: { maxBytes?: number; timeoutMs?: number; fetchImpl?: FetchLike; expectedKind?: 'VIDEO' | 'IMAGE' }
+): Promise<{ filePath: string; sizeBytes: number; signature: MediaSignatureResult; contentType: string }> {
+  const maxBytes = opts?.maxBytes ?? 60 * 1024 * 1024;
+  const timeoutMs = opts?.timeoutMs ?? 30_000;
+  const fetchFn: FetchLike = opts?.fetchImpl ?? ((u, init) => fetch(u, init));
+  let currentUrl = rawUrl;
+
+  for (let hop = 0; hop <= 3; hop += 1) {
+    const check = validateExternalHttpUrl(currentUrl);
+    if (!check.ok) {
+      throw new Error(`SSRF check blocked URL: ${check.error}`);
+    }
+    const res = await fetchFn(check.url.toString(), {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { 'User-Agent': DEFAULT_PUBLIC_UA },
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) throw new Error(`Redirect (${res.status}) missing Location header.`);
+      currentUrl = new URL(loc, check.url).toString();
+      continue;
+    }
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const cl = Number(res.headers.get('content-length') ?? 0);
+    if (cl > maxBytes) {
+      throw new Error(`Media exceeds max size limit (${Math.round(cl / 1024 / 1024)} MB).`);
+    }
+
+    const tmpPath = path.join(targetDir, `dl-${crypto.randomBytes(6).toString('hex')}.bin`);
+    const fd = fs.openSync(tmpPath, 'w', 0o600);
+    let total = 0;
+    try {
+      if (res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader();
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value) {
+            total += value.byteLength;
+            if (total > maxBytes) {
+              await reader.cancel().catch(() => undefined);
+              throw new Error(`Media exceeded max size limit (${Math.round(maxBytes / 1024 / 1024)} MB).`);
+            }
+            fs.writeSync(fd, value);
+          }
+        }
+      } else {
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.byteLength > maxBytes) {
+          throw new Error(`Media exceeded max size limit (${Math.round(maxBytes / 1024 / 1024)} MB).`);
+        }
+        total = buf.byteLength;
+        fs.writeSync(fd, buf);
+      }
+    } catch (err) {
+      fs.closeSync(fd);
+      fs.promises.unlink(tmpPath).catch(() => undefined);
+      throw err;
+    }
+    fs.closeSync(fd);
+
+    const sig = detectMediaFileSignature(tmpPath);
+    if (!sig.valid || (opts?.expectedKind === 'VIDEO' && sig.kind !== 'VIDEO' && sig.kind !== 'GIF') || (opts?.expectedKind === 'IMAGE' && sig.kind !== 'IMAGE' && sig.kind !== 'GIF')) {
+      fs.promises.unlink(tmpPath).catch(() => undefined);
+      throw new Error(`Fetched resource failed signature validation (${sig.mimeType}).`);
+    }
+    const finalPath = path.join(targetDir, `media-${crypto.randomBytes(6).toString('hex')}.${sig.ext}`);
+    fs.renameSync(tmpPath, finalPath);
+    return {
+      filePath: finalPath,
+      sizeBytes: total,
+      signature: sig,
+      contentType: (res.headers.get('content-type') ?? '').toLowerCase(),
+    };
+  }
+  throw new Error('Too many redirects while fetching public media.');
+}
+
+/**
+ * Extracts a balanced JSON array/object starting at `startIndex` while safely respecting
+ * quoted string literals and backslash escapes (avoids nested-bracket regex truncation).
+ */
+function extractBalancedJsonValue(source: string, startIndex: number): string | null {
+  const open = source[startIndex];
+  const close = open === '[' ? ']' : open === '{' ? '}' : null;
+  if (!close) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = startIndex; i < source.length; i += 1) {
+    const ch = source[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === open) depth += 1;
+    else if (ch === close) {
+      depth -= 1;
+      if (depth === 0) return source.slice(startIndex, i + 1);
+    }
+  }
+  return null;
+}
+
+function findJsonArrayAfterKey(source: string, keyRegex: RegExp): string | null {
+  const match = keyRegex.exec(source);
+  if (!match) return null;
+  const start = source.indexOf('[', match.index + match[0].length - 1);
+  if (start < 0) return null;
+  return extractBalancedJsonValue(source, start);
+}
+
 function unescapeJsonUrl(raw: string): string {
   return raw
     .replace(/\\u002F/gi, '/')
@@ -701,9 +943,11 @@ export function parseTikTokPhotoHtml(html: string): CarouselResolutionResult {
       const detail = scope?.['webapp.video-detail'] as Record<string, unknown> | undefined;
       const itemInfo = detail?.itemInfo as Record<string, unknown> | undefined;
       const itemStruct = itemInfo?.itemStruct as Record<string, unknown> | undefined;
-      const imagePost = itemStruct?.imagePost as { images?: Array<{ imageURL?: { urlList?: string[] } }> } | undefined;
+      const imagePost = itemStruct?.imagePost as {
+        images?: Array<{ imageURL?: { urlList?: string[] }; displayImage?: { urlList?: string[] } }>;
+      } | undefined;
       for (const img of imagePost?.images ?? []) {
-        pushUrl(img?.imageURL?.urlList?.[0]);
+        pushUrl(img?.imageURL?.urlList?.[0] ?? img?.displayImage?.urlList?.[0]);
       }
       if (urls.length === 0 && (itemStruct?.privateItem === true || detail?.statusCode === 10204)) {
         return {
@@ -718,11 +962,33 @@ export function parseTikTokPhotoHtml(html: string): CarouselResolutionResult {
         };
       }
     } catch {
-      // fall through to safe regex fallback below
+      // fall through to SIGI_STATE / regex fallback below
     }
   }
 
-  // Fallback for SIGI_STATE / imagePost JSON snippets in public HTML
+  // Fallback for SIGI_STATE (ItemModule) public JSON payloads
+  if (urls.length === 0) {
+    const sigiMatch = html.match(/<script[^>]+id="SIGI_STATE"[^>]*>([\s\S]*?)<\/script>/i);
+    if (sigiMatch?.[1]) {
+      try {
+        const sigi = JSON.parse(sigiMatch[1]) as {
+          ItemModule?: Record<string, {
+            imagePost?: { images?: Array<{ imageURL?: { urlList?: string[] }; displayImage?: { urlList?: string[] } }> };
+          }>;
+        };
+        for (const item of Object.values(sigi.ItemModule ?? {})) {
+          for (const img of item?.imagePost?.images ?? []) {
+            pushUrl(img?.imageURL?.urlList?.[0] ?? img?.displayImage?.urlList?.[0]);
+          }
+          if (urls.length > 0) break;
+        }
+      } catch {
+        // fall through to regex fallback
+      }
+    }
+  }
+
+  // Fallback for inline imagePost JSON snippets in public HTML
   if (urls.length === 0) {
     const imgUrlMatches = html.matchAll(/"imageURL"\s*:\s*\{\s*"urlList"\s*:\s*\[\s*"([^"]+)"/gi);
     for (const m of imgUrlMatches) {
@@ -826,11 +1092,11 @@ export function parseInstagramMediaHtml(
     items.push({ index: items.length + 1, url: clean, kind });
   };
 
-  // 1. Carousel nodes (`edge_sidecar_to_children`)
-  const sidecarMatch = html.match(/"edge_sidecar_to_children"\s*:\s*\{\s*"edges"\s*:\s*(\[[\s\S]*?\])\s*\}/);
-  if (sidecarMatch?.[1]) {
+  // 1. Carousel nodes (`edge_sidecar_to_children`) using balanced bracket parsing
+  const sidecarJson = findJsonArrayAfterKey(html, /"edge_sidecar_to_children"\s*:\s*\{\s*"edges"\s*:\s*\[/);
+  if (sidecarJson) {
     try {
-      const edges = JSON.parse(sidecarMatch[1]) as Array<{
+      const edges = JSON.parse(sidecarJson) as Array<{
         node?: { is_video?: boolean; video_url?: string; display_url?: string };
       }>;
       for (const edge of edges) {
@@ -842,7 +1108,32 @@ export function parseInstagramMediaHtml(
         }
       }
     } catch {
-      // fall through to direct key scan
+      // fall through to carousel_media / direct key scan
+    }
+  }
+
+  // 1b. Newer Instagram `carousel_media` structure (preserves exact order & mixed video/image slides)
+  if (items.length === 0) {
+    const carouselJson = findJsonArrayAfterKey(html, /"carousel_media"\s*:\s*\[/);
+    if (carouselJson) {
+      try {
+        const mediaList = JSON.parse(carouselJson) as Array<{
+          media_type?: number;
+          video_versions?: Array<{ url?: string }>;
+          image_versions2?: { candidates?: Array<{ url?: string }> };
+        }>;
+        for (const entry of mediaList) {
+          const videoUrl = entry?.video_versions?.[0]?.url;
+          const imageUrl = entry?.image_versions2?.candidates?.[0]?.url;
+          if ((entry?.media_type === 2 || videoUrl) && videoUrl) {
+            pushItem(videoUrl, 'VIDEO');
+          } else if (imageUrl) {
+            pushItem(imageUrl, 'IMAGE');
+          }
+        }
+      } catch {
+        // fall through to direct key scan
+      }
     }
   }
 
