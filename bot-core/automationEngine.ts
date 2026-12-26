@@ -17,6 +17,68 @@ export function isPlaceholderOwnerNumber(raw: string | null | undefined): boolea
   return false;
 }
 
+const MAX_AUTOMATION_REGEX_LENGTH = 128;
+
+/**
+ * Rejects oversized, backreference, or nested-quantifier regex patterns so a
+ * malformed user automation rule cannot stall the Node.js event loop.
+ */
+export function isSafeRegexPattern(pattern: string): boolean {
+  if (!pattern || pattern.length > MAX_AUTOMATION_REGEX_LENGTH) return false;
+  // Reject backreferences which can force exponential backtracking
+  if (/\\[1-9]/.test(pattern)) return false;
+
+  const groupHasQuantifier: boolean[] = [];
+  let inCharClass = false;
+  let escaped = false;
+
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '[') {
+      inCharClass = true;
+      continue;
+    }
+    if (ch === ']') {
+      inCharClass = false;
+      continue;
+    }
+    if (inCharClass) continue;
+
+    if (ch === '(') {
+      groupHasQuantifier.push(false);
+      continue;
+    }
+    if (ch === ')') {
+      const innerHadQuant = groupHasQuantifier.pop() ?? false;
+      const next = pattern[i + 1];
+      const quantifiedGroup = next === '+' || next === '*' || next === '{';
+      if (quantifiedGroup) {
+        if (innerHadQuant) return false;
+        if (groupHasQuantifier.length > 0) {
+          groupHasQuantifier[groupHasQuantifier.length - 1] = true;
+        }
+      }
+      continue;
+    }
+    if (ch === '+' || ch === '*' || ch === '{') {
+      const prev = pattern[i - 1];
+      if (prev === '+' || prev === '*') return false;
+      if (groupHasQuantifier.length > 0) {
+        groupHasQuantifier[groupHasQuantifier.length - 1] = true;
+      }
+    }
+  }
+  return true;
+}
+
 export function normalizeBareJid(jid: string | null | undefined): string | null {
   if (!jid || typeof jid !== 'string') return null;
   const trimmed = jid.trim();
@@ -245,10 +307,14 @@ export function evaluateAutomationRules(
     } else if (rule.matchType === 'starts_with') {
       matched = lower.startsWith(kw.toLowerCase());
     } else if (rule.matchType === 'regex') {
-      try {
-        matched = new RegExp(kw, 'i').test(text);
-      } catch {
+      if (!isSafeRegexPattern(kw)) {
         matched = false;
+      } else {
+        try {
+          matched = new RegExp(kw, 'i').test(text);
+        } catch {
+          matched = false;
+        }
       }
     } else {
       matched = lower.includes(kw.toLowerCase());

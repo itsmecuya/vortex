@@ -567,6 +567,13 @@ export interface PluginCommandContext {
   rawMessage?: unknown;
   capabilities: BotPlatformCapabilities;
   geminiApiKey: string | null;
+  aiGenerate?: (input: { prompt: string; systemInstruction: string; isPrivateChat: boolean }) => Promise<{
+    ok: boolean;
+    text: string | null;
+    providerId?: string | null;
+    model?: string | null;
+    error?: string;
+  }>;
   reply: (text: string) => Promise<void>;
   sendMedia: (payload: {
     kind: 'image' | 'video' | 'audio' | 'sticker' | 'document';

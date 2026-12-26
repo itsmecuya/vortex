@@ -15,7 +15,6 @@ import type { Language } from '../core/designTokens';
 import {
   vortexApi,
   type AccountWithRuntimeDto,
-  type ReadReceiptPolicy,
   type SystemCapacityDto,
 } from '../core/apiClient';
 import { GlassCard } from './LiquidGlass';
@@ -345,36 +344,25 @@ export function AccountsView({
                     </label>
                     <div className="flex flex-wrap gap-2">
                       <select
-                        value={acc.config.readReceiptPolicy}
-                        onChange={(e) => {
-                          const policy = e.target.value as ReadReceiptPolicy;
-                          void runAction(
-                            acc.id,
-                            () => vortexApi.setReadReceiptPolicy(acc.id, policy).then(() => undefined),
-                            isId ? `Kebijakan diperbarui ke "${policy}".` : `Policy updated to "${policy}".`
-                          );
-                        }}
-                        className="h-9 px-3 rounded-xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-xs text-[var(--md-on-surface)]"
+                        value="never"
+                        disabled
+                        className="h-9 px-3 rounded-xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-xs text-[var(--md-on-surface)] opacity-75 cursor-not-allowed"
                       >
-                        <option value="never">never ({isId ? 'tidak pernah kirim' : 'strictly off'})</option>
-                        <option value="manual">manual ({isId ? 'hanya klik manual' : 'manual button only'})</option>
-                        <option value="auto_commands">auto_commands ({isId ? 'khusus command bot' : 'bot commands only'})</option>
-                        <option value="auto_all">auto_all ({isId ? 'semua pesan masuk' : 'all incoming messages'})</option>
+                        <option value="never">never ({isId ? 'dikunci ketat' : 'strictly locked'})</option>
                       </select>
 
                       <select
-                        value={acc.config.readReceiptsPrivacySync}
+                        value={acc.config.readReceiptsPrivacySync === 'all' ? 'default' : acc.config.readReceiptsPrivacySync}
                         onChange={(e) => {
-                          const privacySync = e.target.value as 'default' | 'all' | 'none';
+                          const privacySync = e.target.value as 'default' | 'none';
                           void runAction(acc.id, () =>
-                            vortexApi.setReadReceiptPolicy(acc.id, acc.config.readReceiptPolicy, privacySync).then(() => undefined)
+                            vortexApi.setReadReceiptPolicy(acc.id, 'never', privacySync).then(() => undefined)
                           );
                         }}
                         className="h-9 px-3 rounded-xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-xs text-[var(--md-on-surface)]"
                       >
                         <option value="default">{isId ? 'Privasi WA: bawaan' : 'WA privacy: default'}</option>
                         <option value="none">{isId ? 'Privasi WA: sembunyikan' : 'WA privacy: none'}</option>
-                        <option value="all">{isId ? 'Privasi WA: tampilkan' : 'WA privacy: all'}</option>
                       </select>
                     </div>
                   </div>
@@ -406,10 +394,11 @@ export function AccountsView({
                           runAction(
                             acc.id,
                             async () => {
-                              await vortexApi.setAccountGeminiKey(acc.id, geminiDrafts[acc.id] ?? null);
+                              const draft = geminiDrafts[acc.id]?.trim() || null;
+                              await vortexApi.setAccountGeminiKey(acc.id, draft);
                               setGeminiDrafts((prev) => ({ ...prev, [acc.id]: '' }));
                             },
-                            isId ? 'Gemini API key disimpan terenkripsi.' : 'Encrypted Gemini API key updated.'
+                            isId ? 'Gemini API key diperbarui (terenkripsi).' : 'Encrypted Gemini API key updated.'
                           )
                         }
                         className="h-9 px-3 rounded-xl bg-[var(--md-secondary-container)] text-[var(--md-primary)] text-xs font-semibold cursor-pointer"
@@ -417,6 +406,11 @@ export function AccountsView({
                         {isId ? 'Simpan' : 'Save'}
                       </button>
                     </div>
+                    <p className="text-[11px] text-[var(--md-on-surface-muted)]">
+                      {isId
+                        ? 'Untuk banyak provider (Groq, OpenRouter, Ollama, Custom), Test Connection, dan batas kuota, buka Settings → AI Intelligence → AI Provider Center.'
+                        : 'For multi-provider setup (Groq, OpenRouter, Ollama, Custom), Test Connection, and limits, open Settings → AI Intelligence → AI Provider Center.'}
+                    </p>
                   </div>
                 </div>
               </GlassCard>

@@ -215,29 +215,22 @@ export function createCorePlugins(db?: VortexDatabase): VortexPlugin[] {
     commands: [
       {
         name: 'receipts',
-        description: 'Inspect or update read receipt policy (never | manual | auto_commands | auto_all).',
-        usage: '.receipts [never|manual|auto_commands|auto_all]',
+        description: 'Inspect read receipt policy (strictly locked to never).',
+        usage: '.receipts',
         category: 'Privacy',
         permission: 'owner',
         handler: async (ctx) => {
           const next = (ctx.args[0] || '').toLowerCase();
-          if (!next) {
+          if (next && next !== 'never') {
             await ctx.reply(
-              `Read receipt policy: ${ctx.config.readReceiptPolicy}\nStudio Inbox never sends read receipts automatically.`
+              'Read receipt policy is strictly locked to "never". WA AGENT never sends WhatsApp read receipts.'
             );
             return;
           }
-          if (
-            next !== 'never' &&
-            next !== 'manual' &&
-            next !== 'auto_commands' &&
-            next !== 'auto_all'
-          ) {
-            await ctx.reply('Valid values: never | manual | auto_commands | auto_all');
-            return;
-          }
-          ctx.updateConfig({ readReceiptPolicy: next });
-          await ctx.reply(`Read receipt policy set to "${next}".`);
+          ctx.updateConfig({ readReceiptPolicy: 'never', autoReadStatus: false });
+          await ctx.reply(
+            'Read receipt policy: never (locked)\nWA AGENT never sends automatic or manual read receipts, and Studio Inbox only updates local state.'
+          );
         },
       },
       {
@@ -397,9 +390,9 @@ export function createCorePlugins(db?: VortexDatabase): VortexPlugin[] {
         permission: 'all',
         requires: ['gemini'],
         handler: async (ctx) => {
-          if (!ctx.geminiApiKey) {
+          if (!ctx.aiGenerate && !ctx.geminiApiKey) {
             await ctx.reply(
-              'AI module is optional and currently disabled (no Gemini API key configured). All non-AI bot features remain active.'
+              'AI module is optional and currently unconfigured. Open Settings → AI Intelligence → AI Provider Center to add a free or BYOK provider. All non-AI bot features remain active.'
             );
             return;
           }
@@ -435,11 +428,28 @@ export function createCorePlugins(db?: VortexDatabase): VortexPlugin[] {
             await ctx.reply(`Usage: ${ctx.prefix}ai <your question>`);
             return;
           }
-          const client = new GoogleGenAI({ apiKey: ctx.geminiApiKey });
+          const sysInst = `You are ${ctx.config.aiName}, an optional AI assistant inside the ${ctx.config.botName} WhatsApp bot. Be concise, accurate, and helpful.`;
+          if (ctx.aiGenerate) {
+            const routed = await ctx.aiGenerate({
+              prompt: prompt.slice(0, 2000),
+              systemInstruction: sysInst,
+              isPrivateChat: !ctx.isGroup,
+            });
+            if (!routed.ok || !routed.text) {
+              await ctx.reply(routed.error || 'No eligible AI provider is available right now.');
+              return;
+            }
+            await ctx.reply(routed.text);
+            return;
+          }
+          const client = new GoogleGenAI({
+            apiKey: ctx.geminiApiKey!,
+            httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+          });
           const interaction = await client.interactions.create({
             model: 'gemini-helium',
             input: prompt.slice(0, 2000),
-            system_instruction: `You are ${ctx.config.aiName}, an optional AI assistant inside the ${ctx.config.botName} WhatsApp bot. Be concise, accurate, and helpful.`,
+            system_instruction: sysInst,
             generation_config: { thinking_level: 'low' },
             store: false,
           });

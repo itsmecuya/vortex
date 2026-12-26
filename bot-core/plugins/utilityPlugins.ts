@@ -124,7 +124,7 @@ export function createUtilityPlugins(db: VortexDatabase): VortexPlugin[] {
             }
           }
 
-          // Preferred upstream-parity path: vocache -> msgcache original -> stripped quote -> relayMessage fallback
+          // Preferred resolution path: vocache -> msgcache original -> stripped quote (no speculative relayMessage fallback)
           if (ctx.resolveViewOnceMedia) {
             const resolved = await ctx.resolveViewOnceMedia(ctx.quoted?.waMessageId);
             if (resolved) {
@@ -160,39 +160,12 @@ export function createUtilityPlugins(db: VortexDatabase): VortexPlugin[] {
                 return;
               }
 
-              // Fallback: server-side relay copy without viewOnce flag (only when payload metadata is actually valid/available)
-              if (
-                resolved.status !== 'PAYLOAD_UNAVAILABLE' &&
-                resolved.rawMediaNode &&
-                resolved.mediaKeyField &&
-                ctx.relayMediaCopy
-              ) {
-                try {
-                  const relayed = await ctx.relayMediaCopy(target, resolved.mediaKeyField, resolved.rawMediaNode);
-                  if (!relayed?.confirmed || !relayed.messageId) {
-                    await ctx.reply(
-                      `[DELIVERY_FAILED] Relay copy ${resolved.type} gagal dikonfirmasi WhatsApp ke tujuan (${target}). ${relayed?.error ?? ''}`
-                    );
-                    return;
-                  }
-                  if (toOwner && target !== ctx.chatId) {
-                    await ctx.reply(`Saved to your DM (id: ${relayed.messageId.slice(0, 10)}).`);
-                  }
-                  return;
-                } catch (relayErr) {
-                  const reason = relayErr instanceof Error ? relayErr.message : 'relay copy failed';
-                  await ctx.reply(
-                    `Could not save that ${resolved.type}: ${reason} (WhatsApp may have already deleted the file, view-once media expires quickly)`
-                  );
-                  return;
-                }
-              }
-
+              // Verified downloaded bytes are required — never speculatively relay raw/expired descriptors.
               const statusLabel = resolved.status ? ` [${resolved.status}]` : '';
               const detail = resolved.statusError
                 ? resolved.statusError
                 : 'no cached bytes or downloadable media key available (the bot must be online and linked when the view-once arrives).';
-              await ctx.reply(`Could not save that ${resolved.type}${statusLabel}: ${detail}`);
+              await ctx.reply(`Could not save that ${resolved.type}${statusLabel}: ${detail} No media was sent.`);
               return;
             }
           }

@@ -21,5 +21,6 @@ async function boot() {
 
 boot().catch((err) => {
   console.error('[wa-agent-android-entry] Fatal boot error:', err?.message || err);
-  process.exit(1);
+  // Avoid process.exit(1) inside embedded Javet Node Android so the host service can handle retries cleanly.
+  globalThis.__waAgentBootError = String(err?.message || err);
 });

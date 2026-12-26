@@ -65,18 +65,29 @@ class BotForegroundService : Service() {
         registerNetworkMonitor()
     }
 
+    private val commandEpoch = java.util.concurrent.atomic.AtomicInteger(0)
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val epoch = commandEpoch.incrementAndGet()
         if (intent?.action == ACTION_STOP) {
             setDesiredState(this, STATE_STOPPED)
             pollingActive = false
             mainHandler.removeCallbacks(statusPollRunnable)
-            // Persist desiredState=STOPPED inside SQLite best-effort before stopping Node
-            ioExecutor.execute {
+            // Persist desiredState=STOPPED inside SQLite on a dedicated thread before terminating Node
+            // so ioExecutor.shutdownNow() in onDestroy() cannot drop the request.
+            val currentRuntime = runtime
+            Thread({
                 postLocalJson("/api/system/stop-all", "{}")
+                mainHandler.post {
+                    if (commandEpoch.get() != epoch) return@post
+                    currentRuntime?.stop()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            }, "wa-agent-stop-persist").apply {
+                isDaemon = true
+                start()
             }
-            runtime?.stop()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
             return START_NOT_STICKY
         }
 
@@ -117,6 +128,7 @@ class BotForegroundService : Service() {
         pollingActive = false
         mainHandler.removeCallbacks(statusPollRunnable)
         runtime?.stop()
+        stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf(startId)
     }
 
@@ -184,6 +196,11 @@ class BotForegroundService : Service() {
 
     private fun classifyCapabilities(caps: NetworkCapabilities): String {
         if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return "offline"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        ) {
+            return "offline"
+        }
         return when {
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
@@ -312,7 +329,7 @@ class BotForegroundService : Service() {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString(KEY_DESIRED_STATE, normalized)
-                .apply()
+                .commit()
         }
 
         fun getLastNetworkState(context: Context): String {

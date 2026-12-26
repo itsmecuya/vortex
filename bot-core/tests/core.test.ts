@@ -233,17 +233,19 @@ test('SQLite persistence, deduplication, multi-account isolation & read-receipt 
     assert.ok(view?.items[0].viewedInInboxAt);
     assert.equal(view?.items[0].receiptSentAt, null);
 
-    // Policy governance checks
+    // Strict NEVER compliance checks — no read receipts under any policy value
     assert.equal(canManualMarkRead('never').allowed, false);
-    assert.equal(canManualMarkRead('manual').allowed, true);
+    assert.equal(canManualMarkRead('manual').allowed, false);
     assert.equal(shouldAutoSendReceipt('never', true, false), false);
     assert.equal(shouldAutoSendReceipt('manual', true, false), false);
-    assert.equal(shouldAutoSendReceipt('auto_commands', true, false), true);
+    assert.equal(shouldAutoSendReceipt('auto_commands', true, false), false);
     assert.equal(shouldAutoSendReceipt('auto_commands', false, false), false);
-    assert.equal(shouldAutoSendReceipt('auto_all', false, false), true);
+    assert.equal(shouldAutoSendReceipt('auto_all', false, false), false);
     assert.equal(buildStudioReadReceiptStatus('never', false).studioNeverSendsReadReceipts, true);
+    assert.equal(buildStudioReadReceiptStatus('auto_all', true).policy, 'never');
+    assert.equal(buildStudioReadReceiptStatus('auto_all', true).autoReadStatusEnabled, false);
 
-    // Group participant key included in Baileys readMessages keys
+    // Group participant key helper remains pure and never invokes sock.readMessages()
     const keys = buildReadReceiptKeys(db.getMessagesPendingReadReceipt('acc-one', 'group1@g.us'));
     assert.deepEqual(keys, [
       { remoteJid: 'group1@g.us', id: 'WA-ABC-1', participant: '628111@s.whatsapp.net' },

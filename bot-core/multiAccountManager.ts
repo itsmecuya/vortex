@@ -20,6 +20,7 @@ import { buildAllVortexPlugins } from './plugins/index.ts';
 import { resolveSafeSubpath, sanitizeAccountId } from './security.ts';
 import { WhatsAppAccountRuntime } from './whatsappRuntime.ts';
 import { runDependencyHealthCheck, type DependencyHealthReport } from './dependencyHealth.ts';
+import { AiEcosystemService } from './aiEcosystem.ts';
 
 export interface SystemCapacityInfo {
   totalMemoryMb: number;
@@ -73,6 +74,7 @@ export class MultiAccountManager {
   public readonly media: MediaEngine;
   public readonly plugins: PluginEngine;
   public readonly inbox: StudioInboxService;
+  public readonly ai: AiEcosystemService;
 
   private runtimes = new Map<string, WhatsAppAccountRuntime>();
   private subscribers = new Set<(ev: VortexEvent) => void>();
@@ -90,6 +92,7 @@ export class MultiAccountManager {
     this.plugins = new PluginEngine(this.logger);
     this.plugins.registerAll(buildAllVortexPlugins({ db: this.db, media: this.media }));
     this.inbox = new StudioInboxService(this.db);
+    this.ai = new AiEcosystemService(this.db, this.logger);
 
     this.unsubscribeLog = this.logger.subscribe((entry) => {
       this.emit({ type: 'log', data: entry });
@@ -133,6 +136,7 @@ export class MultiAccountManager {
         logger: this.logger,
         plugins: this.plugins,
         media: this.media,
+        ai: this.ai,
         events: {
           onSnapshot: (snap) => this.emit({ type: 'snapshot', data: snap }),
           onMessage: (msg) => this.emit({ type: 'message', data: msg }),

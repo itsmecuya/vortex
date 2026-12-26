@@ -93,13 +93,22 @@ class JavetNodeRuntime(private val context: Context) {
         }
     }
 
+    @Synchronized
     fun stop() {
         running.set(false)
+        val thread = workerThread
         try {
             nodeRuntime?.terminateExecution()
         } catch (_: Exception) {
         }
-        workerThread?.interrupt()
+        thread?.interrupt()
+        if (thread != null && Thread.currentThread() !== thread) {
+            try {
+                thread.join(1000L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
         workerThread = null
     }
 

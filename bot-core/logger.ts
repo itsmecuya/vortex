@@ -3,18 +3,23 @@ import type { LogEntry, LogLevel } from './types.ts';
 const SECRET_PATTERNS: Array<{ pattern: RegExp; replacement: string }> = [
   { pattern: /VORTEX:~[A-Za-z0-9+/=_-]+/g, replacement: 'VORTEX:~[REDACTED_SESSION]' },
   { pattern: /AIza[0-9A-Za-z_-]{20,}/g, replacement: '[REDACTED_GOOGLE_KEY]' },
+  { pattern: /sk-or-v1-[A-Za-z0-9_-]{16,}/g, replacement: '[REDACTED_OPENROUTER_KEY]' },
   { pattern: /sk-[A-Za-z0-9_-]{16,}/g, replacement: '[REDACTED_API_KEY]' },
+  { pattern: /gsk_[A-Za-z0-9]{16,}/g, replacement: '[REDACTED_GROQ_KEY]' },
+  { pattern: /hf_[A-Za-z0-9]{16,}/g, replacement: '[REDACTED_HF_TOKEN]' },
+  { pattern: /nvapi-[A-Za-z0-9_-]{16,}/g, replacement: '[REDACTED_NVIDIA_KEY]' },
+  { pattern: /csk-[A-Za-z0-9_-]{16,}/g, replacement: '[REDACTED_CEREBRAS_KEY]' },
   { pattern: /ghp_[A-Za-z0-9]{20,}/g, replacement: '[REDACTED_GH_TOKEN]' },
   { pattern: /github_pat_[A-Za-z0-9_]{20,}/g, replacement: '[REDACTED_GH_TOKEN]' },
   { pattern: /Bearer\s+[A-Za-z0-9._-]{16,}/gi, replacement: 'Bearer [REDACTED_TOKEN]' },
   {
     pattern:
-      /("(?:noiseKey|signedIdentityKey|signedPreKey|advSecretKey|pairingCode|password|apiKey|geminiApiKey|authToken|accessToken|privateKey|secret|creds)"\s*:\s*")[^"]+(")/gi,
+      /("(?:noiseKey|signedIdentityKey|signedPreKey|advSecretKey|pairingCode|password|apiKey|geminiApiKey|authToken|accessToken|privateKey|secret|creds|x-api-key|api-key)"\s*:\s*")[^"]+(")/gi,
     replacement: '$1[REDACTED]$2',
   },
   {
     pattern:
-      /((?:api[_-]?key|auth[_-]?token|access[_-]?token|pairing[_-]?code|password|secret|private[_-]?key)\s*[=:]\s*)([^\s,;]+)/gi,
+      /((?:api[_-]?key|x-api-key|x-goog-api-key|auth[_-]?token|access[_-]?token|pairing[_-]?code|password|secret|private[_-]?key)\s*[=:]\s*)([^\s,;]+)/gi,
     replacement: '$1[REDACTED]',
   },
 ];

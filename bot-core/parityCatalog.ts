@@ -242,7 +242,7 @@ export const PASSIVE_RUNTIME_FEATURES: Array<{
     handler: 'whatsappRuntime.ts:handleMessagesUpsert (status@broadcast)',
     dependencies: ['baileys'],
     needsLiveWhatsApp: true,
-    notes: 'Caches status metadata and invokes sock.readMessages only when autoReadStatus is true (default OFF).',
+    notes: 'Caches status metadata locally only. Strict compliance: readMessages() is removed and never invoked even if legacy config stored autoReadStatus=true.',
   },
   {
     key: 'governance:readreceipts',

@@ -8,6 +8,7 @@ import { GoogleGenAI } from '@google/genai';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import {
+  AiSpecializedService,
   buildAiProviderStatus,
   buildParityInventory,
   canonicalizePhoneDigits,
@@ -24,6 +25,7 @@ import {
   VERIFIED_CUYARA_CHANNELS,
   type AccessListFeature,
   type AccessListType,
+  type AiFeatureKey,
   type LogLevel,
   type MessageKind,
   type PluginCommandContext,
@@ -961,12 +963,21 @@ export async function createApp(options?: {
       return;
     }
     const patchData = { ...parsed.data };
-    if (patchData.config && typeof patchData.config.ownerNumber === 'string') {
-      const trimmedOwner = patchData.config.ownerNumber.trim();
+    if (patchData.config) {
       patchData.config = {
         ...patchData.config,
-        ownerNumber: trimmedOwner ? canonicalizePhoneDigits(trimmedOwner) || trimmedOwner : '',
+        readReceiptPolicy: 'never',
+        autoReadStatus: false,
+        readReceiptsPrivacySync:
+          patchData.config.readReceiptsPrivacySync === 'all' ? 'default' : patchData.config.readReceiptsPrivacySync,
       };
+      if (typeof patchData.config.ownerNumber === 'string') {
+        const trimmedOwner = patchData.config.ownerNumber.trim();
+        patchData.config = {
+          ...patchData.config,
+          ownerNumber: trimmedOwner ? canonicalizePhoneDigits(trimmedOwner) || trimmedOwner : '',
+        };
+      }
     }
     const updated = manager.updateAccount(accountId, patchData);
     if (!updated) {
@@ -1084,9 +1095,22 @@ export async function createApp(options?: {
         res.status(400).json({ error: 'Invalid read receipt policy.' });
         return;
       }
+      if (parsed.data.policy !== 'never') {
+        res.status(403).json({
+          error: 'Read receipt policy is strictly locked to "never". WA AGENT never sends WhatsApp read receipts.',
+        });
+        return;
+      }
+      if (parsed.data.privacySync === 'all') {
+        res.status(403).json({
+          error: 'readReceiptsPrivacySync="all" is disabled under strict NEVER compliance.',
+        });
+        return;
+      }
       const updated = manager.updateAccount(accountId, {
         config: {
-          readReceiptPolicy: parsed.data.policy as ReadReceiptPolicy,
+          readReceiptPolicy: 'never',
+          autoReadStatus: false,
           ...(parsed.data.privacySync ? { readReceiptsPrivacySync: parsed.data.privacySync } : {}),
         },
       });
@@ -1094,9 +1118,9 @@ export async function createApp(options?: {
         res.status(404).json({ error: 'Account not found.' });
         return;
       }
-      if (parsed.data.privacySync && parsed.data.privacySync !== 'default') {
+      if (parsed.data.privacySync === 'none') {
         const rt = manager.getRuntime(accountId);
-        await rt?.syncReadReceiptsPrivacy(parsed.data.privacySync).catch(() => undefined);
+        await rt?.syncReadReceiptsPrivacy('none').catch(() => undefined);
       }
       res.json({
         account: updated,
@@ -1117,6 +1141,20 @@ export async function createApp(options?: {
       const keyRaw = (req.body as { apiKey?: string | null })?.apiKey;
       const value = typeof keyRaw === 'string' && keyRaw.trim() ? keyRaw.trim() : null;
       manager.db.setAccountGeminiKey(accountId, value);
+      if (value) {
+        manager.ai.saveProvider(accountId, {
+          id: 'gemini',
+          catalogId: 'gemini',
+          apiKey: value,
+          enabled: true,
+        });
+      } else if (manager.db.getAiProvider(accountId, 'gemini')) {
+        manager.ai.saveProvider(accountId, {
+          id: 'gemini',
+          catalogId: 'gemini',
+          apiKey: null,
+        });
+      }
       manager.logger.security(
         'SecretVault',
         value ? 'Stored encrypted per-account Gemini API key.' : 'Cleared per-account Gemini API key.',
@@ -1619,23 +1657,10 @@ export async function createApp(options?: {
     }
   });
 
-  api.post('/accounts/:id/chats/:chatId/mark-read', async (req: Request, res: Response) => {
-    try {
-      const accountId = sanitizeAccountId(String(req.params.id));
-      const chatId = decodeURIComponent(String(req.params.chatId));
-      const messageIds = Array.isArray((req.body as { messageIds?: unknown })?.messageIds)
-        ? (req.body as { messageIds: string[] }).messageIds.filter((x) => typeof x === 'string')
-        : undefined;
-      const rt = manager.getRuntime(accountId);
-      if (!rt) {
-        res.status(404).json({ error: 'Account not found.' });
-        return;
-      }
-      const result = await rt.markChatReadOnWhatsApp(chatId, messageIds);
-      res.json(result);
-    } catch (err) {
-      res.status(400).json({ error: sanitizeErrorMessage(err) });
-    }
+  api.post('/accounts/:id/chats/:chatId/mark-read', (_req: Request, res: Response) => {
+    res.status(403).json({
+      error: 'Read receipts are strictly disabled (policy: NEVER). WA AGENT never sends WhatsApp read receipts.',
+    });
   });
 
   api.get('/accounts/:id/avatar', async (req: Request, res: Response) => {
@@ -1699,8 +1724,558 @@ export async function createApp(options?: {
         res.status(404).json({ error: 'Account not found.' });
         return;
       }
-      const geminiConfigured = Boolean(process.env.GEMINI_API_KEY?.trim()) || account.hasCustomGeminiKey;
-      res.json(buildAiProviderStatus(geminiConfigured));
+      const overview = manager.ai.getOverview(accountId);
+      const base = buildAiProviderStatus(overview.connectedCount > 0);
+      res.json({
+        ...base,
+        reason:
+          overview.status === 'CONNECTED'
+            ? `${overview.connectedCount} provider AI terhubung dan terverifikasi.`
+            : overview.status === 'CONFIGURED'
+              ? `${overview.configuredCount} provider dikonfigurasi — jalankan Test Connection untuk memverifikasi.`
+              : overview.status === 'DISABLED'
+                ? 'AI dinonaktifkan oleh Emergency Disable.'
+                : base.reason,
+        status: overview.status,
+        configured: overview.configuredCount > 0,
+        connectedCount: overview.connectedCount,
+        configuredCount: overview.configuredCount,
+        routingMode: overview.settings.routingMode,
+        envGeminiPresent: overview.envGeminiPresent,
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  // --- AI Provider Center (Multi-Provider, Free-First, Encrypted BYOK) ---
+
+  const aiProviderSaveSchema = z
+    .object({
+      id: z.string().trim().min(1).max(48).optional(),
+      catalogId: z.string().trim().min(1).max(48),
+      displayName: z.string().trim().min(1).max(64).optional(),
+      baseUrl: z.string().trim().max(300).optional(),
+      authHeader: z.string().trim().max(40).optional(),
+      defaultModel: z.string().trim().min(1).max(128).optional(),
+      customModels: z.array(z.string().trim().min(1).max(128)).max(30).optional(),
+      apiKey: z.string().max(400).nullable().optional(),
+      enabled: z.boolean().optional(),
+      priority: z.number().int().min(1).max(999).optional(),
+      tierOverride: z.enum(['free', 'paid', 'trial', 'local', 'unknown']).nullable().optional(),
+      allowLocal: z.boolean().optional(),
+    })
+    .strict();
+
+  const aiSettingsPatchSchema = z
+    .object({
+      routingMode: z
+        .enum(['FREE_ONLY', 'FREE_FIRST', 'BALANCED', 'BEST_QUALITY', 'LOWEST_LATENCY', 'LOWEST_COST', 'MANUAL'])
+        .optional(),
+      allowPaidProvider: z.boolean().optional(),
+      autoPaidFallback: z.boolean().optional(),
+      requireUserApprovalForPaid: z.boolean().optional(),
+      defaultProviderId: z.string().trim().max(48).nullable().optional(),
+      dailyRequestLimit: z.number().int().min(1).max(100000).optional(),
+      monthlySpendingLimitUsd: z.number().min(0).max(10000).optional(),
+      emergencyDisableAi: z.boolean().optional(),
+      sharedApiKeyEnabled: z.boolean().optional(),
+      mode: z.enum(['PERSONAL', 'SAFE_SHARING']).optional(),
+      privacyExcludePrivateChats: z.boolean().optional(),
+      privacyRedactPii: z.boolean().optional(),
+      privacyRequireConsent: z.boolean().optional(),
+      featureRoutes: z
+        .record(
+          z.string(),
+          z.object({
+            enabled: z.boolean(),
+            providerId: z.string().trim().max(48).optional(),
+            modelId: z.string().trim().max(128).optional(),
+            fallbackProviderId: z.string().trim().max(48).optional(),
+            fallbackModelId: z.string().trim().max(128).optional(),
+            dailyLimit: z.number().int().min(1).max(10000).optional(),
+            monthlySpendLimitUsd: z.number().min(0).max(10000).optional(),
+            priority: z.number().int().min(1).max(999).optional(),
+          })
+        )
+        .optional(),
+    })
+    .strict();
+
+  api.get('/accounts/:id/ai/overview', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      res.json(manager.ai.getOverview(accountId));
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/ai/providers', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const parsed = aiProviderSaveSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid provider payload.' });
+        return;
+      }
+      const saved = manager.ai.saveProvider(accountId, parsed.data);
+      res.status(201).json({ provider: saved });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.patch('/accounts/:id/ai/providers/:providerId', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const providerId = String(req.params.providerId).trim().toLowerCase();
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const existing = manager.ai.listProviders(accountId).find((p) => p.id === providerId);
+      if (!existing) {
+        res.status(404).json({ error: 'AI provider not found.' });
+        return;
+      }
+      const parsed = aiProviderSaveSchema.partial().safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid provider update.' });
+        return;
+      }
+      const saved = manager.ai.saveProvider(accountId, {
+        ...parsed.data,
+        id: providerId,
+        catalogId: parsed.data.catalogId ?? existing.catalogId,
+      });
+      res.json({ provider: saved });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.delete('/accounts/:id/ai/providers/:providerId', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const providerId = String(req.params.providerId).trim().toLowerCase();
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      if (providerId === 'gemini') {
+        manager.db.setAccountGeminiKey(accountId, null);
+      }
+      const deleted = manager.ai.deleteProvider(accountId, providerId);
+      res.json({ ok: true, deleted });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/ai/providers/:providerId/test', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const providerId = String(req.params.providerId).trim().toLowerCase();
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const modelOverride =
+        typeof (req.body as { model?: unknown })?.model === 'string'
+          ? (req.body as { model: string }).model.trim()
+          : undefined;
+      const result = await manager.ai.testConnection(accountId, providerId, modelOverride);
+      res.status(result.ok ? 200 : 502).json(result);
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.put('/accounts/:id/ai/settings', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const parsed = aiSettingsPatchSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid AI settings payload.' });
+        return;
+      }
+      const settings = manager.ai.updateSettings(accountId, parsed.data);
+      res.json({ settings });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/ai/usage', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const onlyErrors = req.query.onlyErrors === '1' || req.query.onlyErrors === 'true';
+      const limit = Number(req.query.limit || 50);
+      res.json({
+        summary: manager.db.getAiUsageSummary(accountId),
+        logs: manager.db.listAiUsageLogs(accountId, { onlyErrors, limit }),
+        auditLogs: manager.db.listAiAuditLogs(accountId, 40),
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/ai/generate', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const schema = z.object({
+        feature: z.enum([
+          'general_chat',
+          'message_summarization',
+          'long_conversation_summary',
+          'smart_reply',
+          'translation',
+          'tone_rewrite',
+          'text_extraction',
+          'media_understanding',
+          'audio_transcription',
+          'audio_generation',
+          'document_analysis',
+          'semantic_search',
+          'reranking',
+          'automation_assistant',
+          'plugin_assistant',
+          'error_diagnosis',
+          'bot_config_assistant',
+          'inbox_organization',
+        ]),
+        prompt: z.string().trim().min(1).max(6000),
+        systemInstruction: z.string().max(1000).optional(),
+        providerId: z.string().trim().max(48).optional(),
+        modelId: z.string().trim().max(128).optional(),
+        isPrivateChat: z.boolean().optional(),
+        consentGranted: z.boolean().optional(),
+        allowPaidOverride: z.boolean().optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid AI generation payload.' });
+        return;
+      }
+      const result = await manager.ai.generate({
+        accountId,
+        ...parsed.data,
+      });
+      res.status(result.ok ? 200 : result.code === 'PAID_BLOCKED' || result.code === 'CONSENT_REQUIRED' || result.code === 'PRIVATE_CHAT_EXCLUDED' ? 403 : result.code === 'LIMIT_EXCEEDED' || result.code === 'SPEND_LIMIT_EXCEEDED' || result.code === 'RATE_LIMITED' ? 429 : 502).json(result);
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/ai/compatible-models', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const byFeature = manager.ai.getCompatibleModelsByFeature(accountId);
+      const feat = typeof req.query.feature === 'string' ? req.query.feature.trim() : '';
+      if (feat) {
+        if (!(feat in byFeature)) {
+          res.status(400).json({ error: `Unknown AI feature "${feat}".` });
+          return;
+        }
+        res.json({ feature: feat, models: byFeature[feat as AiFeatureKey] });
+        return;
+      }
+      res.json({ compatibleModelsByFeature: byFeature });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.delete('/accounts/:id/ai/features/:featureKey', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const featureKey = String(req.params.featureKey).trim() as AiFeatureKey;
+      const settings = manager.ai.resetFeatureRoute(accountId, featureKey);
+      res.json({ ok: true, settings });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  const aiSpecialized = new AiSpecializedService(manager.ai);
+
+  api.post('/accounts/:id/ai/specialized/:capability', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const capability = String(req.params.capability).trim();
+      const baseFields = {
+        providerId: z.string().trim().max(48).optional(),
+        modelId: z.string().trim().max(128).optional(),
+        isPrivateChat: z.boolean().optional(),
+        consentGranted: z.boolean().optional(),
+        allowPaidOverride: z.boolean().optional(),
+        timeoutMs: z.number().int().min(1000).max(60_000).optional(),
+      };
+
+      const sendResult = (result: { ok: boolean; code?: string }) => {
+        const status = result.ok
+          ? 200
+          : result.code === 'PAYLOAD_TOO_LARGE'
+            ? 413
+            : result.code === 'INVALID_INPUT' || result.code === 'UNSUPPORTED_MIME'
+              ? 400
+              : result.code === 'PAID_BLOCKED' ||
+                  result.code === 'CONSENT_REQUIRED' ||
+                  result.code === 'PRIVATE_CHAT_EXCLUDED' ||
+                  result.code === 'AI_DISABLED' ||
+                  result.code === 'FEATURE_DISABLED'
+                ? 403
+                : result.code === 'LIMIT_EXCEEDED' ||
+                    result.code === 'SPEND_LIMIT_EXCEEDED' ||
+                    result.code === 'RATE_LIMITED'
+                  ? 429
+                  : 502;
+        res.status(status).json(result);
+      };
+
+      if (capability === 'vision') {
+        const parsed = z
+          .object({ ...baseFields, imageBase64: z.string().min(1).max(7_500_000), mimeType: z.string().min(1).max(64), prompt: z.string().trim().min(1).max(2000) })
+          .strict()
+          .safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid vision payload.' });
+          return;
+        }
+        sendResult(await aiSpecialized.analyzeMedia({ accountId, ...parsed.data }));
+        return;
+      }
+
+      if (capability === 'audio_transcription') {
+        const parsed = z
+          .object({
+            ...baseFields,
+            audioBase64: z.string().min(1).max(7_800_000),
+            mimeType: z.string().min(1).max(64),
+            prompt: z.string().max(400).optional(),
+            language: z.string().max(10).optional(),
+          })
+          .strict()
+          .safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid audio transcription payload.' });
+          return;
+        }
+        sendResult(await aiSpecialized.transcribeAudio({ accountId, ...parsed.data }));
+        return;
+      }
+
+      if (capability === 'tts') {
+        const parsed = z
+          .object({ ...baseFields, text: z.string().trim().min(1).max(4000), voice: z.string().trim().max(64).optional() })
+          .strict()
+          .safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid TTS payload.' });
+          return;
+        }
+        sendResult(await aiSpecialized.synthesizeSpeech({ accountId, ...parsed.data }));
+        return;
+      }
+
+      if (capability === 'document') {
+        const parsed = z
+          .object({
+            ...baseFields,
+            documentBase64: z.string().min(1).max(7_500_000).optional(),
+            textContent: z.string().max(12_000).optional(),
+            mimeType: z.string().min(1).max(64),
+            prompt: z.string().trim().min(1).max(2000),
+          })
+          .strict()
+          .safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid document payload.' });
+          return;
+        }
+        sendResult(await aiSpecialized.analyzeDocument({ accountId, ...parsed.data }));
+        return;
+      }
+
+      if (capability === 'embedding') {
+        const parsed = z
+          .object({ ...baseFields, texts: z.array(z.string().min(1).max(2000)).min(1).max(32) })
+          .strict()
+          .safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid embedding payload.' });
+          return;
+        }
+        sendResult(await aiSpecialized.embedTexts({ accountId, ...parsed.data }));
+        return;
+      }
+
+      if (capability === 'rerank') {
+        const parsed = z
+          .object({
+            ...baseFields,
+            query: z.string().trim().min(1).max(1000),
+            documents: z.array(z.string().max(2000)).min(1).max(50),
+            topN: z.number().int().min(1).max(50).optional(),
+          })
+          .strict()
+          .safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid rerank payload.' });
+          return;
+        }
+        sendResult(await aiSpecialized.rerankDocuments({ accountId, ...parsed.data }));
+        return;
+      }
+
+      res.status(400).json({
+        error: `Unsupported specialized capability "${capability}". Allowed: vision, audio_transcription, tts, document, embedding, rerank.`,
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  // --- Server-Side Owner Permission Gate (backed by SQLite ai_permission_requests + ai_allow/ai_deny KV) ---
+
+  api.get('/accounts/:id/ai/permissions', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      res.json(manager.db.getAiPermissionState(accountId));
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/ai/permissions/requests', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const schema = z
+        .object({
+          senderJid: z.string().trim().min(3).max(128),
+          senderDigits: z.string().max(24).optional(),
+          chatId: z.string().max(128).optional(),
+          requestText: z.string().trim().min(1).max(300),
+          scope: z.enum(['ai_chat', 'ai_media', 'ai_tools']).default('ai_chat'),
+          expiresAt: z.number().int().positive().nullable().optional(),
+        })
+        .strict();
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid permission request payload.' });
+        return;
+      }
+      const created = manager.db.createAiPermissionRequest({
+        id: `perm-${crypto.randomUUID().slice(0, 8)}`,
+        accountId,
+        ...parsed.data,
+      });
+      res.status(201).json({ request: created, state: manager.db.getAiPermissionState(accountId) });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/ai/permissions/requests/:reqId/decide', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const reqId = String(req.params.reqId).trim();
+      const schema = z
+        .object({
+          decision: z.enum(['approved', 'denied', 'revoked']),
+        })
+        .strict();
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid decision payload.' });
+        return;
+      }
+      const decided = manager.db.decideAiPermissionRequest(accountId, reqId, parsed.data.decision, 'owner');
+      if (!decided) {
+        res.status(404).json({ error: 'Permission request not found.' });
+        return;
+      }
+      res.json({ ...decided, state: manager.db.getAiPermissionState(accountId) });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.delete('/accounts/:id/ai/permissions/rules/:target', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const target = String(req.params.target).trim();
+      if (!target) {
+        res.status(400).json({ error: 'Target identifier is required.' });
+        return;
+      }
+      const result = manager.db.removeAiPermissionRule(accountId, target);
+      res.json({ ...result, state: manager.db.getAiPermissionState(accountId) });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.delete('/accounts/:id/ai/permissions/requests/:reqId', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const reqId = String(req.params.reqId).trim();
+      const deleted = manager.db.deleteAiPermissionRequest(accountId, reqId);
+      res.json({ ok: true, deleted, state: manager.db.getAiPermissionState(accountId) });
     } catch (err) {
       res.status(400).json({ error: sanitizeErrorMessage(err) });
     }
@@ -1889,7 +2464,8 @@ export async function createApp(options?: {
   // --- Optional Gemini AI Test Endpoint (explicitly optional) ---
 
   api.post('/ai/chat', async (req: Request, res: Response) => {
-    const { message, aiName, botName, prefix, mode, language } = (req.body || {}) as {
+    const { accountId, message, aiName, botName, prefix, mode, language } = (req.body || {}) as {
+      accountId?: string;
       message?: string;
       aiName?: string;
       botName?: string;
@@ -1903,26 +2479,75 @@ export async function createApp(options?: {
       return;
     }
 
+    const safeAi = typeof aiName === 'string' && aiName.trim() ? aiName.trim().slice(0, 32) : 'Riri';
+    const safeBot = typeof botName === 'string' && botName.trim() ? botName.trim().slice(0, 32) : 'WA AGENT';
+    const safePrefix = typeof prefix === 'string' && prefix.trim() ? prefix.trim().slice(0, 4) : '.';
+    const safeMode = mode === 'public' ? 'public' : 'private';
+    const langHint = language === 'en' ? 'Reply concisely in English.' : 'Reply concisely in Indonesian.';
+    const sysInst = `You are ${safeAi}, the optional AI assistant inside ${safeBot} (prefix "${safePrefix}", mode "${safeMode}"). ${langHint}`;
+
+    // Route through per-account Free-First AI Ecosystem when an account exists
+    let targetAccountId: string | null = null;
+    if (typeof accountId === 'string' && accountId.trim()) {
+      try {
+        targetAccountId = sanitizeAccountId(accountId);
+      } catch {
+        res.status(400).json({ error: 'Invalid accountId.' });
+        return;
+      }
+    } else {
+      targetAccountId = manager.db.listAccounts()[0]?.id ?? null;
+    }
+
+    if (targetAccountId && manager.db.getAccount(targetAccountId)) {
+      const routed = await manager.ai.generate({
+        accountId: targetAccountId,
+        feature: 'general_chat',
+        prompt: trimmed,
+        systemInstruction: sysInst,
+        consentGranted: true,
+      });
+      if (!routed.ok || !routed.text) {
+        const httpStatus =
+          routed.code === 'NO_PROVIDER' || routed.code === 'AI_DISABLED'
+            ? 503
+            : routed.code === 'PAID_BLOCKED' || routed.code === 'CONSENT_REQUIRED'
+              ? 403
+              : routed.code === 'LIMIT_EXCEEDED' || routed.code === 'RATE_LIMITED'
+                ? 429
+                : 502;
+        res.status(httpStatus).json({
+          error: routed.error || 'No eligible AI provider configured.',
+          code: routed.code,
+          attemptedProviders: routed.attemptedProviders,
+        });
+        return;
+      }
+      res.json({
+        reply: routed.text,
+        providerId: routed.providerId,
+        model: routed.model,
+        tier: routed.tier,
+        latencyMs: routed.latencyMs,
+        aiName: safeAi,
+      });
+      return;
+    }
+
     const ai = getGeminiClient();
     if (!ai) {
       res.status(503).json({
         error:
-          'GEMINI_API_KEY is not configured. AI is optional — all core WhatsApp bot commands work without it.',
+          'No AI provider configured yet. Open Settings → AI Intelligence → AI Provider Center to connect a free or BYOK provider.',
       });
       return;
     }
 
     try {
-      const safeAi = typeof aiName === 'string' && aiName.trim() ? aiName.trim().slice(0, 32) : 'Riri';
-      const safeBot = typeof botName === 'string' && botName.trim() ? botName.trim().slice(0, 32) : 'WA AGENT';
-      const safePrefix = typeof prefix === 'string' && prefix.trim() ? prefix.trim().slice(0, 4) : '.';
-      const safeMode = mode === 'public' ? 'public' : 'private';
-      const langHint = language === 'en' ? 'Reply concisely in English.' : 'Reply concisely in Indonesian.';
-
       const interaction = await ai.interactions.create({
         model: 'gemini-helium',
         input: trimmed,
-        system_instruction: `You are ${safeAi}, the optional AI assistant inside ${safeBot} (prefix "${safePrefix}", mode "${safeMode}"). ${langHint}`,
+        system_instruction: sysInst,
         generation_config: { thinking_level: 'low' },
         store: false,
       });
@@ -1932,7 +2557,7 @@ export async function createApp(options?: {
         res.status(502).json({ error: 'AI returned an empty response.' });
         return;
       }
-      res.json({ reply, model: 'gemini-helium', aiName: safeAi });
+      res.json({ reply, providerId: 'gemini', model: 'gemini-helium', aiName: safeAi });
     } catch (err) {
       res.status(502).json({ error: `AI request failed: ${sanitizeErrorMessage(err)}` });
     }
@@ -2256,7 +2881,31 @@ export async function createApp(options?: {
           connectedAt: snapshot?.connectedAt ?? null,
           totalReconnects: snapshot?.totalReconnects ?? 0,
         },
-        ai: buildAiProviderStatus(Boolean(process.env.GEMINI_API_KEY?.trim()) || account.hasCustomGeminiKey),
+        ai: (() => {
+          const overview = manager.ai.getOverview(accountId);
+          const activeProvider =
+            overview.providers.find((p) => p.enabled && p.status === 'CONNECTED') ??
+            overview.providers.find((p) => p.enabled && (p.hasApiKey || p.allowLocal)) ??
+            null;
+          const base = buildAiProviderStatus(overview.connectedCount > 0 || overview.configuredCount > 0);
+          return {
+            ...base,
+            provider: activeProvider?.id ?? (overview.envGeminiPresent && overview.settings.mode === 'PERSONAL' ? 'gemini' : 'none'),
+            available:
+              overview.status !== 'DISABLED' &&
+              (overview.connectedCount > 0 ||
+                overview.configuredCount > 0 ||
+                (overview.envGeminiPresent && overview.settings.mode === 'PERSONAL')),
+            reason:
+              overview.status === 'DISABLED'
+                ? 'AI dinonaktifkan oleh Emergency Disable.'
+                : overview.status === 'CONNECTED'
+                  ? `${overview.connectedCount} provider AI terhubung (${activeProvider?.displayName ?? 'AI'}).`
+                  : overview.status === 'CONFIGURED'
+                    ? `${overview.configuredCount} provider dikonfigurasi — jalankan Test Connection.`
+                    : base.reason,
+          };
+        })(),
       });
     } catch (err) {
       res.status(400).json({ error: sanitizeErrorMessage(err) });

@@ -850,25 +850,17 @@ export function StudioInboxView({
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
-                    disabled={
-                      markingRead ||
-                      activeAccount.config.readReceiptPolicy === 'never' ||
-                      !isConnected
-                    }
+                    disabled
                     onClick={handleMarkRead}
                     title={
-                      activeAccount.config.readReceiptPolicy === 'never'
-                        ? isId
-                          ? 'Kebijakan tanda terima baca akun ini diatur ke "never"'
-                          : 'Read receipt policy is set to "never"'
-                        : isId
-                          ? 'Kirim tanda terima baca secara manual ke WhatsApp'
-                          : 'Manually send read receipts to WhatsApp'
+                      isId
+                        ? 'Dinonaktifkan — WA AGENT mengunci kebijakan tanda terima baca ke NEVER'
+                        : 'Disabled — WA AGENT strictly locks readReceiptPolicy to NEVER'
                     }
-                    className="h-8 px-3 rounded-xl bg-[var(--md-secondary-container)] text-[var(--md-primary)] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                    className="h-8 px-3 rounded-xl bg-[var(--md-secondary-container)] text-[var(--md-primary)] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 cursor-not-allowed whitespace-nowrap"
                   >
                     <CheckCheck className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">{isId ? 'Tandai Dibaca WA' : 'Mark Read WA'}</span>
+                    <span className="hidden sm:inline">{isId ? 'Read Receipt: NEVER' : 'Receipts: NEVER'}</span>
                   </button>
 
                   {confirmDelete ? (

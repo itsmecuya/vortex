@@ -151,15 +151,12 @@ export function ModerationSecurityView({
             </label>
             <select
               id="mod-receipt"
-              disabled={saving}
-              value={cfg.readReceiptPolicy}
+              disabled
+              value="never"
               onChange={(e) => void patchReceiptPolicy(e.target.value as ReadReceiptPolicy)}
-              className="h-9 px-3 rounded-xl bg-[var(--md-surface-container-low)] border border-[var(--lg-glass-border-strong)] text-xs font-mono text-[var(--md-on-surface)]"
+              className="h-9 px-3 rounded-xl bg-[var(--md-surface-container-low)] border border-[var(--lg-glass-border-strong)] text-xs font-mono text-[var(--md-on-surface)] opacity-75 cursor-not-allowed"
             >
-              <option value="never">never (default)</option>
-              <option value="manual">manual</option>
-              <option value="auto_commands">auto_commands</option>
-              <option value="auto_all">auto_all</option>
+              <option value="never">never (locked)</option>
             </select>
           </div>
         </GlassCard>

@@ -57,9 +57,13 @@ class MainActivity : ComponentActivity() {
                 val isLocal = (uri.host == "127.0.0.1" || uri.host == "localhost") && uri.port == LOCAL_PORT
                 if (isLocal) return false
 
-                // Open external links in system browser safely
-                if (uri.scheme == "https" || uri.scheme == "http") {
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(uri.toString())))
+                // Open external main-frame links in system browser safely
+                if (request.isForMainFrame && (uri.scheme == "https" || uri.scheme == "http")) {
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(uri.toString())))
+                    } catch (_: Throwable) {
+                        // No browser installed or intent blocked — stay safely inside WebView
+                    }
                 }
                 return true
             }
@@ -108,12 +112,11 @@ class MainActivity : ComponentActivity() {
 
         @JavascriptInterface
         fun setDesiredRunning(running: Boolean) {
-            BotForegroundService.setDesiredState(
-                this@MainActivity,
-                if (running) BotForegroundService.STATE_RUNNING else BotForegroundService.STATE_STOPPED
-            )
             if (running) {
+                BotForegroundService.setDesiredState(this@MainActivity, BotForegroundService.STATE_RUNNING)
                 startBotService()
+            } else {
+                stopService()
             }
         }
 

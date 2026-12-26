@@ -20,52 +20,35 @@ export interface BaileysReadKey {
 }
 
 export function buildStudioReadReceiptStatus(
-  policy: ReadReceiptPolicy,
-  autoReadStatusEnabled: boolean
+  _policy: ReadReceiptPolicy,
+  _autoReadStatusEnabled: boolean
 ): StudioReadReceiptStatus {
-  let privacyNote =
-    'Viewing messages inside Studio Inbox never sends WhatsApp read receipts.';
-  if (policy === 'never') {
-    privacyNote += ' Read receipts are strictly disabled for this account.';
-  } else if (policy === 'manual') {
-    privacyNote += ' Receipts are only sent when you click Mark as Read manually.';
-  } else if (policy === 'auto_commands') {
-    privacyNote += ' Receipts are sent only for messages executing a bot command.';
-  } else {
-    privacyNote += ' Automatic read receipts are enabled for all incoming chats.';
-  }
-
   return {
-    policy,
+    policy: 'never',
     studioNeverSendsReadReceipts: true,
-    autoReadStatusEnabled,
-    privacyNote,
+    autoReadStatusEnabled: false,
+    privacyNote:
+      'Strict privacy mode enforced: readReceiptPolicy is locked to "never". WA AGENT never calls sock.readMessages() automatically or manually, and viewing chats in Studio Inbox only updates local state.',
   };
 }
 
 export function shouldAutoSendReceipt(
-  policy: ReadReceiptPolicy,
-  isCommand: boolean,
-  fromMe: boolean
+  _policy: ReadReceiptPolicy,
+  _isCommand: boolean,
+  _fromMe: boolean
 ): boolean {
-  if (fromMe) return false;
-  if (policy === 'never' || policy === 'manual') return false;
-  if (policy === 'auto_commands') return isCommand;
-  return policy === 'auto_all';
+  return false;
 }
 
-export function canManualMarkRead(policy: ReadReceiptPolicy): {
+export function canManualMarkRead(_policy: ReadReceiptPolicy): {
   allowed: boolean;
   reason?: string;
 } {
-  if (policy === 'never') {
-    return {
-      allowed: false,
-      reason:
-        'Account read receipt policy is set to "never". Switch to "manual" or another mode in account settings to send read receipts.',
-    };
-  }
-  return { allowed: true };
+  return {
+    allowed: false,
+    reason:
+      'Read receipts are strictly disabled (policy: NEVER). WA AGENT never sends WhatsApp read receipts.',
+  };
 }
 
 export function buildReadReceiptKeys(

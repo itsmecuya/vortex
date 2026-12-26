@@ -480,7 +480,7 @@ describe('Vortex 166-Feature Evidence-Based Parity Suite', () => {
   it('T03: enforces AI access controls, optional GEMINI_API_KEY, Privacy & Sticker bindings', async () => {
     // .ai & .ask without GEMINI_API_KEY
     const aiNoKey = await harness.runCmd('.ai hello', { geminiApiKey: null });
-    assert.match(aiNoKey.replies[0], /no gemini api key configured/i);
+    assert.match(aiNoKey.replies[0], /currently unconfigured.*AI Provider Center/i);
     record(
       '.ai',
       'PARTIAL',
@@ -489,7 +489,7 @@ describe('Vortex 166-Feature Evidence-Based Parity Suite', () => {
       'Optional GEMINI_API_KEY is unset; live Gemini API completion not executed'
     );
     const askNoKey = await harness.runCmd('.ask hello', { geminiApiKey: null });
-    assert.match(askNoKey.replies[0], /no gemini api key configured/i);
+    assert.match(askNoKey.replies[0], /currently unconfigured.*AI Provider Center/i);
     record(
       '.ask',
       'PARTIAL',
@@ -1376,7 +1376,7 @@ describe('Vortex 166-Feature Evidence-Based Parity Suite', () => {
       assert.deepEqual(rejectedCalls, [{ id: 'call-2', from: '628999@s.whatsapp.net' }]);
       record('passive:anticall', 'PASS', 'T08:anticall', 'Ignored call offer when OFF; invoked sock.rejectCall when antiCallEnabled=true');
 
-      // 13. Auto-read status feed (default OFF does not call readMessages; ON calls readMessages) + caches status!
+      // 13. Status feed strictly caches locally and NEVER calls sock.readMessages(), even if legacy config attempts autoReadStatus=true
       readCalls.length = 0;
       await runtime.handleMessagesUpsert({
         type: 'notify',
@@ -1388,7 +1388,8 @@ describe('Vortex 166-Feature Evidence-Based Parity Suite', () => {
       assert.equal(readCalls.length, 0);
       assert.equal(runtime.getCachedStatuses().length, 1);
 
-      db.updateAccount(acc.id, { config: { autoReadStatus: true } });
+      const updatedStatusCfg = db.updateAccount(acc.id, { config: { autoReadStatus: true } });
+      assert.equal(updatedStatusCfg?.config.autoReadStatus, false);
       await runtime.handleMessagesUpsert({
         type: 'notify',
         messages: [{
@@ -1396,8 +1397,8 @@ describe('Vortex 166-Feature Evidence-Based Parity Suite', () => {
           pushName: 'StatusFriend',
         } as WAMessage],
       });
-      assert.equal(readCalls.length, 1);
-      record('passive:autoreadstatus', 'PASS', 'T08:autoreadstatus', 'Cached status; 0 readMessages when OFF; 1 readMessages when ON');
+      assert.equal(readCalls.length, 0);
+      record('passive:autoreadstatus', 'PASS', 'T08:autoreadstatus', 'Cached status; autoReadStatus locked OFF; 0 readMessages calls under strict NEVER compliance');
 
       // SQLite restart persistence verification: close and reopen DB!
       db.close();

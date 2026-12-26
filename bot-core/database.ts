@@ -37,6 +37,28 @@ import {
 } from './types.ts';
 import { SecretVault, resolveSafeSubpath } from './security.ts';
 import { canonicalizePhoneDigits, formatIdentityDisplayLabel } from './commandParser.ts';
+import type { AiAdapterKind, AiProviderConnectionStatus, AiTier } from './aiCatalog.ts';
+import type { AiAccountSettings, AiAuditLogRecord, AiProviderRecord, AiUsageLogRecord } from './aiEcosystem.ts';
+
+export type AiPermissionScope = 'ai_chat' | 'ai_media' | 'ai_tools';
+export type AiPermissionStatus = 'pending' | 'approved' | 'denied' | 'revoked';
+
+export interface AiPermissionRequestRecord {
+  id: string;
+  accountId: string;
+  senderJid: string;
+  senderDigits: string;
+  chatId: string;
+  requestText: string;
+  scope: AiPermissionScope;
+  status: AiPermissionStatus;
+  decidedBy: string | null;
+  decidedAt: number | null;
+  expiresAt: number | null;
+  createdAt: number;
+}
+
+const VALID_AI_PERMISSION_SCOPES: ReadonlySet<string> = new Set(['ai_chat', 'ai_media', 'ai_tools']);
 
 export class VortexDatabase {
   private readonly db: DatabaseSync;
@@ -412,6 +434,84 @@ export class VortexDatabase {
             ON story_publish_history(account_id, created_at DESC);
         `,
       },
+      {
+        version: 7,
+        sql: `
+          CREATE TABLE IF NOT EXISTS ai_providers (
+            account_id TEXT NOT NULL,
+            id TEXT NOT NULL,
+            catalog_id TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            adapter TEXT NOT NULL,
+            base_url TEXT NOT NULL,
+            auth_header TEXT NOT NULL DEFAULT 'Authorization',
+            default_model TEXT NOT NULL,
+            custom_models_json TEXT NOT NULL DEFAULT '[]',
+            encrypted_api_key TEXT,
+            key_masked TEXT,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            priority INTEGER NOT NULL DEFAULT 50,
+            tier_override TEXT,
+            allow_local INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'NOT_CONFIGURED',
+            last_tested_at INTEGER,
+            last_error TEXT,
+            last_latency_ms INTEGER,
+            consecutive_failures INTEGER NOT NULL DEFAULT 0,
+            circuit_open_until INTEGER,
+            rate_limit_remaining TEXT,
+            rate_limit_reset_at TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (account_id, id),
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_ai_providers_account
+            ON ai_providers(account_id, enabled, priority ASC);
+
+          CREATE TABLE IF NOT EXISTS ai_settings (
+            account_id TEXT PRIMARY KEY,
+            settings_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE TABLE IF NOT EXISTS ai_usage_logs (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            provider_id TEXT NOT NULL,
+            model TEXT NOT NULL,
+            feature TEXT NOT NULL,
+            status TEXT NOT NULL,
+            input_tokens INTEGER,
+            output_tokens INTEGER,
+            tokens_estimated INTEGER NOT NULL DEFAULT 1,
+            estimated_cost_usd REAL,
+            latency_ms INTEGER,
+            error_code TEXT,
+            error_message TEXT,
+            created_at INTEGER NOT NULL,
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_ai_usage_account_time
+            ON ai_usage_logs(account_id, created_at DESC);
+
+          CREATE TABLE IF NOT EXISTS ai_audit_logs (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            action TEXT NOT NULL,
+            provider_id TEXT,
+            detail TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_ai_audit_account_time
+            ON ai_audit_logs(account_id, created_at DESC);
+        `,
+      },
     ];
 
     const recordStmt = this.db.prepare(
@@ -511,6 +611,38 @@ export class VortexDatabase {
         throw err;
       }
     }
+
+    // Migration v8 — additive & idempotent: server-side Owner Permission Gate request queue & audit history
+    if (!applied.has(8)) {
+      this.db.exec('BEGIN');
+      try {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS ai_permission_requests (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            sender_jid TEXT NOT NULL,
+            sender_digits TEXT NOT NULL DEFAULT '',
+            chat_id TEXT NOT NULL DEFAULT '',
+            request_text TEXT NOT NULL,
+            scope TEXT NOT NULL DEFAULT 'ai_chat',
+            status TEXT NOT NULL DEFAULT 'pending',
+            decided_by TEXT,
+            decided_at INTEGER,
+            expires_at INTEGER,
+            created_at INTEGER NOT NULL,
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_ai_perm_account_status
+            ON ai_permission_requests(account_id, status, created_at DESC);
+        `);
+        recordStmt.run(8, Date.now());
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
   }
 
   close(): void {
@@ -576,7 +708,13 @@ export class VortexDatabase {
     pluginStates?: Record<string, boolean>;
   }): AccountRecord {
     const now = Date.now();
-    const config: AccountConfig = { ...DEFAULT_ACCOUNT_CONFIG, ...(input.config ?? {}) };
+    const merged: AccountConfig = { ...DEFAULT_ACCOUNT_CONFIG, ...(input.config ?? {}) };
+    const config: AccountConfig = {
+      ...merged,
+      readReceiptPolicy: 'never',
+      autoReadStatus: false,
+      readReceiptsPrivacySync: merged.readReceiptsPrivacySync === 'all' ? 'default' : merged.readReceiptsPrivacySync,
+    };
     const pluginStates = input.pluginStates ?? {};
     this.db
       .prepare(
@@ -602,7 +740,14 @@ export class VortexDatabase {
     const nextLabel = patch.label ?? existing.label;
     const nextPhone = patch.phoneNumber !== undefined ? patch.phoneNumber : existing.phoneNumber;
     const nextEnabled = patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled ? 1 : 0;
-    const nextConfig: AccountConfig = { ...existing.config, ...(patch.config ?? {}) };
+    const mergedConfig: AccountConfig = { ...existing.config, ...(patch.config ?? {}) };
+    const nextConfig: AccountConfig = {
+      ...mergedConfig,
+      readReceiptPolicy: 'never',
+      autoReadStatus: false,
+      readReceiptsPrivacySync:
+        mergedConfig.readReceiptsPrivacySync === 'all' ? 'default' : mergedConfig.readReceiptsPrivacySync,
+    };
     const nextPlugins = patch.pluginStates ? { ...existing.pluginStates, ...patch.pluginStates } : existing.pluginStates;
     this.db
       .prepare(
@@ -775,7 +920,16 @@ export class VortexDatabase {
           last_message_kind, last_message_from_me, last_message_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(account_id, chat_id) DO UPDATE SET
-          display_name = CASE WHEN excluded.display_name != '' AND excluded.display_name != excluded.chat_id THEN excluded.display_name ELSE conversations.display_name END,
+          display_name = CASE
+            WHEN excluded.display_name != ''
+             AND excluded.display_name != excluded.chat_id
+             AND excluded.display_name != substr(excluded.chat_id, 1, instr(excluded.chat_id || '@', '@') - 1)
+             AND excluded.display_name GLOB '*[^0-9+() -]*'
+            THEN excluded.display_name
+            WHEN conversations.display_name = '' OR conversations.display_name = conversations.chat_id
+            THEN excluded.display_name
+            ELSE conversations.display_name
+          END,
           last_message_text = CASE WHEN excluded.last_message_at >= conversations.last_message_at THEN excluded.last_message_text ELSE conversations.last_message_text END,
           last_message_kind = CASE WHEN excluded.last_message_at >= conversations.last_message_at THEN excluded.last_message_kind ELSE conversations.last_message_kind END,
           last_message_from_me = CASE WHEN excluded.last_message_at >= conversations.last_message_at THEN excluded.last_message_from_me ELSE conversations.last_message_from_me END,
@@ -1238,7 +1392,31 @@ export class VortexDatabase {
         OR EXISTS (
           SELECT 1 FROM contacts ct
           WHERE ct.account_id = c.account_id
-            AND (LOWER(ct.jid) = LOWER(c.chat_id) OR LOWER(COALESCE(ct.lid, '')) = LOWER(c.chat_id))
+            AND (
+              LOWER(ct.jid) = LOWER(c.chat_id)
+              OR LOWER(COALESCE(ct.lid, '')) = LOWER(c.chat_id)
+              OR (
+                c.chat_id LIKE '%@s.whatsapp.net'
+                AND ct.phone_number IS NOT NULL
+                AND ct.phone_number != ''
+                AND ct.phone_number = CASE
+                  WHEN instr(c.chat_id, ':') > 0 THEN substr(c.chat_id, 1, instr(c.chat_id, ':') - 1)
+                  ELSE substr(c.chat_id, 1, instr(c.chat_id, '@') - 1)
+                END
+              )
+              OR (
+                c.chat_id LIKE '%@lid'
+                AND ct.phone_number IS NOT NULL
+                AND ct.phone_number != ''
+                AND ct.phone_number IN (
+                  SELECT cl.phone_number FROM contacts cl
+                  WHERE cl.account_id = c.account_id
+                    AND cl.phone_number IS NOT NULL
+                    AND cl.phone_number != ''
+                    AND (LOWER(cl.jid) = LOWER(c.chat_id) OR LOWER(COALESCE(cl.lid, '')) = LOWER(c.chat_id))
+                )
+              )
+            )
             AND (
               LOWER(COALESCE(ct.name, '')) LIKE ?
               OR LOWER(COALESCE(ct.notify, '')) LIKE ?
@@ -2405,7 +2583,14 @@ export class VortexDatabase {
     } else if (filter === 'unsaved') {
       where.push('ct.is_saved = 0');
     } else if (filter === 'recent') {
-      where.push('cv.last_message_at IS NOT NULL AND cv.last_message_at > 0');
+      where.push(
+        `EXISTS (
+          SELECT 1 FROM conversations cv
+          WHERE cv.account_id = ct.account_id
+            AND (cv.chat_id = ct.jid OR (ct.lid IS NOT NULL AND cv.chat_id = ct.lid))
+            AND cv.last_message_at > 0
+        )`
+      );
     }
     if (opts?.search?.trim()) {
       const q = `%${opts.search.trim().toLowerCase()}%`;
@@ -2417,14 +2602,13 @@ export class VortexDatabase {
 
     const orderBy =
       filter === 'recent'
-        ? 'COALESCE(cv.last_message_at, 0) DESC, ct.updated_at DESC'
+        ? 'COALESCE(conv_last_msg_at, 0) DESC, ct.updated_at DESC'
         : 'ct.is_saved DESC, COALESCE(ct.name, ct.notify, ct.phone_number, ct.jid) ASC';
 
     const totalRow = this.db
       .prepare(
         `SELECT COUNT(*) AS cnt
          FROM contacts ct
-         LEFT JOIN conversations cv ON cv.account_id = ct.account_id AND cv.chat_id = ct.jid
          WHERE ${where.join(' AND ')}`
       )
       .get(...params) as { cnt: number };
@@ -2433,11 +2617,15 @@ export class VortexDatabase {
       .prepare(
         `SELECT
           ct.*,
-          cv.last_message_at AS conv_last_msg_at,
+          (
+            SELECT MAX(cv.last_message_at) FROM conversations cv
+            WHERE cv.account_id = ct.account_id
+              AND (cv.chat_id = ct.jid OR (ct.lid IS NOT NULL AND cv.chat_id = ct.lid))
+          ) AS conv_last_msg_at,
+          av.local_file AS avatar_local_file,
           av.url AS avatar_url,
           av.status AS avatar_status
          FROM contacts ct
-         LEFT JOIN conversations cv ON cv.account_id = ct.account_id AND cv.chat_id = ct.jid
          LEFT JOIN avatar_cache av ON av.account_id = ct.account_id AND av.jid = LOWER(ct.jid)
          WHERE ${where.join(' AND ')}
          ORDER BY ${orderBy}
@@ -2455,6 +2643,12 @@ export class VortexDatabase {
         const notify = r.notify ? String(r.notify) : null;
         const verifiedName = r.verified_name ? String(r.verified_name) : null;
         const isSaved = Number(r.is_saved) === 1;
+        const localFile = r.avatar_local_file ? String(r.avatar_local_file) : null;
+        const avatarUrl = localFile
+          ? `/api/accounts/${encodeURIComponent(accountId)}/avatar-file/${encodeURIComponent(localFile)}`
+          : r.avatar_url
+            ? String(r.avatar_url)
+            : null;
         const fmt = formatIdentityDisplayLabel({
           phoneNumber: phone,
           contactName: isSaved ? name : null,
@@ -2472,7 +2666,7 @@ export class VortexDatabase {
           isSaved,
           updatedAt: Number(r.updated_at),
           displayLabel: fmt.displayLabel,
-          avatarUrl: r.avatar_url ? String(r.avatar_url) : null,
+          avatarUrl,
           avatarStatus: (r.avatar_status ? String(r.avatar_status) : 'unknown') as AvatarStatus,
           lastMessageAt: r.conv_last_msg_at ? Number(r.conv_last_msg_at) : null,
         };
@@ -2504,6 +2698,7 @@ export class VortexDatabase {
           c.display_name,
           c.last_message_at,
           (SELECT COUNT(*) FROM messages m WHERE m.account_id = c.account_id AND m.chat_id = c.chat_id) AS msg_cnt,
+          av.local_file AS avatar_local_file,
           av.url AS avatar_url,
           av.status AS avatar_status
          FROM conversations c
@@ -2515,15 +2710,23 @@ export class VortexDatabase {
       .all(...params, limit, offset) as Array<Record<string, unknown>>;
     return {
       total: Number(totalRow.cnt ?? 0),
-      items: rows.map((r) => ({
-        accountId: String(r.account_id),
-        groupJid: String(r.chat_id),
-        displayName: String(r.display_name).includes('@g.us') ? 'Grup WhatsApp' : String(r.display_name),
-        messageCount: Number(r.msg_cnt ?? 0),
-        lastMessageAt: Number(r.last_message_at ?? 0),
-        avatarUrl: r.avatar_url ? String(r.avatar_url) : null,
-        avatarStatus: (r.avatar_status ? String(r.avatar_status) : 'unknown') as AvatarStatus,
-      })),
+      items: rows.map((r) => {
+        const localFile = r.avatar_local_file ? String(r.avatar_local_file) : null;
+        const avatarUrl = localFile
+          ? `/api/accounts/${encodeURIComponent(accountId)}/avatar-file/${encodeURIComponent(localFile)}`
+          : r.avatar_url
+            ? String(r.avatar_url)
+            : null;
+        return {
+          accountId: String(r.account_id),
+          groupJid: String(r.chat_id),
+          displayName: String(r.display_name).includes('@g.us') ? 'Grup WhatsApp' : String(r.display_name),
+          messageCount: Number(r.msg_cnt ?? 0),
+          lastMessageAt: Number(r.last_message_at ?? 0),
+          avatarUrl,
+          avatarStatus: (r.avatar_status ? String(r.avatar_status) : 'unknown') as AvatarStatus,
+        };
+      }),
     };
   }
 
@@ -3187,5 +3390,629 @@ export class VortexDatabase {
       timestampMs: Number(r.timestamp_ms),
       recoveryType: Number(r.is_deleted) === 1 ? 'deleted_copy' : 'edited_diff',
     }));
+  }
+
+  // --- Multi-Provider AI Ecosystem (encrypted per-account vault, zero plaintext leaks) ---
+
+  private mapAiProviderRow(r: Record<string, unknown>): AiProviderRecord {
+    let customModels: string[] = [];
+    try {
+      const parsed = JSON.parse(String(r.custom_models_json ?? '[]'));
+      if (Array.isArray(parsed)) customModels = parsed.map(String);
+    } catch {
+      customModels = [];
+    }
+    return {
+      id: String(r.id),
+      accountId: String(r.account_id),
+      catalogId: String(r.catalog_id),
+      displayName: String(r.display_name),
+      adapter: String(r.adapter) as AiAdapterKind,
+      baseUrl: String(r.base_url),
+      authHeader: String(r.auth_header ?? 'Authorization'),
+      defaultModel: String(r.default_model),
+      customModels,
+      hasApiKey: Boolean(r.encrypted_api_key),
+      keyMasked: r.key_masked ? String(r.key_masked) : null,
+      enabled: Number(r.enabled) === 1,
+      priority: Number(r.priority ?? 50),
+      tierOverride: r.tier_override ? (String(r.tier_override) as AiTier) : null,
+      allowLocal: Number(r.allow_local) === 1,
+      status: String(r.status ?? 'NOT_CONFIGURED') as AiProviderConnectionStatus,
+      lastTestedAt: r.last_tested_at !== null && r.last_tested_at !== undefined ? Number(r.last_tested_at) : null,
+      lastError: r.last_error ? String(r.last_error) : null,
+      lastLatencyMs: r.last_latency_ms !== null && r.last_latency_ms !== undefined ? Number(r.last_latency_ms) : null,
+      consecutiveFailures: Number(r.consecutive_failures ?? 0),
+      circuitOpenUntil: r.circuit_open_until !== null && r.circuit_open_until !== undefined ? Number(r.circuit_open_until) : null,
+      rateLimitRemaining: r.rate_limit_remaining ? String(r.rate_limit_remaining) : null,
+      rateLimitResetAt: r.rate_limit_reset_at ? String(r.rate_limit_reset_at) : null,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    };
+  }
+
+  listAiProviders(accountId: string): AiProviderRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM ai_providers WHERE account_id = ? ORDER BY priority ASC, display_name ASC')
+      .all(accountId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapAiProviderRow(r));
+  }
+
+  getAiProvider(accountId: string, providerId: string): AiProviderRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM ai_providers WHERE account_id = ? AND id = ?')
+      .get(accountId, providerId) as Record<string, unknown> | undefined;
+    return row ? this.mapAiProviderRow(row) : null;
+  }
+
+  getAiProviderApiKey(accountId: string, providerId: string): string | null {
+    const row = this.db
+      .prepare('SELECT encrypted_api_key FROM ai_providers WHERE account_id = ? AND id = ?')
+      .get(accountId, providerId) as { encrypted_api_key: string | null } | undefined;
+    if (!row?.encrypted_api_key) return null;
+    return this.vault.decrypt(row.encrypted_api_key);
+  }
+
+  upsertAiProvider(input: {
+    accountId: string;
+    id: string;
+    catalogId: string;
+    displayName: string;
+    adapter: AiAdapterKind;
+    baseUrl: string;
+    authHeader: string;
+    defaultModel: string;
+    customModels: string[];
+    apiKey?: string | null; // undefined = keep existing, null = clear, string = encrypt & replace
+    keyMasked: string | null;
+    enabled: boolean;
+    priority: number;
+    tierOverride: AiTier | null;
+    allowLocal: boolean;
+    status: AiProviderConnectionStatus;
+  }): AiProviderRecord {
+    const now = Date.now();
+    const existing = this.db
+      .prepare('SELECT encrypted_api_key, key_masked, created_at FROM ai_providers WHERE account_id = ? AND id = ?')
+      .get(input.accountId, input.id) as
+      | { encrypted_api_key: string | null; key_masked: string | null; created_at: number }
+      | undefined;
+
+    let encryptedKey: string | null;
+    let masked: string | null;
+    if (input.apiKey === undefined) {
+      encryptedKey = existing?.encrypted_api_key ?? null;
+      masked = existing?.key_masked ?? null;
+    } else if (input.apiKey === null || !input.apiKey.trim()) {
+      encryptedKey = null;
+      masked = null;
+    } else {
+      encryptedKey = this.vault.encrypt(input.apiKey.trim());
+      masked = input.keyMasked;
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO ai_providers (
+          account_id, id, catalog_id, display_name, adapter, base_url, auth_header,
+          default_model, custom_models_json, encrypted_api_key, key_masked, enabled,
+          priority, tier_override, allow_local, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(account_id, id) DO UPDATE SET
+          catalog_id = excluded.catalog_id,
+          display_name = excluded.display_name,
+          adapter = excluded.adapter,
+          base_url = excluded.base_url,
+          auth_header = excluded.auth_header,
+          default_model = excluded.default_model,
+          custom_models_json = excluded.custom_models_json,
+          encrypted_api_key = excluded.encrypted_api_key,
+          key_masked = excluded.key_masked,
+          enabled = excluded.enabled,
+          priority = excluded.priority,
+          tier_override = excluded.tier_override,
+          allow_local = excluded.allow_local,
+          status = excluded.status,
+          updated_at = excluded.updated_at`
+      )
+      .run(
+        input.accountId,
+        input.id,
+        input.catalogId,
+        input.displayName,
+        input.adapter,
+        input.baseUrl,
+        input.authHeader,
+        input.defaultModel,
+        JSON.stringify(input.customModels),
+        encryptedKey,
+        masked,
+        input.enabled ? 1 : 0,
+        input.priority,
+        input.tierOverride,
+        input.allowLocal ? 1 : 0,
+        input.status,
+        existing?.created_at ?? now,
+        now
+      );
+
+    return this.getAiProvider(input.accountId, input.id)!;
+  }
+
+  updateAiProviderStatus(
+    accountId: string,
+    providerId: string,
+    patch: {
+      status?: AiProviderConnectionStatus;
+      lastTestedAt?: number | null;
+      lastError?: string | null;
+      lastLatencyMs?: number | null;
+      consecutiveFailures?: number;
+      circuitOpenUntil?: number | null;
+      rateLimitRemaining?: string | null;
+      rateLimitResetAt?: string | null;
+    }
+  ): void {
+    const sets: string[] = ['updated_at = ?'];
+    const args: Array<string | number | null> = [Date.now()];
+    if (patch.status !== undefined) {
+      sets.push('status = ?');
+      args.push(patch.status);
+    }
+    if (patch.lastTestedAt !== undefined) {
+      sets.push('last_tested_at = ?');
+      args.push(patch.lastTestedAt);
+    }
+    if (patch.lastError !== undefined) {
+      sets.push('last_error = ?');
+      args.push(patch.lastError ? patch.lastError.slice(0, 400) : null);
+    }
+    if (patch.lastLatencyMs !== undefined) {
+      sets.push('last_latency_ms = ?');
+      args.push(patch.lastLatencyMs);
+    }
+    if (patch.consecutiveFailures !== undefined) {
+      sets.push('consecutive_failures = ?');
+      args.push(Math.max(0, Math.floor(patch.consecutiveFailures)));
+    }
+    if (patch.circuitOpenUntil !== undefined) {
+      sets.push('circuit_open_until = ?');
+      args.push(patch.circuitOpenUntil);
+    }
+    if (patch.rateLimitRemaining !== undefined) {
+      sets.push('rate_limit_remaining = ?');
+      args.push(patch.rateLimitRemaining);
+    }
+    if (patch.rateLimitResetAt !== undefined) {
+      sets.push('rate_limit_reset_at = ?');
+      args.push(patch.rateLimitResetAt);
+    }
+    args.push(accountId, providerId);
+    this.db.prepare(`UPDATE ai_providers SET ${sets.join(', ')} WHERE account_id = ? AND id = ?`).run(...args);
+  }
+
+  deleteAiProvider(accountId: string, providerId: string): boolean {
+    const info = this.db
+      .prepare('DELETE FROM ai_providers WHERE account_id = ? AND id = ?')
+      .run(accountId, providerId);
+    return Number(info.changes) > 0;
+  }
+
+  getAiSettings(accountId: string): Partial<AiAccountSettings> | null {
+    const row = this.db
+      .prepare('SELECT settings_json FROM ai_settings WHERE account_id = ?')
+      .get(accountId) as { settings_json: string } | undefined;
+    if (!row?.settings_json) return null;
+    try {
+      return JSON.parse(row.settings_json) as Partial<AiAccountSettings>;
+    } catch {
+      return null;
+    }
+  }
+
+  saveAiSettings(accountId: string, settings: AiAccountSettings): void {
+    this.db
+      .prepare(
+        `INSERT INTO ai_settings (account_id, settings_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(account_id) DO UPDATE SET
+           settings_json = excluded.settings_json,
+           updated_at = excluded.updated_at`
+      )
+      .run(accountId, JSON.stringify(settings), Date.now());
+  }
+
+  appendAiUsageLog(entry: AiUsageLogRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO ai_usage_logs (
+          id, account_id, provider_id, model, feature, status,
+          input_tokens, output_tokens, tokens_estimated, estimated_cost_usd,
+          latency_ms, error_code, error_message, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        entry.id,
+        entry.accountId,
+        entry.providerId,
+        entry.model,
+        entry.feature,
+        entry.status,
+        entry.inputTokens,
+        entry.outputTokens,
+        entry.tokensEstimated ? 1 : 0,
+        entry.estimatedCostUsd,
+        entry.latencyMs,
+        entry.errorCode,
+        entry.errorMessage ? entry.errorMessage.slice(0, 400) : null,
+        entry.createdAt
+      );
+  }
+
+  listAiUsageLogs(accountId: string, opts?: { onlyErrors?: boolean; limit?: number }): AiUsageLogRecord[] {
+    const safeLimit = Math.max(1, Math.min(200, opts?.limit ?? 50));
+    const whereExtra = opts?.onlyErrors ? "AND status != 'ok'" : '';
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM ai_usage_logs WHERE account_id = ? ${whereExtra} ORDER BY created_at DESC LIMIT ?`
+      )
+      .all(accountId, safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      accountId: String(r.account_id),
+      providerId: String(r.provider_id),
+      model: String(r.model),
+      feature: String(r.feature),
+      status: String(r.status) as AiUsageLogRecord['status'],
+      inputTokens: r.input_tokens !== null && r.input_tokens !== undefined ? Number(r.input_tokens) : null,
+      outputTokens: r.output_tokens !== null && r.output_tokens !== undefined ? Number(r.output_tokens) : null,
+      tokensEstimated: Number(r.tokens_estimated) === 1,
+      estimatedCostUsd: r.estimated_cost_usd !== null && r.estimated_cost_usd !== undefined ? Number(r.estimated_cost_usd) : null,
+      latencyMs: r.latency_ms !== null && r.latency_ms !== undefined ? Number(r.latency_ms) : null,
+      errorCode: r.error_code ? String(r.error_code) : null,
+      errorMessage: r.error_message ? String(r.error_message) : null,
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  getAiUsageSummary(accountId: string): {
+    dailyRequests: number;
+    monthlyRequests: number;
+    totalRequests: number;
+    totalInputTokens: number;
+    totalOutputTokens: number;
+    tokensEstimatedAny: boolean;
+    monthlyEstimatedCostUsd: number;
+    costHasUnknownEntries: boolean;
+    failedRequests: number;
+    rateLimitEvents: number;
+    byProvider: Array<{ providerId: string; requests: number; inputTokens: number; outputTokens: number; failures: number }>;
+  } {
+    const now = Date.now();
+    const startOfDay = now - 24 * 60 * 60 * 1000;
+    const startOfMonth = now - 30 * 24 * 60 * 60 * 1000;
+
+    const totals = this.db
+      .prepare(
+        `SELECT
+          COUNT(*) as total_requests,
+          SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) as daily_requests,
+          SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) as monthly_requests,
+          COALESCE(SUM(input_tokens), 0) as total_input_tokens,
+          COALESCE(SUM(output_tokens), 0) as total_output_tokens,
+          MAX(CASE WHEN tokens_estimated = 1 THEN 1 ELSE 0 END) as tokens_estimated_any,
+          COALESCE(SUM(CASE WHEN created_at >= ? AND estimated_cost_usd IS NOT NULL THEN estimated_cost_usd ELSE 0 END), 0) as monthly_cost,
+          MAX(CASE WHEN status = 'ok' AND estimated_cost_usd IS NULL THEN 1 ELSE 0 END) as cost_unknown_any,
+          SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END) as failed_requests,
+          SUM(CASE WHEN status = 'rate_limited' THEN 1 ELSE 0 END) as rate_limit_events
+         FROM ai_usage_logs WHERE account_id = ?`
+      )
+      .get(startOfDay, startOfMonth, startOfMonth, accountId) as Record<string, unknown>;
+
+    const byProviderRows = this.db
+      .prepare(
+        `SELECT
+          provider_id,
+          COUNT(*) as requests,
+          COALESCE(SUM(input_tokens), 0) as input_tokens,
+          COALESCE(SUM(output_tokens), 0) as output_tokens,
+          SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END) as failures
+         FROM ai_usage_logs
+         WHERE account_id = ? AND provider_id != 'router'
+         GROUP BY provider_id
+         ORDER BY requests DESC`
+      )
+      .all(accountId) as Array<Record<string, unknown>>;
+
+    return {
+      dailyRequests: Number(totals?.daily_requests ?? 0),
+      monthlyRequests: Number(totals?.monthly_requests ?? 0),
+      totalRequests: Number(totals?.total_requests ?? 0),
+      totalInputTokens: Number(totals?.total_input_tokens ?? 0),
+      totalOutputTokens: Number(totals?.total_output_tokens ?? 0),
+      tokensEstimatedAny: Number(totals?.tokens_estimated_any ?? 0) === 1,
+      monthlyEstimatedCostUsd: Number(Number(totals?.monthly_cost ?? 0).toFixed(6)),
+      costHasUnknownEntries: Number(totals?.cost_unknown_any ?? 0) === 1,
+      failedRequests: Number(totals?.failed_requests ?? 0),
+      rateLimitEvents: Number(totals?.rate_limit_events ?? 0),
+      byProvider: byProviderRows.map((r) => ({
+        providerId: String(r.provider_id),
+        requests: Number(r.requests ?? 0),
+        inputTokens: Number(r.input_tokens ?? 0),
+        outputTokens: Number(r.output_tokens ?? 0),
+        failures: Number(r.failures ?? 0),
+      })),
+    };
+  }
+
+  appendAiAuditLog(accountId: string, action: string, providerId: string | null, detail: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO ai_audit_logs (id, account_id, action, provider_id, detail, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        `aia-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        accountId,
+        action.slice(0, 64),
+        providerId ? providerId.slice(0, 64) : null,
+        detail.slice(0, 400),
+        Date.now()
+      );
+  }
+
+  listAiAuditLogs(accountId: string, limit = 30): AiAuditLogRecord[] {
+    const safeLimit = Math.max(1, Math.min(200, limit));
+    const rows = this.db
+      .prepare('SELECT * FROM ai_audit_logs WHERE account_id = ? ORDER BY created_at DESC LIMIT ?')
+      .all(accountId, safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      accountId: String(r.account_id),
+      action: String(r.action),
+      providerId: r.provider_id ? String(r.provider_id) : null,
+      detail: String(r.detail ?? ''),
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  getAiFeatureUsage(accountId: string, feature: string): {
+    dailyRequests: number;
+    monthlyEstimatedCostUsd: number;
+  } {
+    const now = Date.now();
+    const startOfDay = now - 24 * 60 * 60 * 1000;
+    const startOfMonth = now - 30 * 24 * 60 * 60 * 1000;
+    const row = this.db
+      .prepare(
+        `SELECT
+          SUM(CASE WHEN created_at >= ? AND status != 'blocked_limit' THEN 1 ELSE 0 END) as daily_requests,
+          COALESCE(SUM(CASE WHEN created_at >= ? AND estimated_cost_usd IS NOT NULL THEN estimated_cost_usd ELSE 0 END), 0) as monthly_cost
+         FROM ai_usage_logs
+         WHERE account_id = ? AND feature = ?`
+      )
+      .get(startOfDay, startOfMonth, accountId, feature) as Record<string, unknown> | undefined;
+    return {
+      dailyRequests: Number(row?.daily_requests ?? 0),
+      monthlyEstimatedCostUsd: Number(Number(row?.monthly_cost ?? 0).toFixed(6)),
+    };
+  }
+
+  // --- Server-Side Owner Permission Gate (syncs with ai_allow / ai_deny KV used by .ai) ---
+
+  private readKvStringArray(key: string): string[] {
+    const raw = this.getKv(key);
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? Array.from(new Set(parsed.map((v) => String(v).trim()).filter(Boolean)))
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private mapAiPermissionRow(row: Record<string, unknown>): AiPermissionRequestRecord {
+    const rawScope = String(row.scope || 'ai_chat');
+    const scope: AiPermissionScope = VALID_AI_PERMISSION_SCOPES.has(rawScope)
+      ? (rawScope as AiPermissionScope)
+      : 'ai_chat';
+    const rawStatus = String(row.status || 'pending');
+    const status: AiPermissionStatus =
+      rawStatus === 'approved' || rawStatus === 'denied' || rawStatus === 'revoked' ? rawStatus : 'pending';
+    return {
+      id: String(row.id),
+      accountId: String(row.account_id),
+      senderJid: String(row.sender_jid),
+      senderDigits: String(row.sender_digits ?? ''),
+      chatId: String(row.chat_id ?? ''),
+      requestText: String(row.request_text ?? ''),
+      scope,
+      status,
+      decidedBy: row.decided_by ? String(row.decided_by) : null,
+      decidedAt: row.decided_at !== null && row.decided_at !== undefined ? Number(row.decided_at) : null,
+      expiresAt: row.expires_at !== null && row.expires_at !== undefined ? Number(row.expires_at) : null,
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  listAiPermissionRequests(
+    accountId: string,
+    opts?: { status?: AiPermissionStatus; limit?: number }
+  ): AiPermissionRequestRecord[] {
+    const safeLimit = Math.max(1, Math.min(200, opts?.limit ?? 100));
+    const rows = opts?.status
+      ? (this.db
+          .prepare(
+            'SELECT * FROM ai_permission_requests WHERE account_id = ? AND status = ? ORDER BY created_at DESC LIMIT ?'
+          )
+          .all(accountId, opts.status, safeLimit) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare('SELECT * FROM ai_permission_requests WHERE account_id = ? ORDER BY created_at DESC LIMIT ?')
+          .all(accountId, safeLimit) as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapAiPermissionRow(r));
+  }
+
+  getAiPermissionState(accountId: string): {
+    allowList: string[];
+    denyList: string[];
+    requests: AiPermissionRequestRecord[];
+    boundaryNote: string;
+  } {
+    return {
+      allowList: this.readKvStringArray(`ai_allow:${accountId}`),
+      denyList: this.readKvStringArray(`ai_deny:${accountId}`),
+      requests: this.listAiPermissionRequests(accountId, { limit: 100 }),
+      boundaryNote:
+        'AI access approval strictly governs AI command scopes (ai_chat, ai_media, ai_tools) and NEVER grants WhatsApp send or sudo privileges.',
+    };
+  }
+
+  createAiPermissionRequest(input: {
+    id: string;
+    accountId: string;
+    senderJid: string;
+    senderDigits?: string;
+    chatId?: string;
+    requestText: string;
+    scope?: AiPermissionScope;
+    expiresAt?: number | null;
+  }): AiPermissionRequestRecord {
+    const scope = input.scope ?? 'ai_chat';
+    if (!VALID_AI_PERMISSION_SCOPES.has(scope)) {
+      throw new Error('Invalid permission scope. Allowed: ai_chat, ai_media, ai_tools.');
+    }
+    const senderJid = input.senderJid.trim().slice(0, 128);
+    if (!senderJid) {
+      throw new Error('Sender identifier is required.');
+    }
+    const digits = (input.senderDigits ?? senderJid).replace(/\D+/g, '').slice(0, 24);
+    const chatId = (input.chatId ?? senderJid).trim().slice(0, 128);
+    const requestText = input.requestText.trim().slice(0, 300);
+    if (!requestText) {
+      throw new Error('Request description is required.');
+    }
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO ai_permission_requests (
+          id, account_id, sender_jid, sender_digits, chat_id, request_text, scope, status, decided_by, decided_at, expires_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)`
+      )
+      .run(
+        input.id,
+        input.accountId,
+        senderJid,
+        digits,
+        chatId,
+        requestText,
+        scope,
+        input.expiresAt ?? null,
+        now
+      );
+    this.appendAiAuditLog(
+      input.accountId,
+      'permission_requested',
+      null,
+      `id=${input.id} scope=${scope} target=${digits || senderJid}`
+    );
+    const row = this.db
+      .prepare('SELECT * FROM ai_permission_requests WHERE account_id = ? AND id = ?')
+      .get(input.accountId, input.id) as Record<string, unknown>;
+    return this.mapAiPermissionRow(row);
+  }
+
+  decideAiPermissionRequest(
+    accountId: string,
+    requestId: string,
+    decision: 'approved' | 'denied' | 'revoked',
+    decidedBy = 'owner'
+  ): { request: AiPermissionRequestRecord; allowList: string[]; denyList: string[] } | null {
+    const existing = this.db
+      .prepare('SELECT * FROM ai_permission_requests WHERE account_id = ? AND id = ?')
+      .get(accountId, requestId) as Record<string, unknown> | undefined;
+    if (!existing) return null;
+
+    const record = this.mapAiPermissionRow(existing);
+    const primaryTarget = record.senderDigits || record.senderJid;
+    const now = Date.now();
+    const actor = decidedBy.trim().slice(0, 64) || 'owner';
+
+    const allowSet = new Set(this.readKvStringArray(`ai_allow:${accountId}`));
+    const denySet = new Set(this.readKvStringArray(`ai_deny:${accountId}`));
+
+    this.db.exec('BEGIN');
+    try {
+      this.db
+        .prepare(
+          `UPDATE ai_permission_requests
+           SET status = ?, decided_by = ?, decided_at = ?
+           WHERE account_id = ? AND id = ?`
+        )
+        .run(decision, actor, now, accountId, requestId);
+
+      if (decision === 'approved') {
+        denySet.delete(primaryTarget);
+        denySet.delete(record.senderJid);
+        allowSet.add(primaryTarget);
+      } else {
+        allowSet.delete(primaryTarget);
+        allowSet.delete(record.senderJid);
+        denySet.add(primaryTarget);
+      }
+
+      this.setKv(`ai_allow:${accountId}`, JSON.stringify(Array.from(allowSet)));
+      this.setKv(`ai_deny:${accountId}`, JSON.stringify(Array.from(denySet)));
+      this.appendAiAuditLog(
+        accountId,
+        `permission_${decision}`,
+        null,
+        `id=${requestId} scope=${record.scope} target=${primaryTarget} by=${actor}`
+      );
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    const updated = this.db
+      .prepare('SELECT * FROM ai_permission_requests WHERE account_id = ? AND id = ?')
+      .get(accountId, requestId) as Record<string, unknown>;
+    return {
+      request: this.mapAiPermissionRow(updated),
+      allowList: Array.from(allowSet),
+      denyList: Array.from(denySet),
+    };
+  }
+
+  removeAiPermissionRule(
+    accountId: string,
+    target: string
+  ): { allowList: string[]; denyList: string[]; removed: boolean } {
+    const cleaned = target.trim();
+    const digits = cleaned.replace(/\D+/g, '');
+    const allowList = this.readKvStringArray(`ai_allow:${accountId}`);
+    const denyList = this.readKvStringArray(`ai_deny:${accountId}`);
+    const nextAllow = allowList.filter((v) => v !== cleaned && (!digits || v !== digits));
+    const nextDeny = denyList.filter((v) => v !== cleaned && (!digits || v !== digits));
+    const removed = nextAllow.length !== allowList.length || nextDeny.length !== denyList.length;
+    if (removed) {
+      this.setKv(`ai_allow:${accountId}`, JSON.stringify(nextAllow));
+      this.setKv(`ai_deny:${accountId}`, JSON.stringify(nextDeny));
+      this.appendAiAuditLog(accountId, 'permission_rule_removed', null, `target=${digits || cleaned}`);
+    }
+    return { allowList: nextAllow, denyList: nextDeny, removed };
+  }
+
+  deleteAiPermissionRequest(accountId: string, requestId: string): boolean {
+    const info = this.db
+      .prepare('DELETE FROM ai_permission_requests WHERE account_id = ? AND id = ?')
+      .run(accountId, requestId);
+    const ok = Number(info.changes) > 0;
+    if (ok) {
+      this.appendAiAuditLog(accountId, 'permission_request_deleted', null, `id=${requestId}`);
+    }
+    return ok;
   }
 }

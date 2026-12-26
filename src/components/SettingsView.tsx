@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Activity, AlertTriangle, Download, EyeOff, Moon, RefreshCw, RotateCcw, Save, Sun, Upload, Users, X } from 'lucide-react';
+import { Activity, AlertTriangle, Download, EyeOff, Moon, RefreshCw, RotateCcw, Save, Sparkles, Sun, Upload, Users, X } from 'lucide-react';
 import {
   APP_IDENTITY,
   type BotRuntimeConfig,
@@ -22,6 +22,7 @@ import {
 import { GlassButton, GlassCard, GlassToggle } from './LiquidGlass';
 import { MaterialYouPalettePicker } from './MaterialYouPalettePicker';
 import { GlassDropdown } from './GlassDropdown';
+import { AiProviderCenterView } from './AiProviderCenterView';
 
 export interface SettingsViewProps {
   language: Language;
@@ -64,6 +65,7 @@ export function SettingsView({
 }: SettingsViewProps) {
   const isId = language === 'id';
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [settingsTab, setSettingsTab] = useState<'general' | 'ai'>('general');
   const [backupStatus, setBackupStatus] = useState<{ ok: boolean; msg: string } | null>(null);
 
   // Backend-synced View Once Automation state
@@ -248,8 +250,64 @@ export function SettingsView({
         </GlassButton>
       </div>
 
-      {/* Theme, Experience Mode & Material You Palette */}
-      <GlassCard className="space-y-5">
+      {/* Settings Section Switcher: General & AI Intelligence */}
+      <div className="flex flex-wrap items-center gap-2 p-1.5 rounded-2xl bg-[var(--md-surface-container)] border border-[var(--md-outline-variant)] w-fit">
+        <button
+          type="button"
+          onClick={() => setSettingsTab('general')}
+          className={`px-3.5 py-2 text-xs font-semibold rounded-xl cursor-pointer transition-colors ${
+            settingsTab === 'general'
+              ? 'bg-[var(--md-primary)] text-[var(--md-on-primary)]'
+              : 'text-[var(--md-on-surface-variant)] hover:text-[var(--md-on-surface)]'
+          }`}
+        >
+          {isId ? 'Setelan Umum & Tema' : 'General & Theme'}
+        </button>
+        <button
+          type="button"
+          onClick={() => setSettingsTab('ai')}
+          className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl cursor-pointer transition-colors ${
+            settingsTab === 'ai'
+              ? 'bg-[var(--md-primary)] text-[var(--md-on-primary)]'
+              : 'text-[var(--md-on-surface-variant)] hover:text-[var(--md-on-surface)]'
+          }`}
+        >
+          <Sparkles className="h-3.5 w-3.5" />
+          {isId ? 'AI Intelligence → AI Provider Center' : 'AI Intelligence → AI Provider Center'}
+        </button>
+      </div>
+
+      {settingsTab === 'ai' ? (
+        <AiProviderCenterView
+          language={language}
+          accountId={accountId}
+          accountLabel={activeAccount?.label}
+          onRefreshAccounts={onRefreshAccounts}
+        />
+      ) : (
+        <>
+          {/* Quick access card to AI Provider Center */}
+          <GlassCard compact className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Sparkles className="h-4.5 w-4.5 text-[var(--md-primary)] shrink-0" />
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-[var(--md-on-surface)]">
+                  {isId ? 'AI Intelligence · AI Provider Center' : 'AI Intelligence · AI Provider Center'}
+                </p>
+                <p className="text-xs text-[var(--md-on-surface-muted)]">
+                  {isId
+                    ? 'Kelola banyak provider AI gratis/BYOK (Gemini, Groq, OpenRouter, Mistral, Ollama, Custom), kunci terenkripsi, dan mode Free-Only.'
+                    : 'Manage free/BYOK AI providers (Gemini, Groq, OpenRouter, Mistral, Ollama, Custom), encrypted keys, and Free-Only routing.'}
+                </p>
+              </div>
+            </div>
+            <GlassButton size="sm" variant="primary" onClick={() => setSettingsTab('ai')}>
+              {isId ? 'Buka AI Provider Center' : 'Open AI Provider Center'}
+            </GlassButton>
+          </GlassCard>
+
+          {/* Theme, Experience Mode & Material You Palette */}
+          <GlassCard className="space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h3 className="text-base font-semibold text-[var(--md-on-surface)]">
@@ -645,7 +703,13 @@ export function SettingsView({
                   <div className="rounded-lg bg-[var(--md-surface)] p-2 border border-[var(--md-outline-variant)]">
                     <p className="text-[10px] text-[var(--md-on-surface-muted)]">{isId ? 'Status AI Opsional' : 'Optional AI'}</p>
                     <p className={`font-semibold ${diagnostics.ai.available ? 'text-[var(--lg-success-text)]' : 'text-[var(--md-on-surface-muted)]'}`}>
-                      {diagnostics.ai.available ? (isId ? 'Aktif (Gemini)' : 'Available (Gemini)') : (isId ? 'Nonaktif (opsional)' : 'Unavailable (optional)')}
+                      {diagnostics.ai.available
+                        ? isId
+                          ? `Aktif (${diagnostics.ai.provider})`
+                          : `Available (${diagnostics.ai.provider})`
+                        : isId
+                          ? 'Nonaktif (opsional)'
+                          : 'Unavailable (optional)'}
                     </p>
                   </div>
                 </div>
@@ -1034,6 +1098,8 @@ export function SettingsView({
           </p>
         )}
       </GlassCard>
+        </>
+      )}
     </div>
   );
 }

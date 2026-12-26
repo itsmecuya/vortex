@@ -20,4 +20,7 @@ export * from './channelsConfig.ts';
 export * from './automationEngine.ts';
 export * from './avatarDiskCache.ts';
 export * from './aiProvider.ts';
+export * from './aiCatalog.ts';
+export * from './aiEcosystem.ts';
+export * from './aiSpecialized.ts';
 export * from './updateService.ts';

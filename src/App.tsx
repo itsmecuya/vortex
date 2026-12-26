@@ -1048,6 +1048,9 @@ export default function App() {
               config={state.config}
               enabledPlugins={state.enabledPlugins}
               stickerBinds={state.stickerBinds}
+              accountId={selectedAccount?.id ?? null}
+              accountLabel={selectedAccount?.label}
+              onRefreshAccounts={() => void refreshBackendState()}
               onLog={(level, msg) => appendLocalLog(level, msg)}
             />
           )}

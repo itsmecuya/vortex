@@ -8,7 +8,6 @@ import makeWASocket, {
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
-  generateMessageIDV2,
   proto,
   useMultiFileAuthState,
   type GroupMetadata,
@@ -39,17 +38,14 @@ import { VortexDatabase } from './database.ts';
 import { RedactedLogger, sanitizeErrorMessage } from './logger.ts';
 import { MediaEngine } from './mediaEngine.ts';
 import { PluginEngine } from './pluginEngine.ts';
+import type { AiEcosystemService } from './aiEcosystem.ts';
 import {
   canonicalizePhoneDigits,
   normalizeDigits,
   parseCommandText,
   resolveSenderAuthority,
 } from './commandParser.ts';
-import {
-  buildReadReceiptKeys,
-  canManualMarkRead,
-  shouldAutoSendReceipt,
-} from './readReceipts.ts';
+import { canManualMarkRead } from './readReceipts.ts';
 import { resolveSafeSubpath, sanitizeFileName } from './security.ts';
 import { downloadAndCacheAvatar, resolveLocalAvatarFile } from './avatarDiskCache.ts';
 import { AccountMessageCache, SentMessageTracker } from './messageCache.ts';
@@ -579,9 +575,10 @@ export class WhatsAppAccountRuntime {
   private readonly afkLastFired = new Map<string, number>();
   private readonly businessHoursLastFired = new Map<string, number>();
   private readonly avatarInFlight = new Map<string, Promise<{ url: string | null; status: AvatarStatus }>>();
-  private startupNotifiedForConnectedAt: number | null = null;
+  private startupNotifiedInSession = false;
   private channelFollowInFlight: Promise<void> | null = null;
   private readonly mediaDownloader?: (waMsg: WAMessage) => Promise<Buffer>;
+  private readonly ai?: AiEcosystemService;
 
   private readonly silentLogger = pino({ level: 'silent' });
 
@@ -591,6 +588,7 @@ export class WhatsAppAccountRuntime {
     logger: RedactedLogger;
     plugins: PluginEngine;
     media: MediaEngine;
+    ai?: AiEcosystemService;
     events?: WhatsAppRuntimeEvents;
     mediaDownloader?: (waMsg: WAMessage) => Promise<Buffer>;
   }) {
@@ -599,6 +597,7 @@ export class WhatsAppAccountRuntime {
     this.logger = deps.logger;
     this.plugins = deps.plugins;
     this.media = deps.media;
+    this.ai = deps.ai;
     this.events = deps.events ?? {};
     this.mediaDownloader = deps.mediaDownloader;
     const accountDir = resolveSafeSubpath(this.db.dataDir, 'accounts', this.accountId);
@@ -928,7 +927,7 @@ export class WhatsAppAccountRuntime {
       messagesSent: this.messagesSent,
       commandsExecuted: this.commandsExecuted,
       receiptsSent: this.receiptsSent,
-      readReceiptPolicy: account?.config.readReceiptPolicy ?? 'never',
+      readReceiptPolicy: 'never',
       hasAuthState,
       hasCustomGeminiKey: account?.hasCustomGeminiKey ?? false,
       browserIdentity: this.currentBrowserIsDesktop ? 'desktop-pairing' : 'android-viewonce',
@@ -1295,6 +1294,7 @@ export class WhatsAppAccountRuntime {
     this.qrRaw = null;
     this.pairingCode = null;
     this.connectedAt = null;
+    this.startupNotifiedInSession = false;
     this.cleanupSocket(sock);
     this.viewOnceInFlight.clear();
     this.messageReady.clear();
@@ -1441,6 +1441,7 @@ export class WhatsAppAccountRuntime {
     }
     this.connectedJid = null;
     this.connectedAt = null;
+    this.startupNotifiedInSession = false;
     this.qrDataUrl = null;
     this.qrRaw = null;
     this.pairingCode = null;
@@ -1551,26 +1552,27 @@ export class WhatsAppAccountRuntime {
         );
         this.clearPairingRestartTimer();
         this.pairingRestartTimer = setTimeout(() => {
+          if (this.stopping || this.desiredState === 'STOPPED') return;
           void this.restart();
         }, 3000);
         this.pairingRestartTimer.unref?.();
         return;
       }
 
-      // Apply optional read-receipt privacy sync if explicitly configured
+      // Apply optional read-receipt privacy hardening (only 'none' is permitted)
       const account = this.getAccount();
-      if (account && account.config.readReceiptsPrivacySync !== 'default') {
-        await this.syncReadReceiptsPrivacy(account.config.readReceiptsPrivacySync).catch(() => undefined);
+      if (account && account.config.readReceiptsPrivacySync === 'none') {
+        await this.syncReadReceiptsPrivacy('none').catch(() => undefined);
       }
 
-      // Send optional startup notification once per connection if enabled
+      // Send optional startup notification once per runtime start session (avoid spamming on transient reconnects)
       if (
         account &&
         account.config.startupMessage &&
         this.connectedAt !== null &&
-        this.startupNotifiedForConnectedAt !== this.connectedAt
+        !this.startupNotifiedInSession
       ) {
-        this.startupNotifiedForConnectedAt = this.connectedAt;
+        this.startupNotifiedInSession = true;
         const ownerDigits = !isPlaceholderOwnerNumber(account.config.ownerNumber)
           ? canonicalizePhoneDigits(account.config.ownerNumber)
           : '';
@@ -1692,7 +1694,8 @@ export class WhatsAppAccountRuntime {
         this.setState('RECONNECTING', label);
         this.logger.wa('WhatsAppRuntime', 'Restart requested by WhatsApp; reconnecting cleanly in 1s.', this.accountId);
         this.reconnectTimer = setTimeout(() => {
-          void this.start();
+          if (this.stopping || this.desiredState === 'STOPPED') return;
+          void this.start({ persistDesired: false });
         }, delay);
         this.reconnectTimer.unref?.();
         return;
@@ -1727,7 +1730,8 @@ export class WhatsAppAccountRuntime {
       );
 
       this.reconnectTimer = setTimeout(() => {
-        void this.start();
+        if (this.stopping || this.desiredState === 'STOPPED') return;
+        void this.start({ persistDesired: false });
       }, delay);
       this.reconnectTimer.unref?.();
     }
@@ -2002,7 +2006,7 @@ export class WhatsAppAccountRuntime {
             accountId: this.accountId,
             chatId,
             chatType,
-            displayName: isGroup ? chatId.split('@')[0] : fromMe ? chatId.split('@')[0] : senderName,
+            displayName: isGroup || fromMe ? '' : senderName,
             waMessageId,
             senderJid,
             senderName,
@@ -2070,17 +2074,8 @@ export class WhatsAppAccountRuntime {
         const parsed = parseCommandText(commandText, account.config.prefix);
         const isCommand = Boolean(parsed && this.plugins.hasCommand(parsed.command));
 
-        // Automatic read receipts governed strictly by account policy (default: 'never')
-        if (!fromMe && shouldAutoSendReceipt(account.config.readReceiptPolicy, isCommand, fromMe) && this.sock) {
-          const keys = buildReadReceiptKeys([{ chatId, waMessageId, participantJid }]);
-          await this.sock
-            .readMessages(keys)
-            .then(() => {
-              this.db.markReceiptsSent(this.accountId, chatId, [waMessageId]);
-              this.receiptsSent += 1;
-            })
-            .catch(() => undefined);
-        }
+        // Strict privacy compliance: WA AGENT enforces readReceiptPolicy = NEVER
+        // and never sends WhatsApp read receipts for incoming messages or commands.
 
         // Single-character / single-emoji Reply Trigger — STRICTLY only for genuine View Once messages
         if (
@@ -2343,9 +2338,31 @@ export class WhatsAppAccountRuntime {
             rawMessage: waMsg,
             capabilities: {
               ...this.media.getCapabilities(),
-              geminiAvailable: Boolean(geminiKey),
+              geminiAvailable: Boolean(
+                geminiKey ||
+                  this.ai?.listProviders(this.accountId).some((p) => p.enabled && (p.hasApiKey || p.allowLocal))
+              ),
             },
             geminiApiKey: geminiKey,
+            aiGenerate: this.ai
+              ? async ({ prompt, systemInstruction, isPrivateChat }) => {
+                  const res = await this.ai!.generate({
+                    accountId: this.accountId,
+                    feature: 'general_chat',
+                    prompt,
+                    systemInstruction,
+                    isPrivateChat,
+                    consentGranted: true,
+                  });
+                  return {
+                    ok: res.ok,
+                    text: res.text,
+                    providerId: res.providerId,
+                    model: res.model,
+                    error: res.error,
+                  };
+                }
+              : undefined,
             reply: async (t) => {
               await this.sendText(chatId, t, waMsg, { isAutomated: true });
             },
@@ -2724,18 +2741,15 @@ export class WhatsAppAccountRuntime {
                 mediaKeyField: field,
               };
             },
-            relayMediaCopy: async (jid, mediaKeyField, rawMediaNode): Promise<MediaSendResult> => {
-              if (!this.sock) {
-                return { messageId: null, confirmed: false, targetJid: jid, error: 'WhatsApp socket not connected.' };
-              }
-              const targetJid = jid.replace(/:\d+(@)/, '$1');
-              const cleanNode = { ...rawMediaNode, viewOnce: false, contextInfo: undefined };
-              const id = generateMessageIDV2(this.sock.user?.id);
-              this.sentTracker.add(id);
-              await this.sock.relayMessage(targetJid, { [mediaKeyField]: cleanNode } as never, { messageId: id });
-              this.messagesSent += 1;
-              this.emitSnapshot();
-              return { messageId: id, confirmed: Boolean(id), targetJid, error: null };
+            relayMediaCopy: async (jid): Promise<MediaSendResult> => {
+              // Speculative raw relayMessage fallback is disabled: relaying an unverified
+              // or expired protobuf descriptor can send broken media and report false success.
+              return {
+                messageId: null,
+                confirmed: false,
+                targetJid: jid.replace(/:\d+(@)/, '$1'),
+                error: 'Speculative raw relay fallback is disabled; verified downloaded media bytes are required.',
+              };
             },
             sendSoundSticker: async (ssPayload) => {
               if (!this.sock) throw new Error('WhatsApp socket not connected.');
@@ -2890,8 +2904,8 @@ export class WhatsAppAccountRuntime {
       id: `msg-${crypto.randomBytes(10).toString('hex')}`,
       accountId: this.accountId,
       chatId,
-      chatType: isGroup ? 'GROUP' : 'PRIVATE',
-      displayName: chatId.split('@')[0],
+      chatType: isGroup ? 'GROUP' : chatId.endsWith('@broadcast') ? 'BROADCAST' : 'PRIVATE',
+      displayName: '',
       waMessageId,
       senderJid: this.connectedJid ?? 'me@s.whatsapp.net',
       senderName: 'Me',
@@ -3381,16 +3395,18 @@ export class WhatsAppAccountRuntime {
           });
         }
 
-        const node = getInnerMediaObject(unwrapped.content);
-        if (node && this.sock) {
-          const id = generateMessageIDV2(this.sock.user?.id);
-          this.sentTracker.add(id);
-          await this.sock.relayMessage(dest, { [field]: { ...node, viewOnce: false, contextInfo: undefined } } as never, { messageId: id });
-          this.messagesSent += 1;
-          this.emitSnapshot();
-          return { messageId: id, confirmed: Boolean(id), targetJid: dest, error: null };
-        }
-        return { messageId: null, confirmed: false, targetJid: dest, error: 'Could not download or relay View Once media.' };
+        // Do NOT speculatively call sock.relayMessage() when download fails or expires:
+        // Baileys relayMessage only forwards the same dead URL/directPath/mediaKey descriptor
+        // and does not recover bytes, risking broken sends and false SENT_CONFIRMED status.
+        const dlState = this.viewOnceStates.get(targetId);
+        return {
+          messageId: null,
+          confirmed: false,
+          targetJid: dest,
+          error:
+            dlState?.error ??
+            `View Once media bytes unavailable [${dlState?.status ?? 'DOWNLOAD_FAILED'}]. No message was sent.`,
+        };
       } catch (err) {
         return { messageId: null, confirmed: false, targetJid: dest, error: sanitizeErrorMessage(err) };
       }
@@ -3427,49 +3443,25 @@ export class WhatsAppAccountRuntime {
     }
   }
 
-  // Explicit manual read receipt endpoint — strictly enforces account policy!
+  // Read receipts are strictly disabled (policy: NEVER).
+  // Kept only to fail closed if invoked by legacy callers.
   async markChatReadOnWhatsApp(
-    chatId: string,
-    messageIds?: string[]
+    _chatId: string,
+    _messageIds?: string[]
   ): Promise<{ sentCount: number; keysCount: number }> {
-    const account = this.getAccount();
-    if (!account) {
-      throw new Error('Account not found.');
-    }
-    const check = canManualMarkRead(account.config.readReceiptPolicy);
-    if (!check.allowed) {
-      throw new Error(check.reason ?? 'Read receipts are disabled by policy.');
-    }
-    if (!this.sock || this.state !== 'CONNECTED') {
-      throw new Error('WhatsApp account is not connected.');
-    }
-
-    const pending = this.db.getMessagesPendingReadReceipt(this.accountId, chatId, messageIds);
-    if (pending.length === 0) {
-      return { sentCount: 0, keysCount: 0 };
-    }
-
-    const keys = buildReadReceiptKeys(pending);
-    await this.sock.readMessages(keys);
-    const updated = this.db.markReceiptsSent(
-      this.accountId,
-      chatId,
-      pending.map((p) => p.waMessageId)
+    const check = canManualMarkRead('never');
+    throw new Error(
+      check.reason ?? 'Read receipts are strictly disabled (policy: NEVER).'
     );
-    this.receiptsSent += updated;
-    this.emitSnapshot();
-    this.logger.wa(
-      'WhatsAppRuntime',
-      `Manually sent ${keys.length} read receipt(s) for ${chatId}.`,
-      this.accountId
-    );
-    return { sentCount: updated, keysCount: keys.length };
   }
 
   async syncReadReceiptsPrivacy(mode: 'all' | 'none'): Promise<void> {
+    if (mode !== 'none') {
+      throw new Error('Only readReceiptsPrivacySync="none" is permitted under strict NEVER compliance.');
+    }
     if (!this.sock || this.state !== 'CONNECTED') return;
-    await this.sock.updateReadReceiptsPrivacy(mode);
-    this.logger.security('WhatsAppRuntime', `Synced WhatsApp read receipts privacy to "${mode}".`, this.accountId);
+    await this.sock.updateReadReceiptsPrivacy('none');
+    this.logger.security('WhatsAppRuntime', 'Synced WhatsApp read receipts privacy to "none".', this.accountId);
   }
 
   private getStatusDir(): string {
@@ -3482,9 +3474,12 @@ export class WhatsAppAccountRuntime {
     contacts: Array<{
       id?: string;
       lid?: string | null;
+      phoneNumber?: string | null;
+      pn?: string | null;
       name?: string | null;
       notify?: string | null;
       verifiedName?: string | null;
+      imgUrl?: string | null;
     }>
   ): void {
     const account = this.getAccount();
@@ -3497,7 +3492,9 @@ export class WhatsAppAccountRuntime {
       if (!rawJid || rawJid === 'status@broadcast' || rawJid.endsWith('@g.us')) continue;
       const isLid = rawJid.endsWith('@lid');
       const normalized = normalizeBareJid(rawJid) ?? rawJid;
-      const phone = !isLid ? canonicalizePhoneDigits(normalized) || null : null;
+      const phoneHint = (c.phoneNumber || c.pn || '').trim();
+      const phone =
+        (!isLid ? canonicalizePhoneDigits(normalized) : canonicalizePhoneDigits(phoneHint)) || null;
       const name = c.name?.trim() || null;
       const notify = c.notify?.trim() || null;
       const verifiedName = c.verifiedName?.trim() || null;
@@ -3511,7 +3508,9 @@ export class WhatsAppAccountRuntime {
         verifiedName,
         isSaved: Boolean(name),
       });
-      this.db.invalidateAvatarCache(this.accountId, normalized);
+      if ('imgUrl' in c && c.imgUrl !== undefined) {
+        this.db.invalidateAvatarCache(this.accountId, normalized);
+      }
       savedCount += 1;
     }
     if (savedCount > 0) {
@@ -3690,10 +3689,7 @@ export class WhatsAppAccountRuntime {
     const classified = classifyMessage(content);
     const existing = this.db.getStatusItem(this.accountId, statusId);
 
-    // Optional explicit read receipt for statuses only when autoReadStatus is enabled
-    if (account.config.autoReadStatus && this.sock) {
-      await this.sock.readMessages([key]).catch(() => undefined);
-    }
+    // Strict privacy compliance: never send WhatsApp read receipts for status feeds.
 
     // 1. Auto Like Status (default OFF, ❤️, dedup ON, whitelist/blacklist precedence)
     let liked = existing?.liked ?? false;

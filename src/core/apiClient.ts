@@ -1347,4 +1347,376 @@ export const vortexApi = {
       `/api/accounts/${encodeURIComponent(accountId)}/stories`,
       { method: 'POST', body: JSON.stringify(payload) }
     ),
+
+  // --- AI Provider Center (never stores plaintext keys in browser) ---
+
+  getAiOverview: (accountId: string) =>
+    requestJson<AiOverviewDto>(`/api/accounts/${encodeURIComponent(accountId)}/ai/overview`),
+
+  saveAiProvider: (
+    accountId: string,
+    payload: {
+      id?: string;
+      catalogId: string;
+      displayName?: string;
+      baseUrl?: string;
+      authHeader?: string;
+      defaultModel?: string;
+      customModels?: string[];
+      apiKey?: string | null;
+      enabled?: boolean;
+      priority?: number;
+      tierOverride?: 'free' | 'paid' | 'trial' | 'local' | 'unknown' | null;
+      allowLocal?: boolean;
+    }
+  ) =>
+    requestJson<{ provider: AiProviderDto }>(`/api/accounts/${encodeURIComponent(accountId)}/ai/providers`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateAiProvider: (
+    accountId: string,
+    providerId: string,
+    payload: {
+      catalogId?: string;
+      displayName?: string;
+      baseUrl?: string;
+      authHeader?: string;
+      defaultModel?: string;
+      customModels?: string[];
+      apiKey?: string | null;
+      enabled?: boolean;
+      priority?: number;
+      tierOverride?: 'free' | 'paid' | 'trial' | 'local' | 'unknown' | null;
+      allowLocal?: boolean;
+    }
+  ) =>
+    requestJson<{ provider: AiProviderDto }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/providers/${encodeURIComponent(providerId)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    ),
+
+  deleteAiProvider: (accountId: string, providerId: string) =>
+    requestJson<{ ok: boolean; deleted: boolean }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/providers/${encodeURIComponent(providerId)}`,
+      { method: 'DELETE' }
+    ),
+
+  testAiProvider: (accountId: string, providerId: string, model?: string) =>
+    requestJson<AiProviderTestResultDto>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/providers/${encodeURIComponent(providerId)}/test`,
+      { method: 'POST', body: JSON.stringify(model ? { model } : {}) }
+    ),
+
+  updateAiSettings: (accountId: string, patch: Partial<AiAccountSettingsDto>) =>
+    requestJson<{ settings: AiAccountSettingsDto }>(`/api/accounts/${encodeURIComponent(accountId)}/ai/settings`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+
+  generateAiDraft: (
+    accountId: string,
+    payload: {
+      feature: string;
+      prompt: string;
+      systemInstruction?: string;
+      providerId?: string;
+      modelId?: string;
+      isPrivateChat?: boolean;
+      consentGranted?: boolean;
+    }
+  ) =>
+    requestJson<AiGenerateResultDto>(`/api/accounts/${encodeURIComponent(accountId)}/ai/generate`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  resetAiFeatureRoute: (accountId: string, featureKey: string) =>
+    requestJson<{ ok: boolean; settings: AiAccountSettingsDto }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/features/${encodeURIComponent(featureKey)}`,
+      { method: 'DELETE' }
+    ),
+
+  getAiPermissions: (accountId: string) =>
+    requestJson<AiPermissionStateDto>(`/api/accounts/${encodeURIComponent(accountId)}/ai/permissions`),
+
+  createAiPermissionRequest: (
+    accountId: string,
+    payload: {
+      senderJid: string;
+      senderDigits?: string;
+      chatId?: string;
+      requestText: string;
+      scope: 'ai_chat' | 'ai_media' | 'ai_tools';
+    }
+  ) =>
+    requestJson<{ request: AiPermissionRequestDto; state: AiPermissionStateDto }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/permissions/requests`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  decideAiPermissionRequest: (
+    accountId: string,
+    reqId: string,
+    decision: 'approved' | 'denied' | 'revoked'
+  ) =>
+    requestJson<{ request: AiPermissionRequestDto; allowList: string[]; denyList: string[]; state: AiPermissionStateDto }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/permissions/requests/${encodeURIComponent(reqId)}/decide`,
+      { method: 'POST', body: JSON.stringify({ decision }) }
+    ),
+
+  removeAiPermissionRule: (accountId: string, target: string) =>
+    requestJson<{ allowList: string[]; denyList: string[]; removed: boolean; state: AiPermissionStateDto }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/permissions/rules/${encodeURIComponent(target)}`,
+      { method: 'DELETE' }
+    ),
+
+  deleteAiPermissionRequest: (accountId: string, reqId: string) =>
+    requestJson<{ ok: boolean; deleted: boolean; state: AiPermissionStateDto }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/permissions/requests/${encodeURIComponent(reqId)}`,
+      { method: 'DELETE' }
+    ),
 };
+
+export type AiConnectionStatusDto =
+  | 'NOT_CONFIGURED'
+  | 'CONFIGURED'
+  | 'VALIDATING'
+  | 'CONNECTED'
+  | 'RATE_LIMITED'
+  | 'QUOTA_EXHAUSTED'
+  | 'INVALID_KEY'
+  | 'UNAVAILABLE'
+  | 'DISABLED'
+  | 'ERROR';
+
+export interface AiCatalogModelDto {
+  id: string;
+  label: string;
+  tier: 'free' | 'paid' | 'trial' | 'local' | 'unknown';
+  capabilities: string[];
+  contextWindow: number | null;
+  inputPricePer1mUsd: number | null;
+  outputPricePer1mUsd: number | null;
+  latencyClass: string;
+  qualityRank: number;
+  notes?: string;
+}
+
+export interface AiCatalogProviderDto {
+  id: string;
+  name: string;
+  category: 'general' | 'aggregator' | 'serverless' | 'local' | 'custom';
+  adapter: 'gemini' | 'openai_compat' | 'cohere' | 'cloudflare_ai' | 'ollama';
+  websiteUrl: string;
+  docsUrl: string;
+  apiKeyGuideUrl: string;
+  defaultBaseUrl: string;
+  authType: string;
+  defaultAuthHeader: string;
+  requiresApiKey: boolean;
+  requiresAccountId?: boolean;
+  freeTierStatus: 'free_tier' | 'trial_credit' | 'paid_only' | 'local_free' | 'unknown';
+  paidTierStatus: string;
+  rateLimitNote: string;
+  pricingNote: string;
+  lastVerifiedDate: string;
+  integrationStatus: string;
+  summaryId: string;
+  summaryEn: string;
+  keyHintId: string;
+  keyHintEn: string;
+  models: AiCatalogModelDto[];
+  isLocalOnly?: boolean;
+}
+
+export interface AiFeatureDefDto {
+  key: string;
+  labelId: string;
+  labelEn: string;
+  descriptionId: string;
+  descriptionEn: string;
+  requiredCapability: string;
+  preferLatency: boolean;
+  defaultEnabled: boolean;
+  draftOnly: true;
+}
+
+export interface AiProviderDto {
+  id: string;
+  accountId: string;
+  catalogId: string;
+  displayName: string;
+  adapter: string;
+  baseUrl: string;
+  authHeader: string;
+  defaultModel: string;
+  customModels: string[];
+  hasApiKey: boolean;
+  keyMasked: string | null;
+  enabled: boolean;
+  priority: number;
+  tierOverride: 'free' | 'paid' | 'trial' | 'local' | 'unknown' | null;
+  allowLocal: boolean;
+  status: AiConnectionStatusDto;
+  lastTestedAt: number | null;
+  lastError: string | null;
+  lastLatencyMs: number | null;
+  consecutiveFailures: number;
+  circuitOpenUntil: number | null;
+  rateLimitRemaining: string | null;
+  rateLimitResetAt: string | null;
+}
+
+export interface AiAccountSettingsDto {
+  routingMode: 'FREE_ONLY' | 'FREE_FIRST' | 'BALANCED' | 'BEST_QUALITY' | 'LOWEST_LATENCY' | 'LOWEST_COST' | 'MANUAL';
+  allowPaidProvider: boolean;
+  autoPaidFallback: boolean;
+  requireUserApprovalForPaid: boolean;
+  defaultProviderId: string | null;
+  dailyRequestLimit: number;
+  monthlySpendingLimitUsd: number;
+  emergencyDisableAi: boolean;
+  sharedApiKeyEnabled: boolean;
+  mode: 'PERSONAL' | 'SAFE_SHARING';
+  privacyExcludePrivateChats: boolean;
+  privacyRedactPii: boolean;
+  privacyRequireConsent: boolean;
+  featureRoutes: Record<
+    string,
+    {
+      enabled: boolean;
+      providerId?: string;
+      modelId?: string;
+      fallbackProviderId?: string;
+      fallbackModelId?: string;
+      dailyLimit?: number;
+      monthlySpendLimitUsd?: number;
+      priority?: number;
+    }
+  >;
+}
+
+export interface AiCompatibleModelOptionDto {
+  providerId: string;
+  providerName: string;
+  adapter: string;
+  modelId: string;
+  modelLabel: string;
+  tier: 'free' | 'paid' | 'trial' | 'local' | 'unknown';
+  capabilities: string[];
+  enabled: boolean;
+  configured: boolean;
+}
+
+export interface AiPermissionRequestDto {
+  id: string;
+  accountId: string;
+  senderJid: string;
+  senderDigits: string;
+  chatId: string;
+  requestText: string;
+  scope: 'ai_chat' | 'ai_media' | 'ai_tools';
+  status: 'pending' | 'approved' | 'denied' | 'revoked';
+  decidedBy: string | null;
+  decidedAt: number | null;
+  expiresAt: number | null;
+  createdAt: number;
+}
+
+export interface AiPermissionStateDto {
+  allowList: string[];
+  denyList: string[];
+  requests: AiPermissionRequestDto[];
+  boundaryNote: string;
+}
+
+export interface AiUsageSummaryDto {
+  dailyRequests: number;
+  monthlyRequests: number;
+  totalRequests: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  tokensEstimatedAny: boolean;
+  monthlyEstimatedCostUsd: number;
+  costHasUnknownEntries: boolean;
+  failedRequests: number;
+  rateLimitEvents: number;
+  byProvider: Array<{ providerId: string; requests: number; inputTokens: number; outputTokens: number; failures: number }>;
+}
+
+export interface AiUsageLogDto {
+  id: string;
+  providerId: string;
+  model: string;
+  feature: string;
+  status: string;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  tokensEstimated: boolean;
+  estimatedCostUsd: number | null;
+  latencyMs: number | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  createdAt: number;
+}
+
+export interface AiAuditLogDto {
+  id: string;
+  action: string;
+  providerId: string | null;
+  detail: string;
+  createdAt: number;
+}
+
+export interface AiOverviewDto {
+  accountId: string;
+  status: AiConnectionStatusDto;
+  connectedCount: number;
+  configuredCount: number;
+  envGeminiPresent: boolean;
+  envGeminiScopeNote: string;
+  providers: AiProviderDto[];
+  settings: AiAccountSettingsDto;
+  catalog: AiCatalogProviderDto[];
+  features: AiFeatureDefDto[];
+  compatibleModelsByFeature?: Record<string, AiCompatibleModelOptionDto[]>;
+  specializedAdaptersReady?: boolean;
+  usageSummary: AiUsageSummaryDto;
+  recentErrors: AiUsageLogDto[];
+  auditLogs: AiAuditLogDto[];
+  sharingNotice: string;
+}
+
+export interface AiProviderTestResultDto {
+  ok: boolean;
+  providerId: string;
+  model: string;
+  status: AiConnectionStatusDto;
+  latencyMs: number;
+  httpStatus?: number;
+  rateLimitRemaining?: string | null;
+  rateLimitResetAt?: string | null;
+  sampleReply?: string;
+  error?: string;
+  checkedAt: number;
+}
+
+export interface AiGenerateResultDto {
+  ok: boolean;
+  text: string | null;
+  providerId: string | null;
+  model: string | null;
+  tier: string;
+  latencyMs: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  tokensEstimated: boolean;
+  estimatedCostUsd: number | null;
+  attemptedProviders: Array<{ providerId: string; model: string; status: string; error?: string }>;
+  error?: string;
+  code?: string;
+  draftOnly: true;
+}
+
