@@ -32,7 +32,7 @@ export function getDefaultPreferences(): WaAgentPreferences {
   }
   return {
     language: 'id',
-    themeMode: 'light', // Default Light Mode — CUYARA Core parity
+    themeMode: 'light', // Default Light Porcelain theme — WA AGENT
     seed: 'lavender',
     blurScale: 1,
     experienceMode: 'BEGINNER',

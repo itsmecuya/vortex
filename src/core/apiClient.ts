@@ -59,6 +59,8 @@ export interface AccountConfigDto {
   botName: string;
   ownerName: string;
   ownerNumber: string;
+  ownerDestinationMode?: 'OWNER_DM' | 'SELF_CHAT' | 'CUSTOM_JID';
+  ownerCustomJid?: string;
   prefix: string;
   mode: 'private' | 'public';
   aiName: string;
@@ -165,6 +167,82 @@ export interface VaultItemDto {
   sourceChatId: string | null;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface OwnerDestinationResolutionDto {
+  jid: string | null;
+  mode: 'OWNER_DM' | 'SELF_CHAT' | 'CUSTOM_JID';
+  status: 'READY' | 'BLOCKED_CONFIG';
+  reasonCode:
+    | 'OK'
+    | 'MISSING_OWNER_NUMBER'
+    | 'PLACEHOLDER_OWNER_NUMBER'
+    | 'INVALID_OWNER_NUMBER'
+    | 'SELF_CHAT_NOT_CONNECTED'
+    | 'INVALID_CUSTOM_JID'
+    | 'CUSTOM_JID_PLACEHOLDER';
+  error: string | null;
+  normalizedPhone: string | null;
+  warnings: string[];
+}
+
+export interface NotificationReadinessDto {
+  ownerDestination: OwnerDestinationResolutionDto;
+  modes: {
+    OWNER_DM: OwnerDestinationResolutionDto;
+    SELF_CHAT: OwnerDestinationResolutionDto;
+    CUSTOM_JID: OwnerDestinationResolutionDto;
+  };
+  antiDelete: {
+    enabled: boolean;
+    mode: 'off' | 'private' | 'chat';
+    status: 'READY' | 'DISABLED' | 'BLOCKED_CONFIG';
+    destinationJid: string | null;
+    reason: string | null;
+  };
+  antiEdit: {
+    enabled: boolean;
+    status: 'READY' | 'DISABLED' | 'BLOCKED_CONFIG';
+    destinationJid: string | null;
+    reason: string | null;
+  };
+  startupNotification: {
+    enabled: boolean;
+    status: 'READY' | 'DISABLED' | 'BLOCKED_CONFIG';
+    destinationJid: string | null;
+    reason: string | null;
+  };
+  viewOnce: {
+    enabled: boolean;
+    status: 'READY' | 'DISABLED' | 'BLOCKED_CONFIG';
+    destinationJid: string | null;
+    reason: string | null;
+  };
+}
+
+export interface OwnerDestinationStatusDto {
+  accountId: string;
+  connected: boolean;
+  connectedJid: string | null;
+  config: {
+    ownerNumber: string;
+    ownerDestinationMode: 'OWNER_DM' | 'SELF_CHAT' | 'CUSTOM_JID';
+    ownerCustomJid: string;
+    viewOnceDestinationMode: 'OWNER_DM' | 'SELF_CHAT' | 'CUSTOM_JID';
+    viewOnceCustomJid: string;
+  };
+  readiness: NotificationReadinessDto;
+}
+
+export interface OwnerDestinationTestResponseDto {
+  sent: boolean;
+  dryRun: boolean;
+  requiresConfirmation: boolean;
+  ackConfirmed: boolean;
+  waMessageId: string | null;
+  destination: OwnerDestinationResolutionDto;
+  connected: boolean;
+  error: string | null;
 }
 
 export interface ViewOnceStatusResponseDto {
@@ -1030,6 +1108,51 @@ export const vortexApi = {
   getViewOnceStatus: (accountId: string) =>
     requestJson<ViewOnceStatusResponseDto>(`/api/accounts/${encodeURIComponent(accountId)}/view-once-status`),
 
+  getOwnerDestination: (accountId: string) =>
+    requestJson<OwnerDestinationStatusDto>(`/api/accounts/${encodeURIComponent(accountId)}/owner-destination`),
+
+  validateOwnerDestination: (
+    accountId: string,
+    payload: { mode?: 'OWNER_DM' | 'SELF_CHAT' | 'CUSTOM_JID'; ownerNumber?: string; customJid?: string }
+  ) =>
+    requestJson<{
+      accountId: string;
+      dryRun: boolean;
+      resolution: OwnerDestinationResolutionDto;
+      readiness: NotificationReadinessDto;
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/owner-destination/validate`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  saveOwnerDestination: (
+    accountId: string,
+    payload: { mode: 'OWNER_DM' | 'SELF_CHAT' | 'CUSTOM_JID'; ownerNumber?: string; customJid?: string; syncViewOnce?: boolean }
+  ) =>
+    requestJson<{
+      account: { id: string; label: string; config: AccountConfigDto };
+      resolution: OwnerDestinationResolutionDto;
+      readiness: NotificationReadinessDto;
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/owner-destination`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  clearOwnerDestination: (accountId: string) =>
+    requestJson<{ ok: boolean; account: { id: string; label: string; config: AccountConfigDto }; readiness: NotificationReadinessDto }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/owner-destination`,
+      { method: 'DELETE' }
+    ),
+
+  testOwnerDestination: (accountId: string, confirmSend = false) =>
+    requestJson<OwnerDestinationTestResponseDto>(
+      `/api/accounts/${encodeURIComponent(accountId)}/owner-destination/test`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ confirmSend }),
+      }
+    ),
+
   listAutomations: (accountId: string) =>
     requestJson<{ rules: AutomationRuleDto[] }>(`/api/accounts/${encodeURIComponent(accountId)}/automations`),
 
@@ -1477,6 +1600,242 @@ export const vortexApi = {
       `/api/accounts/${encodeURIComponent(accountId)}/ai/permissions/requests/${encodeURIComponent(reqId)}`,
       { method: 'DELETE' }
     ),
+
+  getAiCapabilityMatrix: (accountId: string) =>
+    requestJson<{ accountId: string; matrix: AiCapabilityMatrixRowDto[]; note: string }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/capability-matrix`
+    ),
+
+  generateAiImage: (
+    accountId: string,
+    payload: {
+      prompt: string;
+      aspectRatio?: '1:1' | '16:9' | '9:16' | '4:3' | '3:4';
+      size?: '1K' | '2K';
+      providerId?: string;
+      modelId?: string;
+      consentGranted?: boolean;
+      allowPaidOverride?: boolean;
+      saveToLibrary?: boolean;
+    }
+  ) =>
+    requestJson<AiImageResultDto>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/images/generate`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  editAiImage: (
+    accountId: string,
+    payload: {
+      prompt: string;
+      sourceImageBase64: string;
+      sourceMimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+      aspectRatio?: '1:1' | '16:9' | '9:16' | '4:3' | '3:4';
+      size?: '1K' | '2K';
+      providerId?: string;
+      modelId?: string;
+      consentGranted?: boolean;
+      allowPaidOverride?: boolean;
+      saveToLibrary?: boolean;
+    }
+  ) =>
+    requestJson<AiImageResultDto>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/images/edit`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  generateAiDocument: (
+    accountId: string,
+    payload: {
+      format: 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'csv' | 'md' | 'txt';
+      title: string;
+      subtitle?: string;
+      author?: string;
+      body?: string;
+      sections?: Array<{ heading: string; paragraphs: string[]; bullets?: string[] }>;
+      table?: { sheetName?: string; headers: string[]; rows: Array<Array<string | number | boolean | null>> };
+      slides?: Array<{ title: string; bullets: string[] }>;
+      saveToLibrary?: boolean;
+    }
+  ) =>
+    requestJson<AiGeneratedDocResultDto>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/documents/generate`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  runAiSpecialized: (
+    accountId: string,
+    capability: 'vision' | 'audio_transcription' | 'tts' | 'document' | 'embedding' | 'rerank',
+    payload: Record<string, unknown>
+  ) =>
+    requestJson<Record<string, unknown>>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/specialized/${encodeURIComponent(capability)}`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  listAiMedia: (
+    accountId: string,
+    opts?: { kind?: 'all' | AiMediaKindDto; search?: string; limit?: number; offset?: number }
+  ) => {
+    const q = new URLSearchParams();
+    if (opts?.kind) q.set('kind', opts.kind);
+    if (opts?.search) q.set('search', opts.search);
+    if (typeof opts?.limit === 'number') q.set('limit', String(opts.limit));
+    if (typeof opts?.offset === 'number') q.set('offset', String(opts.offset));
+    return requestJson<{
+      items: AiMediaItemDto[];
+      total: number;
+      counts: Record<'all' | AiMediaKindDto, number>;
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/ai-media?${q.toString()}`);
+  },
+
+  renameAiMedia: (accountId: string, itemId: string, fileName: string) =>
+    requestJson<{ item: AiMediaItemDto }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai-media/${encodeURIComponent(itemId)}`,
+      { method: 'PATCH', body: JSON.stringify({ fileName }) }
+    ),
+
+  deleteAiMedia: (accountId: string, itemId: string) =>
+    requestJson<{ deleted: boolean; itemId: string }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai-media/${encodeURIComponent(itemId)}`,
+      { method: 'DELETE' }
+    ),
+
+  listPluginManifests: (accountId: string) =>
+    requestJson<{ apiVersion: string; manifests: PluginManifestDto[] }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/plugins/manifests`
+    ),
+
+  // --- Multi API Key Credential Manager ---
+  listAiCredentials: (accountId: string, providerId?: string) =>
+    requestJson<{ credentials: Array<Record<string, unknown>> }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/credentials${providerId ? `?providerId=${encodeURIComponent(providerId)}` : ''}`
+    ),
+
+  addAiCredential: (
+    accountId: string,
+    payload: { providerId: string; label: string; secret: string; priority?: number; enabled?: boolean }
+  ) =>
+    requestJson<{ credential: Record<string, unknown> }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/credentials`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  updateAiCredential: (
+    accountId: string,
+    credId: string,
+    payload: { label?: string; secret?: string; enabled?: boolean; priority?: number; clearCooldown?: boolean }
+  ) =>
+    requestJson<{ credential: Record<string, unknown> }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/credentials/${encodeURIComponent(credId)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    ),
+
+  deleteAiCredential: (accountId: string, credId: string) =>
+    requestJson<{ deleted: boolean }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/credentials/${encodeURIComponent(credId)}`,
+      { method: 'DELETE' }
+    ),
+
+  // --- Multi-Agent & Orchestrator ---
+  listAiAgents: (accountId: string) =>
+    requestJson<{ agents: Array<Record<string, unknown>> }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/agents`
+    ),
+
+  saveAiAgent: (accountId: string, payload: Record<string, unknown>) =>
+    requestJson<{ agent: Record<string, unknown> }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/agents`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  runOrchestrator: (
+    accountId: string,
+    payload: {
+      prompt: string;
+      mode: 'SIMPLE' | 'SMART' | 'EXPERT' | 'CONSENSUS';
+      consentGranted: boolean;
+      useCache?: boolean;
+      maxTaskTokens?: number;
+    }
+  ) =>
+    requestJson<Record<string, unknown>>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/orchestrate`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  listOrchestrationRuns: (accountId: string) =>
+    requestJson<{ runs: Array<Record<string, unknown>> }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/orchestrate/runs`
+    ),
+
+  // --- Token Optimizer ---
+  getOptimizerAnalytics: (accountId: string) =>
+    requestJson<{
+      cachedEntries: number;
+      totalCacheHits: number;
+      estimatedTokensSavedByCache: number;
+      totalRuns: number;
+      avgTokensPerRun: number;
+      cacheHitRate: number;
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/ai/optimizer/analytics`),
+
+  clearOptimizerCache: (accountId: string) =>
+    requestJson<{ cleared: number }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/ai/optimizer/cache/clear`,
+      { method: 'POST' }
+    ),
+
+  // --- MCP Ecosystem ---
+  getMcpConnectors: (accountId: string) =>
+    requestJson<{ connectors: Array<Record<string, unknown>> }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/mcp/connectors`
+    ),
+
+  listMcpServers: (accountId: string) =>
+    requestJson<{ servers: Array<Record<string, unknown>> }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/mcp/servers`
+    ),
+
+  addMcpServer: (accountId: string, payload: Record<string, unknown>) =>
+    requestJson<{ server: Record<string, unknown> }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/mcp/servers`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  approveMcpServer: (accountId: string, srvId: string, approved: boolean) =>
+    requestJson<{ server: Record<string, unknown> }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/mcp/servers/${encodeURIComponent(srvId)}/approve`,
+      { method: 'POST', body: JSON.stringify({ approved }) }
+    ),
+
+  setMcpServerEnabled: (accountId: string, srvId: string, enabled: boolean) =>
+    requestJson<{ server: Record<string, unknown> }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/mcp/servers/${encodeURIComponent(srvId)}/enabled`,
+      { method: 'POST', body: JSON.stringify({ enabled }) }
+    ),
+
+  connectMcpServer: (accountId: string, srvId: string) =>
+    requestJson<Record<string, unknown>>(
+      `/api/accounts/${encodeURIComponent(accountId)}/mcp/servers/${encodeURIComponent(srvId)}/connect`,
+      { method: 'POST' }
+    ),
+
+  deleteMcpServer: (accountId: string, srvId: string) =>
+    requestJson<{ deleted: boolean }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/mcp/servers/${encodeURIComponent(srvId)}`,
+      { method: 'DELETE' }
+    ),
+
+  listMcpTools: (accountId: string) =>
+    requestJson<{ tools: Array<Record<string, unknown>> }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/mcp/tools`
+    ),
+
+  listMcpLogs: (accountId: string) =>
+    requestJson<{ logs: Array<Record<string, unknown>> }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/mcp/logs`
+    ),
 };
 
 export type AiConnectionStatusDto =
@@ -1720,3 +2079,88 @@ export interface AiGenerateResultDto {
   draftOnly: true;
 }
 
+export type AiMediaKindDto = 'image' | 'audio' | 'video' | 'document';
+
+export interface AiMediaItemDto {
+  id: string;
+  accountId: string;
+  kind: AiMediaKindDto;
+  fileName: string;
+  storedName: string;
+  mimeType: string;
+  sizeBytes: number;
+  source: 'ai_image_gen' | 'ai_image_edit' | 'ai_tts' | 'ai_doc_gen' | 'ai_upload';
+  providerId: string | null;
+  model: string | null;
+  promptSummary: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AiCapabilityMatrixRowDto {
+  providerId: string;
+  text: string;
+  imageInput: string;
+  imageGeneration: string;
+  imageEditing: string;
+  audioInput: string;
+  stt: string;
+  tts: string;
+  documentAnalysis: string;
+  documentGeneration: string;
+  embedding: string;
+  rerank: string;
+  streaming: string;
+  notes: string;
+}
+
+export interface AiImageResultDto {
+  ok: boolean;
+  capability: 'image_generation' | 'image_editing';
+  providerId: string | null;
+  model: string | null;
+  tier: string;
+  mimeType: string | null;
+  imageBase64: string | null;
+  mediaItem: AiMediaItemDto | null;
+  latencyMs: number;
+  error?: string;
+  code?: string;
+  verificationStatus: string;
+  draftOnly: true;
+  requiresExplicitSendApproval: true;
+}
+
+export interface AiGeneratedDocResultDto {
+  ok: boolean;
+  format: 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'csv' | 'md' | 'txt';
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  validated: boolean;
+  validationDetail: string;
+  mediaItem: AiMediaItemDto | null;
+  draftOnly: true;
+  requiresExplicitSendApproval: true;
+}
+
+export interface PluginManifestDto {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author: string;
+  requiredDependencies: string[];
+  optionalDependencies: string[];
+  permissions: string[];
+  capabilities: string[];
+  supportedRuntime: string[];
+  minWaAgentVersion: string;
+  integritySha256: string;
+  enabled: boolean;
+  missingDependencies: string[];
+  health: 'healthy' | 'degraded' | 'error';
+  invocationCount: number;
+  errorCount: number;
+  lastError: string | null;
+}

@@ -42,7 +42,10 @@ export type AiModelCapability =
   | 'rerank'
   | 'structured_output'
   | 'tool_calling'
-  | 'coding';
+  | 'coding'
+  | 'image_generation'
+  | 'image_editing'
+  | 'document_generation';
 
 export type AiTier = 'free' | 'paid' | 'trial' | 'local' | 'unknown';
 
@@ -80,7 +83,10 @@ export type AiFeatureKey =
   | 'plugin_assistant'
   | 'error_diagnosis'
   | 'bot_config_assistant'
-  | 'inbox_organization';
+  | 'inbox_organization'
+  | 'image_generation'
+  | 'image_editing'
+  | 'document_generation';
 
 export interface AiModelCatalogEntry {
   id: string;
@@ -228,6 +234,30 @@ export const AI_PROVIDER_CATALOG: AiProviderCatalogEntry[] = [
         outputPricePer1mUsd: null,
         latencyClass: 'fast',
         qualityRank: 4,
+      },
+      {
+        id: 'gemini-3.1-flash-lite-image',
+        label: 'Gemini 3.1 Flash Lite Image (Paid Tier)',
+        tier: 'paid',
+        capabilities: ['image_generation', 'image_editing'],
+        contextWindow: null,
+        inputPricePer1mUsd: null,
+        outputPricePer1mUsd: null,
+        latencyClass: 'fast',
+        qualityRank: 4,
+        notes: 'Requires billing-enabled API key. Blocked under FREE_ONLY.',
+      },
+      {
+        id: 'gemini-nano-banana-3',
+        label: 'Gemini Nano Banana 3 (Paid Tier)',
+        tier: 'paid',
+        capabilities: ['image_generation', 'image_editing'],
+        contextWindow: null,
+        inputPricePer1mUsd: null,
+        outputPricePer1mUsd: null,
+        latencyClass: 'balanced',
+        qualityRank: 5,
+        notes: 'Requires billing-enabled API key. Blocked under FREE_ONLY.',
       },
     ],
   },
@@ -642,6 +672,18 @@ export const AI_PROVIDER_CATALOG: AiProviderCatalogEntry[] = [
         latencyClass: 'fast',
         qualityRank: 4,
       },
+      {
+        id: '@cf/black-forest-labs/flux-1-schnell',
+        label: 'FLUX.1 Schnell (CF Image Gen)',
+        tier: 'free',
+        capabilities: ['image_generation'],
+        contextWindow: null,
+        inputPricePer1mUsd: null,
+        outputPricePer1mUsd: null,
+        latencyClass: 'fast',
+        qualityRank: 4,
+        notes: 'Uses Cloudflare daily free neuron allowance when available.',
+      },
     ],
   },
   {
@@ -954,7 +996,276 @@ export const AI_FEATURES: AiFeatureDefinition[] = [
     defaultEnabled: false,
     draftOnly: true,
   },
+  {
+    key: 'image_generation',
+    labelId: 'Generasi Gambar AI',
+    labelEn: 'AI Image Generation',
+    descriptionId: 'Membuat gambar dari prompt teks ke Galeri AI terpisah (model berbayar diblokir pada FREE_ONLY).',
+    descriptionEn: 'Generates images from text prompts into the isolated AI library (paid models blocked on FREE_ONLY).',
+    requiredCapability: 'image_generation',
+    preferLatency: false,
+    defaultEnabled: false,
+    draftOnly: true,
+  },
+  {
+    key: 'image_editing',
+    labelId: 'Editing Gambar AI',
+    labelEn: 'AI Image Editing',
+    descriptionId: 'Mengedit gambar dari instruksi teks tanpa menimpa file asli.',
+    descriptionEn: 'Edits source images via instructions without overwriting originals.',
+    requiredCapability: 'image_editing',
+    preferLatency: false,
+    defaultEnabled: false,
+    draftOnly: true,
+  },
+  {
+    key: 'document_generation',
+    labelId: 'Generator Dokumen (PDF/DOCX/XLSX/PPTX)',
+    labelEn: 'Document Generation (PDF/DOCX/XLSX/PPTX)',
+    descriptionId: 'Membangun file dokumen valid langsung di server tanpa dependensi native.',
+    descriptionEn: 'Builds validated documents server-side with pure-JS libraries.',
+    requiredCapability: 'chat',
+    preferLatency: false,
+    defaultEnabled: true,
+    draftOnly: true,
+  },
 ];
+
+export type AiCapabilityVerificationStatus =
+  | 'IMPLEMENTED_AND_LIVE_TESTED'
+  | 'IMPLEMENTED_NOT_LIVE_TESTED'
+  | 'MOCK_TESTED_ONLY'
+  | 'PROVIDER_UNSUPPORTED'
+  | 'NOT_IMPLEMENTED'
+  | 'UNKNOWN';
+
+export interface AiProviderCapabilityMatrixRow {
+  providerId: string;
+  text: AiCapabilityVerificationStatus;
+  imageInput: AiCapabilityVerificationStatus;
+  imageGeneration: AiCapabilityVerificationStatus;
+  imageEditing: AiCapabilityVerificationStatus;
+  audioInput: AiCapabilityVerificationStatus;
+  stt: AiCapabilityVerificationStatus;
+  tts: AiCapabilityVerificationStatus;
+  documentAnalysis: AiCapabilityVerificationStatus;
+  documentGeneration: AiCapabilityVerificationStatus;
+  embedding: AiCapabilityVerificationStatus;
+  rerank: AiCapabilityVerificationStatus;
+  streaming: AiCapabilityVerificationStatus;
+  notes: string;
+}
+
+export const AI_PROVIDER_CAPABILITY_MATRIX: readonly AiProviderCapabilityMatrixRow[] = Object.freeze([
+  {
+    providerId: 'gemini',
+    text: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    imageInput: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    imageGeneration: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    imageEditing: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    audioInput: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    stt: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    tts: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    documentAnalysis: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    documentGeneration: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    embedding: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    rerank: 'PROVIDER_UNSUPPORTED',
+    streaming: 'NOT_IMPLEMENTED',
+    notes: 'Image gen/edit models (gemini-3.1-flash-lite-image, gemini-nano-banana-3) are paid tier; blocked under FREE_ONLY.',
+  },
+  {
+    providerId: 'groq',
+    text: 'MOCK_TESTED_ONLY',
+    imageInput: 'UNKNOWN',
+    imageGeneration: 'PROVIDER_UNSUPPORTED',
+    imageEditing: 'PROVIDER_UNSUPPORTED',
+    audioInput: 'MOCK_TESTED_ONLY',
+    stt: 'MOCK_TESTED_ONLY',
+    tts: 'PROVIDER_UNSUPPORTED',
+    documentAnalysis: 'PROVIDER_UNSUPPORTED',
+    documentGeneration: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    embedding: 'PROVIDER_UNSUPPORTED',
+    rerank: 'PROVIDER_UNSUPPORTED',
+    streaming: 'NOT_IMPLEMENTED',
+    notes: 'Whisper STT via /audio/transcriptions; document generation drafts via text + local pure-JS builder.',
+  },
+  {
+    providerId: 'openrouter',
+    text: 'MOCK_TESTED_ONLY',
+    imageInput: 'MOCK_TESTED_ONLY',
+    imageGeneration: 'UNKNOWN',
+    imageEditing: 'PROVIDER_UNSUPPORTED',
+    audioInput: 'UNKNOWN',
+    stt: 'PROVIDER_UNSUPPORTED',
+    tts: 'PROVIDER_UNSUPPORTED',
+    documentAnalysis: 'UNKNOWN',
+    documentGeneration: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    embedding: 'PROVIDER_UNSUPPORTED',
+    rerank: 'PROVIDER_UNSUPPORTED',
+    streaming: 'NOT_IMPLEMENTED',
+    notes: 'Depends on selected upstream model (:free vision/text verified in catalog).',
+  },
+  {
+    providerId: 'mistral',
+    text: 'MOCK_TESTED_ONLY',
+    imageInput: 'UNKNOWN',
+    imageGeneration: 'PROVIDER_UNSUPPORTED',
+    imageEditing: 'PROVIDER_UNSUPPORTED',
+    audioInput: 'PROVIDER_UNSUPPORTED',
+    stt: 'PROVIDER_UNSUPPORTED',
+    tts: 'PROVIDER_UNSUPPORTED',
+    documentAnalysis: 'UNKNOWN',
+    documentGeneration: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    embedding: 'MOCK_TESTED_ONLY',
+    rerank: 'PROVIDER_UNSUPPORTED',
+    streaming: 'NOT_IMPLEMENTED',
+    notes: 'Chat + embeddings via OpenAI-compatible adapter.',
+  },
+  {
+    providerId: 'cohere',
+    text: 'MOCK_TESTED_ONLY',
+    imageInput: 'PROVIDER_UNSUPPORTED',
+    imageGeneration: 'PROVIDER_UNSUPPORTED',
+    imageEditing: 'PROVIDER_UNSUPPORTED',
+    audioInput: 'PROVIDER_UNSUPPORTED',
+    stt: 'PROVIDER_UNSUPPORTED',
+    tts: 'PROVIDER_UNSUPPORTED',
+    documentAnalysis: 'PROVIDER_UNSUPPORTED',
+    documentGeneration: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    embedding: 'MOCK_TESTED_ONLY',
+    rerank: 'MOCK_TESTED_ONLY',
+    streaming: 'NOT_IMPLEMENTED',
+    notes: 'Native Cohere v2 adapter for chat, embeddings, and rerank-v3.5 (trial credit capped).',
+  },
+  {
+    providerId: 'sambanova',
+    text: 'MOCK_TESTED_ONLY',
+    imageInput: 'UNKNOWN',
+    imageGeneration: 'PROVIDER_UNSUPPORTED',
+    imageEditing: 'PROVIDER_UNSUPPORTED',
+    audioInput: 'PROVIDER_UNSUPPORTED',
+    stt: 'PROVIDER_UNSUPPORTED',
+    tts: 'PROVIDER_UNSUPPORTED',
+    documentAnalysis: 'PROVIDER_UNSUPPORTED',
+    documentGeneration: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    embedding: 'PROVIDER_UNSUPPORTED',
+    rerank: 'PROVIDER_UNSUPPORTED',
+    streaming: 'NOT_IMPLEMENTED',
+    notes: 'Text/code inference via OpenAI-compatible endpoint (trial credit).',
+  },
+  {
+    providerId: 'nvidia_nim',
+    text: 'MOCK_TESTED_ONLY',
+    imageInput: 'UNKNOWN',
+    imageGeneration: 'UNKNOWN',
+    imageEditing: 'PROVIDER_UNSUPPORTED',
+    audioInput: 'PROVIDER_UNSUPPORTED',
+    stt: 'PROVIDER_UNSUPPORTED',
+    tts: 'PROVIDER_UNSUPPORTED',
+    documentAnalysis: 'PROVIDER_UNSUPPORTED',
+    documentGeneration: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    embedding: 'UNKNOWN',
+    rerank: 'PROVIDER_UNSUPPORTED',
+    streaming: 'NOT_IMPLEMENTED',
+    notes: 'Catalog supports text models out of box; other NIM endpoints require explicit user model ID.',
+  },
+  {
+    providerId: 'cerebras',
+    text: 'MOCK_TESTED_ONLY',
+    imageInput: 'PROVIDER_UNSUPPORTED',
+    imageGeneration: 'PROVIDER_UNSUPPORTED',
+    imageEditing: 'PROVIDER_UNSUPPORTED',
+    audioInput: 'PROVIDER_UNSUPPORTED',
+    stt: 'PROVIDER_UNSUPPORTED',
+    tts: 'PROVIDER_UNSUPPORTED',
+    documentAnalysis: 'PROVIDER_UNSUPPORTED',
+    documentGeneration: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    embedding: 'PROVIDER_UNSUPPORTED',
+    rerank: 'PROVIDER_UNSUPPORTED',
+    streaming: 'NOT_IMPLEMENTED',
+    notes: 'Ultra-fast text inference only.',
+  },
+  {
+    providerId: 'huggingface',
+    text: 'MOCK_TESTED_ONLY',
+    imageInput: 'UNKNOWN',
+    imageGeneration: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    imageEditing: 'PROVIDER_UNSUPPORTED',
+    audioInput: 'UNKNOWN',
+    stt: 'UNKNOWN',
+    tts: 'UNKNOWN',
+    documentAnalysis: 'PROVIDER_UNSUPPORTED',
+    documentGeneration: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    embedding: 'UNKNOWN',
+    rerank: 'PROVIDER_UNSUPPORTED',
+    streaming: 'NOT_IMPLEMENTED',
+    notes: 'Image generation depends on selected router model supporting /images/generations.',
+  },
+  {
+    providerId: 'cloudflare_ai',
+    text: 'MOCK_TESTED_ONLY',
+    imageInput: 'UNKNOWN',
+    imageGeneration: 'MOCK_TESTED_ONLY',
+    imageEditing: 'PROVIDER_UNSUPPORTED',
+    audioInput: 'UNKNOWN',
+    stt: 'UNKNOWN',
+    tts: 'PROVIDER_UNSUPPORTED',
+    documentAnalysis: 'PROVIDER_UNSUPPORTED',
+    documentGeneration: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    embedding: 'MOCK_TESTED_ONLY',
+    rerank: 'PROVIDER_UNSUPPORTED',
+    streaming: 'NOT_IMPLEMENTED',
+    notes: 'Supports @cf/meta/llama-3.1-8b-instruct, @cf/baai/bge-m3, and @cf/black-forest-labs/flux-1-schnell.',
+  },
+  {
+    providerId: 'ollama',
+    text: 'MOCK_TESTED_ONLY',
+    imageInput: 'UNKNOWN',
+    imageGeneration: 'PROVIDER_UNSUPPORTED',
+    imageEditing: 'PROVIDER_UNSUPPORTED',
+    audioInput: 'PROVIDER_UNSUPPORTED',
+    stt: 'PROVIDER_UNSUPPORTED',
+    tts: 'PROVIDER_UNSUPPORTED',
+    documentAnalysis: 'PROVIDER_UNSUPPORTED',
+    documentGeneration: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    embedding: 'UNKNOWN',
+    rerank: 'PROVIDER_UNSUPPORTED',
+    streaming: 'NOT_IMPLEMENTED',
+    notes: 'Loopback local only (explicit enable required).',
+  },
+  {
+    providerId: 'local_openai',
+    text: 'MOCK_TESTED_ONLY',
+    imageInput: 'UNKNOWN',
+    imageGeneration: 'UNKNOWN',
+    imageEditing: 'PROVIDER_UNSUPPORTED',
+    audioInput: 'UNKNOWN',
+    stt: 'UNKNOWN',
+    tts: 'UNKNOWN',
+    documentAnalysis: 'PROVIDER_UNSUPPORTED',
+    documentGeneration: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    embedding: 'UNKNOWN',
+    rerank: 'PROVIDER_UNSUPPORTED',
+    streaming: 'NOT_IMPLEMENTED',
+    notes: 'Loopback local OpenAI-compatible server (LM Studio / llama.cpp / vLLM).',
+  },
+  {
+    providerId: 'custom_openai',
+    text: 'MOCK_TESTED_ONLY',
+    imageInput: 'UNKNOWN',
+    imageGeneration: 'MOCK_TESTED_ONLY',
+    imageEditing: 'PROVIDER_UNSUPPORTED',
+    audioInput: 'UNKNOWN',
+    stt: 'UNKNOWN',
+    tts: 'UNKNOWN',
+    documentAnalysis: 'UNKNOWN',
+    documentGeneration: 'IMPLEMENTED_NOT_LIVE_TESTED',
+    embedding: 'UNKNOWN',
+    rerank: 'PROVIDER_UNSUPPORTED',
+    streaming: 'NOT_IMPLEMENTED',
+    notes: 'Public HTTPS only; SSRF & private IP guard enforced. Capabilities depend on target endpoint.',
+  },
+]);
 
 export function getCatalogProvider(providerId: string): AiProviderCatalogEntry | undefined {
   return AI_PROVIDER_CATALOG.find((p) => p.id === providerId);

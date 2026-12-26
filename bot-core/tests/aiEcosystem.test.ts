@@ -497,7 +497,7 @@ test('aiAdapters: verifies request schema, auth header, response parsing, timeou
   }
 });
 
-test('aiFeatures: all 18 features enforce draftOnly, specialized endpoints fail honestly, text features route cleanly', async () => {
+test('aiFeatures: all 21 features enforce draftOnly, specialized endpoints fail honestly, text features route cleanly', async () => {
   const env = makeTempEnv();
   try {
     const mockFetch: FetchOverride = async () =>
@@ -515,9 +515,9 @@ test('aiFeatures: all 18 features enforce draftOnly, specialized endpoints fail 
     });
 
     const features = ai.getFeatures();
-    assert.equal(features.length, 18);
+    assert.equal(features.length, 21);
 
-    // Enable all 18 features explicitly to test routing behavior
+    // Enable all 21 features explicitly to test routing behavior
     const routePatch = Object.fromEntries(features.map((f) => [f.key, { enabled: true }]));
     ai.updateSettings('acc-a', { featureRoutes: routePatch, dailyRequestLimit: 100 });
 
@@ -528,6 +528,9 @@ test('aiFeatures: all 18 features enforce draftOnly, specialized endpoints fail 
       'document',
       'embedding',
       'rerank',
+      'image_generation',
+      'image_editing',
+      'document_generation',
     ]);
 
     for (const f of features) {
@@ -871,3 +874,108 @@ test('server-side Owner Permission Gate (Migration v8) persists, syncs KV lists,
     env.cleanup();
   }
 });
+
+test('independent audit regressions: IPv4-mapped IPv6 SSRF blocked, duplicate/expired permissions rejected, rerank bounds checked', async () => {
+  const env = makeTempEnv();
+  try {
+    // 1. Hex-form IPv4-mapped IPv6 & NAT64 SSRF addresses must be blocked
+    assert.equal(validateAiBaseUrl('http://[::ffff:127.0.0.1]/v1', { allowLocal: false }).ok, false);
+    assert.equal(validateAiBaseUrl('http://[::ffff:169.254.169.254]/latest/meta-data', { allowLocal: true }).ok, false);
+    assert.equal(validateAiBaseUrl('https://[::ffff:10.0.0.1]/v1', { allowLocal: true }).ok, false);
+    assert.equal(validateAiBaseUrl('https://[64:ff9b::127.0.0.1]/v1', { allowLocal: true }).ok, false);
+
+    // 2. Duplicate pending permission request blocked
+    env.db.createAiPermissionRequest({
+      id: 'perm-dup-1',
+      accountId: 'acc-a',
+      senderJid: '628999000111@s.whatsapp.net',
+      requestText: '.ai halo',
+      scope: 'ai_chat',
+    });
+    assert.throws(
+      () =>
+        env.db.createAiPermissionRequest({
+          id: 'perm-dup-2',
+          accountId: 'acc-a',
+          senderJid: '628999000111@s.whatsapp.net',
+          requestText: '.ai spam duplicate',
+          scope: 'ai_chat',
+        }),
+      /pending.*already exists/i
+    );
+
+    // 3. Past expiresAt rejected at creation time
+    assert.throws(
+      () =>
+        env.db.createAiPermissionRequest({
+          id: 'perm-past',
+          accountId: 'acc-a',
+          senderJid: '628999000222@s.whatsapp.net',
+          requestText: '.ai expired',
+          scope: 'ai_chat',
+          expiresAt: Date.now() - 10_000,
+        }),
+      /future/i
+    );
+
+    // 4. Expired pending request cannot be approved
+    const expiring = env.db.createAiPermissionRequest({
+      id: 'perm-exp-ok',
+      accountId: 'acc-a',
+      senderJid: '628999000333@s.whatsapp.net',
+      requestText: '.ai soon expired',
+      scope: 'ai_media',
+      expiresAt: Date.now() + 20,
+    });
+    assert.equal(expiring.status, 'pending');
+    await new Promise((r) => setTimeout(r, 40));
+    assert.throws(
+      () => env.db.decideAiPermissionRequest('acc-a', 'perm-exp-ok', 'approved', 'owner'),
+      /expired/i
+    );
+    // Denying/revoking an expired request remains allowed
+    const deniedExp = env.db.decideAiPermissionRequest('acc-a', 'perm-exp-ok', 'denied', 'owner');
+    assert.equal(deniedExp?.request.status, 'denied');
+
+    // 5. Rerank filters out-of-bounds indices and non-finite scores
+    const ai = new AiEcosystemService(env.db, env.logger, async () =>
+      new Response(
+        JSON.stringify({
+          results: [
+            { index: 99, relevance_score: 0.99 },
+            { index: -1, relevance_score: 0.98 },
+            { index: 0, relevance_score: Number.NaN },
+            { index: 1, relevance_score: 0.85 },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+    ai.saveProvider('acc-a', {
+      id: 'cohere',
+      catalogId: 'cohere',
+      apiKey: 'cohere-test-key-123456789',
+      enabled: true,
+    });
+    ai.updateSettings('acc-a', {
+      featureRoutes: {
+        reranking: { enabled: true, providerId: 'cohere', modelId: 'rerank-v3.5' },
+      },
+    });
+    const spec = new AiSpecializedService(ai);
+    const rerankOut = await spec.rerankDocuments({
+      accountId: 'acc-a',
+      modelId: 'rerank-v3.5',
+      query: 'test',
+      documents: ['doc0', 'doc1'],
+      consentGranted: true,
+    });
+    assert.equal(rerankOut.ok, true);
+    assert.equal(rerankOut.results?.length, 1);
+    assert.equal(rerankOut.results?.[0].index, 1);
+    assert.equal(rerankOut.results?.[0].document, 'doc1');
+  } finally {
+    env.cleanup();
+  }
+});
+

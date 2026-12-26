@@ -1,13 +1,14 @@
-import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import type { BotPlatformCapabilities } from './types.ts';
 import { buildYtDlpBaseArgs } from './plugins/ytdlpHelper.ts';
-
-const execFileAsync = promisify(execFile);
+import {
+  MediaExecError,
+  resolveYtDlpInvocation,
+  runMediaCommand,
+} from './mediaExecEngine.ts';
 
 const SEP = '|||';
 const MAX_JOBS = 2;
@@ -174,15 +175,16 @@ export function buildYtDlpAttempts(args: string[], cookiesPath: string | null): 
 export function isRetryableYtDlpError(err: unknown): boolean {
   const e = err as { message?: string; stderr?: string; killed?: boolean; signal?: string } | null;
   const msg = `${e?.message ?? ''}\n${e?.stderr ?? ''}`;
+  // Never retry or rotate around authentication, bot verification, private content, or invalid formats
   if (
-    /unavailable|private video|removed|no longer available|max-filesize|larger than max|unsupported url|not a valid/i.test(
+    /sign in to confirm|not a bot|confirm you[’']re not a bot|captcha|login[_ ]required|please log in|members-only|private video|this account is private|age-restricted|copyright|http error 401|unavailable|removed|no longer available|max-filesize|larger than max|unsupported url|not a valid|no video formats found/i.test(
       msg
     )
   ) {
     return false;
   }
   if (e?.killed || e?.signal) return true;
-  return /sign in|not a bot|cookies|login required|log in|403|401|429|rate.?limit|blocked|checkpoint|challenge|empty media response|unable to extract|http error|requested format is not available|no video formats|timed? ?out|etimedout|econnreset|econnrefused|socket|network|temporary failure/i.test(
+  return /429|rate.?limit|requested format is not available|timed? ?out|etimedout|econnreset|econnrefused|socket|network|temporary failure/i.test(
     msg
   );
 }
@@ -198,10 +200,15 @@ export async function runYtDlpWithFallback(
   caps: BotPlatformCapabilities,
   args: string[],
   cookiesPath: string | null,
-  opts?: { rungTimeoutMs?: number }
+  opts?: { rungTimeoutMs?: number; signal?: AbortSignal }
 ): Promise<{ stdout: string; attemptLabel: string }> {
-  if (!caps.ytDlp) {
-    throw new Error('yt-dlp is not installed on this runtime.');
+  const resolved = resolveYtDlpInvocation(caps);
+  if (!resolved.ok) {
+    throw new MediaExecError({
+      code: resolved.errorCode ?? 'ENOENT',
+      message: resolved.errorMessage ?? 'yt-dlp is not available on this runtime.',
+      binary: 'yt-dlp',
+    });
   }
   if (activeYtDlpJobs >= MAX_JOBS) {
     await new Promise<void>((resolve) => ytDlpWaitQueue.push(resolve));
@@ -230,18 +237,24 @@ export async function runYtDlpWithFallback(
     for (let i = 0; i < tries.length; i++) {
       const rung = tries[i];
       try {
-        const res = await execFileAsync(
-          caps.ytDlp,
-          [...common, ...baseNoCookies, ...rung.extra, ...args],
-          { timeout: rungTimeout, maxBuffer: 20 * 1024 * 1024 }
+        const res = await runMediaCommand(
+          resolved.command,
+          [...resolved.prefixArgs, ...common, ...baseNoCookies, ...rung.extra, ...args],
+          { timeoutMs: rungTimeout, maxBuffer: 20 * 1024 * 1024, signal: opts?.signal }
         );
-        return { stdout: String(res.stdout ?? ''), attemptLabel: rung.label };
+        return { stdout: res.stdout, attemptLabel: rung.label };
       } catch (err) {
         lastErr = err;
-        const e = err as { code?: number; stdout?: string };
-        // yt-dlp exits 101 after reaching --max-downloads cleanly
-        if (e.code === 101 && e.stdout) {
-          return { stdout: String(e.stdout), attemptLabel: rung.label };
+        // Stop immediately on local permission, missing binary/interpreter, arch mismatch, or cancel
+        if (
+          err instanceof MediaExecError &&
+          (err.code === 'EACCES' ||
+            err.code === 'ENOENT' ||
+            err.code === 'ARCH_MISMATCH' ||
+            err.code === 'MISSING_INTERPRETER' ||
+            err.code === 'CANCELLED')
+        ) {
+          throw err;
         }
         if (i === tries.length - 1 || !isRetryableYtDlpError(err)) {
           throw err;
@@ -339,12 +352,12 @@ export class SongCache {
 export async function probeAudioSeconds(ffprobePath: string | null, filePath: string): Promise<number> {
   if (!ffprobePath) return 0;
   try {
-    const { stdout } = await execFileAsync(
+    const { stdout } = await runMediaCommand(
       ffprobePath,
       ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', filePath],
-      { timeout: 30_000 }
+      { timeoutMs: 30_000 }
     );
-    return Number(String(stdout).trim()) || 0;
+    return Number(stdout.trim()) || 0;
   } catch {
     return 0;
   }
@@ -371,7 +384,7 @@ export async function verifyAndCompressAudio(
       if (fs.statSync(current).size <= WHATSAPP_SAFE_AUDIO_BYTES) break;
       if (!caps.ffmpeg) break;
       const out = path.join(os.tmpdir(), `wa-agent-aud-${crypto.randomBytes(6).toString('hex')}.mp3`);
-      await execFileAsync(
+      await runMediaCommand(
         caps.ffmpeg,
         [
           '-y',
@@ -385,7 +398,7 @@ export async function verifyAndCompressAudio(
           ...(step.mono ? ['-ac', '1'] : []),
           out,
         ],
-        { timeout: 120_000 }
+        { timeoutMs: 120_000 }
       );
       fs.promises.unlink(current).catch(() => undefined);
       current = out;

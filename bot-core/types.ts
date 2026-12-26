@@ -41,6 +41,7 @@ export type ViewOnceStatus =
   | 'PAYLOAD_UNAVAILABLE';
 
 export type ViewOnceDestinationMode = 'OWNER_DM' | 'SELF_CHAT' | 'CUSTOM_JID';
+export type OwnerDestinationMode = ViewOnceDestinationMode;
 
 export type ViewOnceDeliveryStatus =
   | 'NOT_ATTEMPTED'
@@ -120,6 +121,8 @@ export interface AccountConfig {
   botName: string;
   ownerName: string;
   ownerNumber: string;
+  ownerDestinationMode?: OwnerDestinationMode;
+  ownerCustomJid?: string;
   prefix: string;
   mode: 'private' | 'public';
   aiName: string;
@@ -184,6 +187,8 @@ export const DEFAULT_ACCOUNT_CONFIG: AccountConfig = {
   botName: 'WA AGENT',
   ownerName: 'Owner',
   ownerNumber: '',
+  ownerDestinationMode: 'OWNER_DM',
+  ownerCustomJid: '',
   prefix: '.',
   mode: 'private',
   aiName: 'Riri',

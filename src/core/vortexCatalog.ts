@@ -489,8 +489,8 @@ export const VORTEX_PLUGINS: VortexPluginSpec[] = [
     permission: 'public',
     requires: ['node22'],
     enabledByDefault: true,
-    summaryId: 'Lima gim interaktif bawaan Vortex: Wordle, Hangman, Word Scramble, Trivia, dan Word Chain.',
-    summaryEn: 'Five built-in Vortex games: Wordle, Hangman, Word Scramble, Trivia, and Word Chain.',
+    summaryId: 'Lima gim interaktif bawaan WA AGENT: Wordle, Hangman, Word Scramble, Trivia, dan Word Chain.',
+    summaryEn: 'Five built-in WA AGENT games: Wordle, Hangman, Word Scramble, Trivia, and Word Chain.',
     commands: [
       {
         name: 'games',
@@ -531,15 +531,15 @@ export const VORTEX_PLUGINS: VortexPluginSpec[] = [
     permission: 'public',
     requires: ['node22'],
     enabledByDefault: true,
-    summaryId: 'Dompet koin Vortex, klaim harian beruntun, shift kerja, toko item, dan mesin slot.',
-    summaryEn: 'Vortex coin wallets, daily streaks, work shifts, item shop, rob shield, and slots.',
+    summaryId: 'Dompet koin WA AGENT, klaim harian beruntun, shift kerja, toko item, dan mesin slot.',
+    summaryEn: 'WA AGENT coin wallets, daily streaks, work shifts, item shop, rob shield, and slots.',
     commands: [
       {
         name: 'bal',
         aliases: ['balance', 'wallet'],
         usage: '.bal [@user]',
-        descId: 'Cek saldo koin Vortex',
-        descEn: 'Check Vortex coin balance',
+        descId: 'Cek saldo koin WA AGENT',
+        descEn: 'Check WA AGENT coin balance',
       },
       {
         name: 'daily',
@@ -671,8 +671,8 @@ export const VORTEX_PLUGINS: VortexPluginSpec[] = [
         name: 'menu',
         aliases: ['help', 'commands'],
         usage: '.menu [kategori]',
-        descId: 'Tampilkan katalog perintah Vortex',
-        descEn: 'Display the Vortex command catalog',
+        descId: 'Tampilkan katalog perintah WA AGENT',
+        descEn: 'Display the WA AGENT command catalog',
       },
     ],
   },

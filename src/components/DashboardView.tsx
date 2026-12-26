@@ -1,31 +1,43 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   ArrowRight,
+  Bot,
   Cpu,
+  Film,
+  Inbox,
   KeyRound,
   LogOut,
   MessageSquare,
   Play,
+  Puzzle,
   QrCode,
   RefreshCw,
   RotateCw,
   ScrollText,
   Settings,
+  ShieldCheck,
+  Sparkles,
   Square,
   Trash2,
+  Users,
   Wifi,
+  Workflow,
 } from 'lucide-react';
 import { APP_IDENTITY, type ExperienceMode, type Language, type NavRoute } from '../core/designTokens';
-import type {
-  AccountWithRuntimeDto,
-  ConnectionTestResultDto,
-  DependencyHealthReportDto,
-  SystemCapacityDto,
+import {
+  vortexApi,
+  type AccountWithRuntimeDto,
+  type AiOverviewDto,
+  type AiPermissionStateDto,
+  type ConnectionTestResultDto,
+  type DependencyHealthReportDto,
+  type SystemCapacityDto,
 } from '../core/apiClient';
 import type { LogEntry } from './LogsView';
 import { formatUptime } from '../utils/vortexCore';
 import { GlassButton, GlassCard } from './LiquidGlass';
+import { WaAgentLogo } from './WaAgentLogo';
 
 export interface DashboardViewProps {
   language: Language;
@@ -47,6 +59,14 @@ export interface DashboardViewProps {
   onLogoutAccount: (accountId: string) => Promise<void>;
   onRemoveAccount: (accountId: string) => Promise<void>;
   onNavigate: (route: NavRoute) => void;
+}
+
+function getLocalGreeting(isId: boolean): string {
+  const h = new Date().getHours();
+  if (h < 11) return isId ? 'Selamat pagi' : 'Good morning';
+  if (h < 15) return isId ? 'Selamat siang' : 'Good afternoon';
+  if (h < 18) return isId ? 'Selamat sore' : 'Good afternoon';
+  return isId ? 'Selamat malam' : 'Good evening';
 }
 
 function stateLabel(state: string, isId: boolean): string {
@@ -89,6 +109,12 @@ function stateToneClass(state: string): string {
   return 'text-[var(--md-on-surface-muted)]';
 }
 
+function formatCompactCount(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
+}
+
 export function DashboardView({
   language,
   experienceMode = 'BEGINNER',
@@ -114,20 +140,67 @@ export function DashboardView({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ tone: 'ok' | 'warn' | 'err'; text: string } | null>(null);
   const [confirmMode, setConfirmMode] = useState<'logout' | 'remove' | null>(null);
+  const [aiOverview, setAiOverview] = useState<AiOverviewDto | null>(null);
+  const [permState, setPermState] = useState<AiPermissionStateDto | null>(null);
 
+  useEffect(() => {
+    let active = true;
+    if (!selectedAccount) {
+      setAiOverview(null);
+      setPermState(null);
+      return;
+    }
+    const id = selectedAccount.id;
+    void vortexApi
+      .getAiOverview(id)
+      .then((res) => {
+        if (active) setAiOverview(res);
+      })
+      .catch(() => {
+        if (active) setAiOverview(null);
+      });
+    void vortexApi
+      .getAiPermissions(id)
+      .then((res) => {
+        if (active) setPermState(res);
+      })
+      .catch(() => {
+        if (active) setPermState(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedAccount?.id]);
+
+  const greeting = useMemo(() => getLocalGreeting(isId), [isId]);
   const connectedCount = accounts.filter((a) => a.runtime.state === 'CONNECTED').length;
-  const disconnectedCount = accounts.length - connectedCount;
+  const offlineCount = accounts.length - connectedCount;
   const totalReceived = accounts.reduce((s, a) => s + a.runtime.messagesReceived, 0);
   const totalSent = accounts.reduce((s, a) => s + a.runtime.messagesSent, 0);
   const totalCommands = accounts.reduce((s, a) => s + a.runtime.commandsExecuted, 0);
   const totalReconnects = accounts.reduce((s, a) => s + a.runtime.totalReconnects, 0);
-  const recentErrors = logs.filter((l) => l.level === 'ERROR' || l.level === 'WARN').slice(0, 5);
+  const recentActivity = logs.slice(0, 6);
+  const recentIssueCount = logs.filter((l) => l.level === 'ERROR' || l.level === 'WARN').length;
+
   const activeRuntime = selectedAccount?.runtime ?? null;
+  const activeConfig = selectedAccount?.config ?? null;
   const isActive = activeRuntime
     ? ['CONNECTED', 'CONNECTING', 'INITIALIZING', 'RECONNECTING', 'AWAITING_QR', 'AWAITING_PAIRING_CODE'].includes(
         activeRuntime.state
       )
     : false;
+
+  const pendingPermissions = permState ? permState.requests.filter((r) => r.status === 'pending').length : 0;
+  const aiStatusText = aiOverview?.status ?? 'NOT_CONFIGURED';
+  const aiProvidersConfigured = aiOverview?.configuredCount ?? 0;
+  const aiProvidersConnected = aiOverview?.connectedCount ?? 0;
+  const aiRoutingMode = aiOverview?.settings.routingMode ?? 'FREE_ONLY';
+  const aiActiveProvider = useMemo(() => {
+    if (!aiOverview) return null;
+    const connected = aiOverview.providers.find((p) => p.enabled && p.status === 'CONNECTED');
+    if (connected) return connected;
+    return aiOverview.providers.find((p) => p.enabled) ?? null;
+  }, [aiOverview]);
 
   const runAction = async (key: string, fn: () => Promise<void>, successText?: string) => {
     setBusyAction(key);
@@ -162,43 +235,128 @@ export function DashboardView({
     }
   };
 
+  const quickActions: Array<{
+    route: NavRoute;
+    title: string;
+    desc: string;
+    icon: React.ReactNode;
+  }> = [
+    {
+      route: 'accounts',
+      title: isId ? 'Multi-Akun' : 'Multi-Account',
+      desc: isId ? 'Kelola sesi WhatsApp terisolasi.' : 'Manage isolated WhatsApp sessions.',
+      icon: <Users className="h-4 w-4" />,
+    },
+    {
+      route: 'pairing',
+      title: isId ? 'Pairing QR & Kode' : 'QR & Pairing Code',
+      desc: isId ? 'Tautkan perangkat baru dengan aman.' : 'Link a new WhatsApp device safely.',
+      icon: <QrCode className="h-4 w-4" />,
+    },
+    {
+      route: 'inbox',
+      title: 'Studio Inbox',
+      desc: isId ? 'Baca lokal tanpa kirim read receipt.' : 'Local inbox without read receipts.',
+      icon: <Inbox className="h-4 w-4" />,
+    },
+    {
+      route: 'ai',
+      title: 'AI Studio',
+      desc: isId ? 'Provider, gambar, audio & dokumen AI.' : 'Providers, image, audio & doc studio.',
+      icon: <Sparkles className="h-4 w-4" />,
+    },
+    {
+      route: 'automations',
+      title: isId ? 'Otomasi Studio' : 'Automation Studio',
+      desc: isId ? 'Aturan IF/ELSE, AFK & jam kerja.' : 'IF/ELSE rules, AFK & business hours.',
+      icon: <Workflow className="h-4 w-4" />,
+    },
+    {
+      route: 'media_library',
+      title: isId ? 'Galeri Media' : 'Media Library',
+      desc: isId ? 'Arsip WhatsApp & output AI terpisah.' : 'Separated WA & AI-generated media.',
+      icon: <Film className="h-4 w-4" />,
+    },
+    {
+      route: 'moderation',
+      title: isId ? 'Keamanan & Privasi' : 'Security & Privacy',
+      desc: isId ? 'Anti-delete, anti-edit & kebijakan receipt.' : 'Anti-delete, anti-edit & receipts.',
+      icon: <ShieldCheck className="h-4 w-4" />,
+    },
+    {
+      route: 'dependencies',
+      title: isId ? 'Kesehatan Sistem' : 'System Health',
+      desc: isId ? 'FFmpeg, yt-dlp, runtime & dependensi.' : 'FFmpeg, yt-dlp, runtime & deps.',
+      icon: <Cpu className="h-4 w-4" />,
+    },
+  ];
+
+  const multimodalSummary = [
+    { label: 'Vision', cap: 'vision' },
+    { label: 'STT', cap: 'audio_transcription' },
+    { label: 'TTS', cap: 'tts' },
+    { label: 'Docs', cap: 'document' },
+    { label: 'Embed', cap: 'embedding' },
+    { label: 'Rerank', cap: 'rerank' },
+    { label: 'Img Gen', cap: 'image_generation' },
+  ].map((item) => {
+    const supported = aiOverview?.providers.some((p) => {
+      if (!p.enabled || p.status === 'INVALID_KEY') return false;
+      const cat = aiOverview.catalog.find((c) => c.id === p.catalogId);
+      return Boolean(cat?.models.some((m) => m.capabilities.includes(item.cap)));
+    });
+    return { ...item, ready: Boolean(supported) };
+  });
+
+  const requiredDeps = dependencyReport?.items.filter((i) => i.required) ?? [];
+  const coreDepsPreview = (dependencyReport?.items ?? []).slice(0, 6);
+
   return (
     <div className="space-y-6">
-      {/* Header Status Summary Bar (Single clean Liquid Glass card, real backend facts only) */}
-      <GlassCard elevated className="space-y-5">
-        <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-5">
-          <div className="min-w-0 space-y-2">
-            <p className="text-xs font-medium text-[var(--md-on-surface-muted)] font-mono">
-              {capacity ? `Node ${capacity.nodeVersion}` : 'Node.js'}
-              {' · '}
-              {dependencyReport?.items.find((i) => i.id === 'baileys')?.version ?? 'Baileys'}
-              {' · '}
-              {capacity ? `${capacity.platform}/${capacity.arch}` : 'Host'}
-              {' · '}
-              {pluginCount ?? '—'} {isId ? 'plugin' : 'plugins'}
-              {' · '}
-              {commandCount ?? '—'} {isId ? 'perintah' : 'commands'}
-            </p>
-            <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-[var(--md-on-surface)] font-display">
-              {isId ? `Ringkasan Operasional ${APP_IDENTITY.appName}` : `${APP_IDENTITY.appName} Operations`}
-            </h2>
-            <p className="text-sm text-[var(--md-on-surface-variant)] max-w-2xl leading-relaxed">
-              {accounts.length === 0
-                ? isId
-                  ? 'Belum ada akun WhatsApp terdaftar. Tambahkan akun baru atau jalankan perintah lokal di Command Center.'
-                  : 'No WhatsApp accounts configured yet. Add an account or run local commands inside Command Center.'
-                : selectedAccount
+      {/* 1. Hero / Welcome Control Header (Light Porcelain × Iris Glass) */}
+      <GlassCard
+        elevated
+        className="relative overflow-hidden space-y-5 bg-[linear-gradient(135deg,color-mix(in_srgb,var(--lg-glass-bg-elevated)_96%,transparent)_0%,color-mix(in_srgb,var(--md-primary-container)_38%,var(--lg-glass-bg-elevated))_100%)]"
+      >
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute -top-20 -right-16 h-56 w-56 rounded-full bg-[var(--md-ambient-a)] blur-3xl opacity-60"
+        />
+
+        <div className="relative flex flex-col lg:flex-row lg:items-start lg:justify-between gap-5">
+          <div className="flex items-start gap-4 min-w-0">
+            <WaAgentLogo size={48} className="shrink-0 hidden sm:block mt-0.5" />
+            <div className="min-w-0 space-y-1.5">
+              <p className="text-xs font-medium text-[var(--md-on-surface-muted)] font-mono tabular-nums">
+                {greeting}
+                {' · '}
+                {APP_IDENTITY.appName} v{APP_IDENTITY.versionName}
+                {' · '}
+                {capacity ? `Node ${capacity.nodeVersion}` : 'Node.js'}
+                {' · '}
+                {capacity ? `${capacity.platform}/${capacity.arch}` : 'Host'}
+              </p>
+              <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-[var(--md-on-surface)] font-display">
+                {isId ? 'Pusat Kendali WA AGENT' : 'WA AGENT Control Center'}
+              </h2>
+              <p className="text-sm text-[var(--md-on-surface-variant)] max-w-2xl leading-relaxed">
+                {accounts.length === 0
                   ? isId
-                    ? `Akun aktif: ${selectedAccount.label} (${stateLabel(selectedAccount.runtime.state, true)}) · Kesehatan sesi: ${selectedAccount.runtime.sessionHealth} · Privasi read receipt: ${selectedAccount.config.readReceiptPolicy}`
-                    : `Active account: ${selectedAccount.label} (${stateLabel(selectedAccount.runtime.state, false)}) · Session health: ${selectedAccount.runtime.sessionHealth} · Read receipts: ${selectedAccount.config.readReceiptPolicy}`
-                  : ''}
-            </p>
+                    ? 'Belum ada akun WhatsApp terdaftar. Tambahkan akun baru atau mulai eksplorasi AI Studio & Command Center.'
+                    : 'No WhatsApp accounts configured yet. Add an account or explore AI Studio and Command Center.'
+                  : selectedAccount
+                    ? isId
+                      ? `${selectedAccount.label}: ${stateLabel(selectedAccount.runtime.state, true)} · AI: ${aiStatusText} (${aiRoutingMode}) · Read receipt: ${selectedAccount.config.readReceiptPolicy}`
+                      : `${selectedAccount.label}: ${stateLabel(selectedAccount.runtime.state, false)} · AI: ${aiStatusText} (${aiRoutingMode}) · Read receipts: ${selectedAccount.config.readReceiptPolicy}`
+                    : ''}
+              </p>
+            </div>
           </div>
 
           {accounts.length > 0 && (
-            <div className="flex flex-col sm:flex-row sm:items-center gap-2 shrink-0">
+            <div className="relative flex flex-col sm:flex-row sm:items-center gap-2 shrink-0">
               <label htmlFor="dash-account-select" className="text-xs font-medium text-[var(--md-on-surface-muted)] whitespace-nowrap">
-                {isId ? 'Pilih akun:' : 'Account:'}
+                {isId ? 'Akun:' : 'Account:'}
               </label>
               <select
                 id="dash-account-select"
@@ -208,7 +366,7 @@ export function DashboardView({
                   setFeedback(null);
                   onSelectAccount(e.target.value);
                 }}
-                className="h-9 px-3 rounded-xl bg-[var(--md-surface-container-low)] border border-[var(--lg-glass-border-strong)] text-sm text-[var(--md-on-surface)] w-full sm:max-w-[240px]"
+                className="h-9 px-3 rounded-xl bg-[var(--md-surface)] border border-[var(--lg-glass-border-strong)] text-sm text-[var(--md-on-surface)] w-full sm:max-w-[230px]"
               >
                 {accounts.map((acc) => (
                   <option key={acc.id} value={acc.id}>
@@ -220,8 +378,8 @@ export function DashboardView({
           )}
         </div>
 
-        {/* Real Action Controls */}
-        <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-[var(--md-outline-variant)]">
+        {/* Real Runtime Action Controls */}
+        <div className="relative flex flex-wrap items-center gap-2 pt-3 border-t border-[var(--md-outline-variant)]">
           {selectedAccount ? (
             <>
               {!isActive ? (
@@ -238,7 +396,7 @@ export function DashboardView({
                     )
                   }
                 >
-                  {busyAction === 'start' ? (isId ? 'Memulai…' : 'Starting…') : isId ? 'Start' : 'Start'}
+                  {busyAction === 'start' ? (isId ? 'Memulai…' : 'Starting…') : 'Start'}
                 </GlassButton>
               ) : (
                 <GlassButton
@@ -254,7 +412,7 @@ export function DashboardView({
                     )
                   }
                 >
-                  {busyAction === 'stop' ? (isId ? 'Menghentikan…' : 'Stopping…') : isId ? 'Stop' : 'Stop'}
+                  {busyAction === 'stop' ? (isId ? 'Menghentikan…' : 'Stopping…') : 'Stop'}
                 </GlassButton>
               )}
 
@@ -294,48 +452,56 @@ export function DashboardView({
                 disabled={busyAction !== null}
                 onClick={() => void handleTest()}
               >
-                {busyAction === 'test' ? (isId ? 'Menguji…' : 'Testing…') : isId ? 'Uji Koneksi' : 'Test Connection'}
+                {busyAction === 'test' ? (isId ? 'Menguji…' : 'Testing…') : isId ? 'Uji Koneksi' : 'Test'}
               </GlassButton>
 
               <GlassButton size="sm" icon={<QrCode className="h-3.5 w-3.5" />} onClick={() => onNavigate('pairing')}>
                 {isId ? 'Pair QR' : 'Pair QR'}
               </GlassButton>
 
+              <GlassButton size="sm" icon={<Sparkles className="h-3.5 w-3.5" />} onClick={() => onNavigate('ai')}>
+                AI Studio
+              </GlassButton>
+
               <GlassButton size="sm" icon={<ScrollText className="h-3.5 w-3.5" />} onClick={() => onNavigate('logs')}>
-                {isId ? 'Log' : 'View Logs'}
+                {isId ? 'Log' : 'Logs'}
               </GlassButton>
 
               <GlassButton size="sm" icon={<Settings className="h-3.5 w-3.5" />} onClick={() => onNavigate('settings')}>
                 {isId ? 'Setelan' : 'Settings'}
               </GlassButton>
 
-              <GlassButton
-                variant="ghost"
-                size="sm"
-                icon={<LogOut className="h-3.5 w-3.5" />}
-                disabled={busyAction !== null}
-                onClick={() => setConfirmMode('logout')}
-              >
-                Logout
-              </GlassButton>
-
-              <GlassButton
-                variant="ghost"
-                size="sm"
-                icon={<Trash2 className="h-3.5 w-3.5" />}
-                disabled={busyAction !== null}
-                onClick={() => setConfirmMode('remove')}
-              >
-                {isId ? 'Hapus Akun' : 'Remove'}
-              </GlassButton>
+              <div className="flex items-center gap-1.5 ml-auto">
+                <GlassButton
+                  variant="ghost"
+                  size="sm"
+                  icon={<LogOut className="h-3.5 w-3.5" />}
+                  disabled={busyAction !== null}
+                  onClick={() => setConfirmMode('logout')}
+                >
+                  Logout
+                </GlassButton>
+                <GlassButton
+                  variant="ghost"
+                  size="sm"
+                  icon={<Trash2 className="h-3.5 w-3.5" />}
+                  disabled={busyAction !== null}
+                  onClick={() => setConfirmMode('remove')}
+                >
+                  {isId ? 'Hapus' : 'Remove'}
+                </GlassButton>
+              </div>
             </>
           ) : (
             <>
               <GlassButton variant="primary" size="sm" icon={<QrCode className="h-3.5 w-3.5" />} onClick={() => onNavigate('accounts')}>
                 {isId ? 'Tambah Akun WhatsApp' : 'Add WhatsApp Account'}
               </GlassButton>
+              <GlassButton size="sm" icon={<Sparkles className="h-3.5 w-3.5" />} onClick={() => onNavigate('ai')}>
+                {isId ? 'Buka AI Studio' : 'Open AI Studio'}
+              </GlassButton>
               <GlassButton size="sm" icon={<MessageSquare className="h-3.5 w-3.5" />} onClick={() => onNavigate('commands')}>
-                {isId ? 'Buka Command Center' : 'Open Command Center'}
+                {isId ? 'Command Center' : 'Command Center'}
               </GlassButton>
             </>
           )}
@@ -343,7 +509,7 @@ export function DashboardView({
 
         {/* Inline confirmation (no window.confirm) */}
         {selectedAccount && confirmMode && (
-          <div className="rounded-2xl border border-[#E11D48]/35 bg-[#E11D48]/8 p-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="relative rounded-2xl border border-[#E11D48]/35 bg-[#E11D48]/8 p-3.5 flex flex-wrap items-center justify-between gap-3">
             <p className="text-xs text-[var(--lg-error-text)] font-medium">
               {confirmMode === 'logout'
                 ? isId
@@ -385,7 +551,7 @@ export function DashboardView({
 
         {feedback && (
           <p
-            className={`text-xs font-medium rounded-xl px-3.5 py-2.5 border ${
+            className={`relative text-xs font-medium rounded-xl px-3.5 py-2.5 border ${
               feedback.tone === 'ok'
                 ? 'border-[var(--lg-success)]/35 bg-[var(--lg-success)]/10 text-[var(--lg-success-text)]'
                 : feedback.tone === 'warn'
@@ -398,33 +564,29 @@ export function DashboardView({
         )}
       </GlassCard>
 
-      {/* 4-column Live Telemetry Row */}
+      {/* 2. Live Operational Overview (4 real-data columns) */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <GlassCard compact>
           <p className="text-xs font-medium text-[var(--md-on-surface-muted)]">
             {isId ? 'Akun WhatsApp' : 'WhatsApp Accounts'}
           </p>
-          <p className="mt-1.5 text-2xl font-bold text-[var(--md-on-surface)] tabular-nums">
+          <p className="mt-1.5 text-2xl font-bold text-[var(--md-on-surface)] font-mono tabular-nums">
             {accounts.length}
           </p>
           <p className="mt-1 text-xs text-[var(--md-on-surface-muted)] tabular-nums">
-            {connectedCount} {isId ? 'terhubung' : 'connected'} · {disconnectedCount} {isId ? 'lainnya' : 'offline'}
+            {connectedCount} {isId ? 'terhubung' : 'connected'} · {offlineCount} {isId ? 'offline' : 'offline'}
           </p>
         </GlassCard>
 
         <GlassCard compact>
           <p className="text-xs font-medium text-[var(--md-on-surface-muted)]">
-            {isId ? 'Otomasi & View Once' : 'Automation & View Once'}
+            {isId ? 'Provider AI' : 'AI Providers'}
           </p>
           <p className="mt-1.5 text-2xl font-bold text-[var(--md-on-surface)] font-mono tabular-nums">
-            {experienceMode === 'TECHNICAL'
-              ? formatUptime(activeRuntime?.uptimeSeconds ?? 0)
-              : activeAutomationsCount}
+            {aiProvidersConnected}/{aiProvidersConfigured}
           </p>
           <p className="mt-1 text-xs text-[var(--md-on-surface-muted)] tabular-nums">
-            {experienceMode === 'TECHNICAL'
-              ? `${totalReconnects} ${isId ? 'reconnect' : 'reconnects'} · ${activeAutomationsCount} ${isId ? 'aturan' : 'rules'}`
-              : `${activeRuntime?.viewOnceCacheCount ?? 0} VO cache · ${pluginCount ?? '—'} plugin`}
+            {aiRoutingMode} · {pendingPermissions} {isId ? 'izin tertunda' : 'pending'}
           </p>
         </GlassCard>
 
@@ -432,8 +594,8 @@ export function DashboardView({
           <p className="text-xs font-medium text-[var(--md-on-surface-muted)]">
             {isId ? 'Lalu Lintas Pesan' : 'Message Traffic'}
           </p>
-          <p className="mt-1.5 text-2xl font-bold text-[var(--md-on-surface)] tabular-nums">
-            {totalReceived + totalSent}
+          <p className="mt-1.5 text-2xl font-bold text-[var(--md-on-surface)] font-mono tabular-nums">
+            {formatCompactCount(totalReceived + totalSent)}
           </p>
           <p className="mt-1 text-xs text-[var(--md-on-surface-muted)] tabular-nums">
             {totalReceived} {isId ? 'masuk' : 'in'} · {totalSent} {isId ? 'keluar' : 'out'} · {totalCommands} cmd
@@ -442,38 +604,42 @@ export function DashboardView({
 
         <GlassCard compact>
           <p className="text-xs font-medium text-[var(--md-on-surface-muted)]">
-            {isId ? 'Kesehatan Dependensi' : 'Dependency Health'}
+            {experienceMode === 'TECHNICAL'
+              ? isId
+                ? 'Uptime & Dependensi'
+                : 'Uptime & Dependencies'
+              : isId
+                ? 'Otomasi & Sistem'
+                : 'Automation & Health'}
           </p>
-          <p className="mt-1.5 text-2xl font-bold text-[var(--md-on-surface)] tabular-nums">
-            {dependencyReport ? `${dependencyReport.summary.ok}/${dependencyReport.summary.total}` : '—'}
+          <p className="mt-1.5 text-2xl font-bold text-[var(--md-on-surface)] font-mono tabular-nums">
+            {experienceMode === 'TECHNICAL'
+              ? formatUptime(activeRuntime?.uptimeSeconds ?? 0)
+              : dependencyReport
+                ? `${dependencyReport.summary.ok}/${dependencyReport.summary.total}`
+                : '—'}
           </p>
           <p className="mt-1 text-xs text-[var(--md-on-surface-muted)] tabular-nums">
-            {dependencyReport
-              ? dependencyReport.summary.overallHealthy
-                ? isId
-                  ? 'Semua dependensi wajib siap'
-                  : 'All required binaries OK'
-                : `${dependencyReport.summary.missingRequired} ${isId ? 'wajib kurang' : 'required missing'}`
-              : isId
-                ? 'Memeriksa sistem…'
-                : 'Probing host…'}
+            {experienceMode === 'TECHNICAL'
+              ? `${totalReconnects} reconnect · ${recentIssueCount} warn/err`
+              : `${activeAutomationsCount} ${isId ? 'aturan aktif' : 'active rules'} · ${activeRuntime?.viewOnceCacheCount ?? 0} VO`}
           </p>
         </GlassCard>
       </div>
 
-      {/* Main 2-column Workspace: Account Status Table & Recent Diagnostics */}
+      {/* 3. Connection Center & 4. AI Intelligence Center */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
         <GlassCard className="lg:col-span-7 flex flex-col">
           <div className="flex items-center justify-between gap-2 pb-3 border-b border-[var(--md-outline-variant)]">
             <h3 className="text-base font-semibold text-[var(--md-on-surface)]">
-              {isId ? 'Status Socket & Sesi per Akun' : 'Per-Account Socket & Session Status'}
+              {isId ? 'Connection Center' : 'Connection Center'}
             </h3>
             <button
               type="button"
               onClick={() => onNavigate('connections')}
               className="text-xs font-medium text-[var(--md-primary)] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
             >
-              {isId ? 'Monitor Koneksi' : 'Connection Monitor'}
+              {isId ? 'Monitor Lengkap' : 'Full Monitor'}
             </button>
           </div>
 
@@ -537,102 +703,353 @@ export function DashboardView({
           )}
         </GlassCard>
 
-        <GlassCard className="lg:col-span-5 flex flex-col">
+        <GlassCard className="lg:col-span-5 flex flex-col gap-4">
+          <div className="flex items-center justify-between gap-2 pb-3 border-b border-[var(--md-outline-variant)]">
+            <h3 className="text-base font-semibold text-[var(--md-on-surface)] flex items-center gap-2">
+              <Bot className="h-4 w-4 text-[var(--md-primary)]" />
+              {isId ? 'AI Intelligence Center' : 'AI Intelligence Center'}
+            </h3>
+            <button
+              type="button"
+              onClick={() => onNavigate('ai')}
+              className="text-xs font-medium text-[var(--md-primary)] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {isId ? 'Buka AI Studio' : 'Open AI Studio'}
+            </button>
+          </div>
+
+          <dl className="grid grid-cols-2 gap-3 text-xs">
+            <div>
+              <dt className="text-[var(--md-on-surface-muted)]">{isId ? 'Provider Aktif' : 'Active Provider'}</dt>
+              <dd className="mt-0.5 font-semibold text-[var(--md-on-surface)] truncate">
+                {aiActiveProvider ? aiActiveProvider.displayName : isId ? 'Belum terkonfigurasi' : 'Not configured'}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-[var(--md-on-surface-muted)]">{isId ? 'Mode Routing' : 'Routing Mode'}</dt>
+              <dd className="mt-0.5 font-mono font-semibold text-[var(--md-on-surface)]">{aiRoutingMode}</dd>
+            </div>
+            <div>
+              <dt className="text-[var(--md-on-surface-muted)]">{isId ? 'Katalog Provider' : 'Provider Catalog'}</dt>
+              <dd className="mt-0.5 font-mono tabular-nums font-semibold text-[var(--md-on-surface)]">
+                {aiOverview?.catalog.length ?? 13} · {aiProvidersConfigured} {isId ? 'disimpan' : 'configured'}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-[var(--md-on-surface-muted)]">{isId ? 'Permintaan Hari Ini' : 'Daily / Total Usage'}</dt>
+              <dd className="mt-0.5 font-mono tabular-nums font-semibold text-[var(--md-on-surface)]">
+                {aiOverview?.usageSummary.dailyRequests ?? 0} / {aiOverview?.usageSummary.totalRequests ?? 0} req · {formatCompactCount((aiOverview?.usageSummary.totalInputTokens ?? 0) + (aiOverview?.usageSummary.totalOutputTokens ?? 0))} tok
+              </dd>
+            </div>
+          </dl>
+
+          <div className="pt-3 border-t border-[var(--md-outline-variant)] space-y-2">
+            <p className="text-[11px] font-medium text-[var(--md-on-surface-muted)]">
+              {isId ? 'Kesiapan Multimodal (berdasarkan provider aktif)' : 'Multimodal Readiness (configured providers)'}
+            </p>
+            <div className="flex flex-wrap gap-x-3 gap-y-1.5 text-xs font-mono">
+              {multimodalSummary.map((m) => (
+                <span
+                  key={m.cap}
+                  className={m.ready ? 'text-[var(--lg-success-text)] font-semibold' : 'text-[var(--md-on-surface-muted)]'}
+                >
+                  {m.ready ? '●' : '○'} {m.label}
+                </span>
+              ))}
+            </div>
+          </div>
+
+          <div className="mt-auto pt-3 border-t border-[var(--md-outline-variant)] flex items-center justify-between gap-2 text-xs">
+            <span className="text-[var(--md-on-surface-muted)] tabular-nums">
+              {isId ? `Izin tertunda: ${pendingPermissions}` : `Pending permissions: ${pendingPermissions}`}
+            </span>
+            <GlassButton size="sm" variant="primary" icon={<Sparkles className="h-3.5 w-3.5" />} onClick={() => onNavigate('ai')}>
+              {isId ? 'Kelola AI' : 'Configure AI'}
+            </GlassButton>
+          </div>
+        </GlassCard>
+      </div>
+
+      {/* 5. Automation Center & 6. Activity Timeline */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
+        <GlassCard className="lg:col-span-5 flex flex-col gap-3">
           <div className="flex items-center justify-between gap-2 pb-3 border-b border-[var(--md-outline-variant)]">
             <h3 className="text-base font-semibold text-[var(--md-on-surface)]">
-              {isId ? 'Error & Peringatan Terbaru' : 'Latest Warnings & Errors'}
+              {isId ? 'Automation & Protection' : 'Automation & Protection'}
+            </h3>
+            <button
+              type="button"
+              onClick={() => onNavigate('automations')}
+              className="text-xs font-medium text-[var(--md-primary)] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {isId ? 'Buka Studio' : 'Open Studio'}
+            </button>
+          </div>
+
+          <dl className="divide-y divide-[var(--md-outline-variant)] text-xs flex-1">
+            {[
+              {
+                label: isId ? 'Aturan IF/ELSE Aktif' : 'Active IF/ELSE Rules',
+                value: String(activeAutomationsCount),
+                mono: true,
+              },
+              {
+                label: isId ? 'Auto-Save View Once' : 'View Once Auto-Save',
+                value: activeConfig?.autoSaveViewOnce ? (isId ? 'Aktif' : 'Enabled') : isId ? 'Nonaktif' : 'Off',
+                tone: activeConfig?.autoSaveViewOnce ? 'ok' : undefined,
+              },
+              {
+                label: 'Anti-Delete',
+                value: activeConfig?.antiDeleteMode ?? '—',
+                mono: true,
+              },
+              {
+                label: 'Anti-Edit',
+                value: activeConfig?.antiEditEnabled ? (isId ? 'Aktif' : 'Enabled') : isId ? 'Nonaktif' : 'Off',
+              },
+              {
+                label: isId ? 'Kebijakan Read Receipt' : 'Read Receipt Policy',
+                value: activeConfig?.readReceiptPolicy ?? 'never',
+                mono: true,
+                tone: (activeConfig?.readReceiptPolicy ?? 'never') === 'never' ? 'ok' : 'warn',
+              },
+              {
+                label: isId ? 'Mode Akses Bot' : 'Bot Access Mode',
+                value: activeConfig?.mode ?? 'private',
+                mono: true,
+              },
+            ].map((row) => (
+              <div key={row.label} className="py-2.5 flex items-center justify-between gap-2">
+                <dt className="text-[var(--md-on-surface-muted)]">{row.label}</dt>
+                <dd
+                  className={`font-semibold ${row.mono ? 'font-mono tabular-nums' : ''} ${
+                    row.tone === 'ok'
+                      ? 'text-[var(--lg-success-text)]'
+                      : row.tone === 'warn'
+                        ? 'text-[var(--lg-warning-text)]'
+                        : 'text-[var(--md-on-surface)]'
+                  }`}
+                >
+                  {row.value}
+                </dd>
+              </div>
+            ))}
+          </dl>
+
+          <div className="pt-2 flex items-center justify-between gap-2 text-xs">
+            <button
+              type="button"
+              onClick={() => onNavigate('protection')}
+              className="text-[var(--md-primary)] font-medium hover:underline cursor-pointer"
+            >
+              {isId ? 'Status & Forwarding' : 'Status & Forwarding'}
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('vault')}
+              className="text-[var(--md-primary)] font-medium hover:underline cursor-pointer"
+            >
+              {isId ? 'Personal Vault' : 'Personal Vault'}
+            </button>
+          </div>
+        </GlassCard>
+
+        <GlassCard className="lg:col-span-7 flex flex-col">
+          <div className="flex items-center justify-between gap-2 pb-3 border-b border-[var(--md-outline-variant)]">
+            <h3 className="text-base font-semibold text-[var(--md-on-surface)]">
+              {isId ? 'Linimasa Aktivitas (Redacted)' : 'Activity Timeline (Redacted)'}
             </h3>
             <button
               type="button"
               onClick={() => onNavigate('logs')}
               className="text-xs font-medium text-[var(--md-primary)] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
             >
-              {isId ? 'Semua log' : 'All logs'}
+              {isId ? 'Semua Log' : 'All Logs'}
             </button>
           </div>
 
           <div className="divide-y divide-[var(--md-outline-variant)] flex-1">
-            {recentErrors.length === 0 ? (
-              <div className="py-8 text-center text-xs text-[var(--md-on-surface-muted)]">
-                {isId ? 'Tidak ada warning atau error terbaru pada sesi server ini.' : 'No warnings or errors recorded in this server session.'}
+            {recentActivity.length === 0 ? (
+              <div className="py-10 text-center text-xs text-[var(--md-on-surface-muted)]">
+                {isId
+                  ? 'Belum ada event operasional tercatat pada sesi server ini. Isi pesan pribadi tidak pernah ditampilkan di sini.'
+                  : 'No operational events recorded in this session yet. Private message bodies are never displayed here.'}
               </div>
             ) : (
-              recentErrors.map((entry) => (
-                <div key={entry.id} className="py-3 space-y-1">
-                  <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
-                    <span className={entry.level === 'ERROR' ? 'text-[var(--lg-error-text)] font-semibold' : 'text-[var(--lg-warning-text)] font-semibold'}>
-                      {entry.level}
-                    </span>
-                    <span className="text-[var(--md-on-surface-muted)] tabular-nums">{entry.time}</span>
-                  </div>
-                  <p className="text-xs text-[var(--md-on-surface-variant)] break-words leading-relaxed">{entry.message}</p>
+              recentActivity.map((entry) => (
+                <div key={entry.id} className="py-2.5 grid grid-cols-[64px_54px_1fr] items-baseline gap-2.5 text-xs">
+                  <span className="font-mono tabular-nums text-[var(--md-on-surface-muted)]">{entry.time}</span>
+                  <span
+                    className={`font-mono font-semibold ${
+                      entry.level === 'ERROR'
+                        ? 'text-[var(--lg-error-text)]'
+                        : entry.level === 'WARN'
+                          ? 'text-[var(--lg-warning-text)]'
+                          : entry.level === 'AI'
+                            ? 'text-[var(--md-primary)]'
+                            : 'text-[var(--md-on-surface-variant)]'
+                    }`}
+                  >
+                    {entry.level}
+                  </span>
+                  <p className="text-[var(--md-on-surface-variant)] break-words leading-relaxed min-w-0">
+                    {entry.message}
+                  </p>
                 </div>
               ))
             )}
           </div>
+        </GlassCard>
+      </div>
 
-          <div className="pt-3 mt-auto border-t border-[var(--md-outline-variant)] flex items-center justify-between text-xs text-[var(--md-on-surface-muted)]">
-            <span className="font-mono tabular-nums">
-              {capacity ? `RAM ${capacity.freeMemoryMb}/${capacity.totalMemoryMb} MB` : 'Host RAM —'}
+      {/* 7. Quick Action Center (8 real workspace shortcuts) */}
+      <div className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-base font-semibold text-[var(--md-on-surface)]">
+            {isId ? 'Quick Action Center' : 'Quick Action Center'}
+          </h3>
+          <span className="text-xs text-[var(--md-on-surface-muted)] font-mono tabular-nums">
+            {quickActions.length} {isId ? 'pintasan' : 'shortcuts'}
+          </span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+          {quickActions.map((item) => (
+            <button
+              key={item.route}
+              type="button"
+              onClick={() => onNavigate(item.route)}
+              className="group text-left rounded-[18px] lg-surface p-4 hover:bg-[var(--lg-glass-bg-elevated)] transition-colors duration-150 cursor-pointer flex flex-col justify-between gap-2.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--md-primary)]"
+            >
+              <div className="flex items-center justify-between">
+                <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--md-secondary-container)] text-[var(--md-primary)]">
+                  {item.icon}
+                </span>
+                <ArrowRight className="h-4 w-4 text-[var(--md-on-surface-muted)] transition-transform duration-150 group-hover:translate-x-0.5" />
+              </div>
+              <div>
+                <p className="text-sm font-semibold text-[var(--md-on-surface)]">{item.title}</p>
+                <p className="mt-0.5 text-xs text-[var(--md-on-surface-muted)] leading-relaxed">{item.desc}</p>
+              </div>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* 8. System Health & 9. Plugin Ecosystem Preview */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
+        <GlassCard className="lg:col-span-7 flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-2 pb-3 border-b border-[var(--md-outline-variant)]">
+            <h3 className="text-base font-semibold text-[var(--md-on-surface)] flex items-center gap-2">
+              <Cpu className="h-4 w-4 text-[var(--md-primary)]" />
+              {isId ? 'System Health' : 'System Health'}
+            </h3>
+            <span className="text-xs font-mono tabular-nums text-[var(--md-on-surface-muted)]">
+              {capacity ? `RAM ${capacity.freeMemoryMb}/${capacity.totalMemoryMb} MB` : 'RAM —'}
+            </span>
+          </div>
+
+          {coreDepsPreview.length === 0 ? (
+            <p className="text-xs text-[var(--md-on-surface-muted)] py-4">
+              {isId ? 'Memeriksa biner sistem dan dependensi runtime…' : 'Probing system binaries and runtime dependencies…'}
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 divide-y sm:divide-y-0 divide-[var(--md-outline-variant)] text-xs">
+              {coreDepsPreview.map((dep) => (
+                <div key={dep.id} className="py-2 flex items-center justify-between gap-2 border-b border-[var(--md-outline-variant)]">
+                  <span className="font-medium text-[var(--md-on-surface)] truncate">{dep.name}</span>
+                  <span
+                    className={`font-mono whitespace-nowrap shrink-0 ${
+                      dep.status === 'ok'
+                        ? 'text-[var(--lg-success-text)] font-semibold'
+                        : dep.required
+                          ? 'text-[var(--lg-error-text)] font-semibold'
+                          : 'text-[var(--lg-warning-text)]'
+                    }`}
+                  >
+                    {dep.status === 'ok' ? 'OK' : dep.status.toUpperCase()}
+                    {dep.version ? ` · ${dep.version.slice(0, 12)}` : ''}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="mt-auto pt-2 flex items-center justify-between text-xs text-[var(--md-on-surface-muted)]">
+            <span className="tabular-nums">
+              {dependencyReport
+                ? dependencyReport.summary.overallHealthy
+                  ? isId
+                    ? `${requiredDeps.length} dependensi wajib siap`
+                    : `${requiredDeps.length} required deps ready`
+                  : `${dependencyReport.summary.missingRequired} ${isId ? 'wajib kurang' : 'required missing'}`
+                : isId
+                  ? 'Status belum tersedia'
+                  : 'Status pending'}
             </span>
             <button
               type="button"
               onClick={() => onNavigate('dependencies')}
-              className="inline-flex items-center gap-1 text-[var(--md-primary)] font-medium hover:underline cursor-pointer"
+              className="text-[var(--md-primary)] font-medium hover:underline cursor-pointer"
             >
-              <Cpu className="h-3.5 w-3.5" />
-              {isId ? 'Cek Dependensi' : 'Dependencies'}
+              {isId ? 'Lihat Detail' : 'Inspect All'}
             </button>
           </div>
         </GlassCard>
-      </div>
 
-      {/* Focused Operational Shortcuts */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {[
-          {
-            route: 'commands' as NavRoute,
-            title: isId ? 'Command Center' : 'Command Center',
-            desc: isId ? 'Uji perintah langsung ke plugin engine lokal.' : 'Run real commands against local plugin engine.',
-            icon: <MessageSquare className="h-4 w-4" />,
-          },
-          {
-            route: 'connections' as NavRoute,
-            title: isId ? 'Connection Monitor' : 'Connection Monitor',
-            desc: isId ? 'State machine, backoff + jitter, dan riwayat putus.' : 'State machine, backoff + jitter, and close history.',
-            icon: <Activity className="h-4 w-4" />,
-          },
-          {
-            route: 'moderation' as NavRoute,
-            title: isId ? 'Moderasi & Keamanan' : 'Moderation & Security',
-            desc: isId ? 'Anti-delete, anti-edit, anti-call, dan read receipts.' : 'Anti-delete, anti-edit, anti-call, and read receipts.',
-            icon: <KeyRound className="h-4 w-4" />,
-          },
-          {
-            route: 'dependencies' as NavRoute,
-            title: isId ? 'Runtime & Dependensi' : 'Runtime & Dependencies',
-            desc: isId ? 'Status FFmpeg, FFprobe, yt-dlp, JS runtime & SQLite.' : 'FFmpeg, FFprobe, yt-dlp, JS runtime & SQLite status.',
-            icon: <Cpu className="h-4 w-4" />,
-          },
-        ].map((item) => (
-          <button
-            key={item.route}
-            type="button"
-            onClick={() => onNavigate(item.route)}
-            className="group text-left rounded-[20px] lg-surface p-4 hover:bg-[var(--lg-glass-bg-elevated)] transition-colors cursor-pointer flex flex-col justify-between gap-2.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--md-primary)]"
-          >
-            <div className="flex items-center justify-between">
-              <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--md-secondary-container)] text-[var(--md-primary)]">
-                {item.icon}
-              </span>
-              <ArrowRight className="h-4 w-4 text-[var(--md-on-surface-muted)] transition-transform group-hover:translate-x-0.5" />
+        <GlassCard className="lg:col-span-5 flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-2 pb-3 border-b border-[var(--md-outline-variant)]">
+            <h3 className="text-base font-semibold text-[var(--md-on-surface)] flex items-center gap-2">
+              <Puzzle className="h-4 w-4 text-[var(--md-primary)]" />
+              {isId ? 'Ekosistem Plugin' : 'Plugin Ecosystem'}
+            </h3>
+            <button
+              type="button"
+              onClick={() => onNavigate('plugins')}
+              className="text-xs font-medium text-[var(--md-primary)] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {isId ? 'Kelola Plugin' : 'Manage'}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-4 py-1">
+            <div>
+              <p className="text-xs text-[var(--md-on-surface-muted)]">{isId ? 'Plugin Terdaftar' : 'Loaded Plugins'}</p>
+              <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-[var(--md-on-surface)]">
+                {pluginCount ?? '—'}
+              </p>
             </div>
             <div>
-              <p className="text-sm font-semibold text-[var(--md-on-surface)]">{item.title}</p>
-              <p className="mt-1 text-xs text-[var(--md-on-surface-muted)] leading-relaxed">{item.desc}</p>
+              <p className="text-xs text-[var(--md-on-surface-muted)]">{isId ? 'Perintah Unik' : 'Unique Commands'}</p>
+              <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-[var(--md-on-surface)]">
+                {commandCount ?? '—'}
+              </p>
             </div>
-          </button>
-        ))}
+          </div>
+
+          <p className="text-xs text-[var(--md-on-surface-variant)] leading-relaxed">
+            {isId
+              ? 'Semua plugin berjalan terisolasi dengan validasi manifest, batas izin ketat, dan digest integritas SHA-256.'
+              : 'All plugins run isolated with manifest validation, strict permission boundaries, and SHA-256 integrity digests.'}
+          </p>
+
+          <div className="mt-auto pt-3 border-t border-[var(--md-outline-variant)] flex items-center justify-between text-xs">
+            <button
+              type="button"
+              onClick={() => onNavigate('parity')}
+              className="text-[var(--md-primary)] font-medium hover:underline cursor-pointer"
+            >
+              {isId ? 'Audit Paritas Fitur' : 'Feature Parity Audit'}
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('commands')}
+              className="inline-flex items-center gap-1 text-[var(--md-primary)] font-medium hover:underline cursor-pointer"
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              {isId ? 'Uji Perintah' : 'Test Commands'}
+            </button>
+          </div>
+        </GlassCard>
       </div>
     </div>
   );

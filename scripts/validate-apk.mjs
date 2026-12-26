@@ -15,7 +15,7 @@ const SECRET_REGEXES = [
   { name: 'OpenAI/generic sk- key', re: /sk-[A-Za-z0-9_-]{16,}/ },
   { name: 'GitHub PAT', re: /ghp_[A-Za-z0-9]{20,}/ },
   { name: 'GitHub fine-grained PAT', re: /github_pat_[A-Za-z0-9_]{20,}/ },
-  { name: 'Vortex session token', re: /VORTEX:~[A-Za-z0-9+/=_-]{16,}/ },
+  { name: 'Legacy WA AGENT session token', re: /VORTEX:~[A-Za-z0-9+/=_-]{16,}/ },
 ];
 
 export async function validateApkFile(apkPath) {
@@ -41,7 +41,7 @@ export async function validateApkFile(apkPath) {
     warnings.push('No native libraries found under lib/arm64-v8a/ (verify Javet/FFmpeg packaging).');
   }
   if (!names.some((n) => n.startsWith('assets/bot-runtime/'))) {
-    errors.push('Missing assets/bot-runtime/ embedded Vortex runtime files');
+    errors.push('Missing assets/bot-runtime/ embedded WA AGENT runtime files');
   }
 
   // Scan text/config assets for accidental secrets

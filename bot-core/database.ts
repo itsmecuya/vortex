@@ -643,6 +643,148 @@ export class VortexDatabase {
         throw err;
       }
     }
+
+    // Migration v9 — additive & idempotent: Multi API Keys, Multi-Agent Orchestrator, Token Cache, and MCP Registry
+    if (!applied.has(9)) {
+      this.db.exec('BEGIN');
+      try {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS ai_credentials (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            provider_id TEXT NOT NULL,
+            label TEXT NOT NULL,
+            encrypted_secret TEXT NOT NULL,
+            key_masked TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            priority INTEGER NOT NULL DEFAULT 10,
+            health_status TEXT NOT NULL DEFAULT 'UNKNOWN',
+            last_used_at INTEGER,
+            last_tested_at INTEGER,
+            last_error TEXT,
+            cooldown_until INTEGER,
+            rate_limit_remaining INTEGER,
+            rate_limit_reset_at INTEGER,
+            request_count INTEGER NOT NULL DEFAULT 0,
+            error_count INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_ai_creds_account_provider
+            ON ai_credentials(account_id, provider_id, enabled, priority ASC);
+
+          CREATE TABLE IF NOT EXISTS ai_agents (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            role TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            provider_id TEXT,
+            model_id TEXT,
+            capabilities_json TEXT NOT NULL DEFAULT '[]',
+            permissions_json TEXT NOT NULL DEFAULT '[]',
+            context_budget INTEGER NOT NULL DEFAULT 1500,
+            token_budget INTEGER NOT NULL DEFAULT 800,
+            timeout_ms INTEGER NOT NULL DEFAULT 30000,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_ai_agents_account
+            ON ai_agents(account_id, enabled);
+
+          CREATE TABLE IF NOT EXISTS ai_orchestration_runs (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            task_class TEXT NOT NULL,
+            prompt_summary TEXT NOT NULL,
+            agents_invoked_json TEXT NOT NULL DEFAULT '[]',
+            conflicts_json TEXT NOT NULL DEFAULT '[]',
+            total_tokens_est INTEGER NOT NULL DEFAULT 0,
+            estimated_cost_usd REAL NOT NULL DEFAULT 0,
+            latency_ms INTEGER NOT NULL DEFAULT 0,
+            cache_hit INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            error_message TEXT,
+            created_at INTEGER NOT NULL,
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_ai_orch_account_time
+            ON ai_orchestration_runs(account_id, created_at DESC);
+
+          CREATE TABLE IF NOT EXISTS ai_response_cache (
+            cache_key TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            prompt_hash TEXT NOT NULL,
+            response_text TEXT NOT NULL,
+            provider_id TEXT,
+            model_id TEXT,
+            token_count INTEGER NOT NULL DEFAULT 0,
+            hit_count INTEGER NOT NULL DEFAULT 0,
+            expires_at INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_ai_cache_account_exp
+            ON ai_response_cache(account_id, expires_at);
+
+          CREATE TABLE IF NOT EXISTS mcp_servers (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            transport TEXT NOT NULL,
+            endpoint_or_cmd TEXT NOT NULL,
+            args_json TEXT NOT NULL DEFAULT '[]',
+            encrypted_auth_token TEXT,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            approved INTEGER NOT NULL DEFAULT 0,
+            approval_note TEXT,
+            protocol_version TEXT,
+            status TEXT NOT NULL DEFAULT 'DISCONNECTED',
+            last_checked_at INTEGER,
+            last_error TEXT,
+            allowed_tools_json TEXT NOT NULL DEFAULT '[]',
+            risk_level TEXT NOT NULL DEFAULT 'medium',
+            timeout_ms INTEGER NOT NULL DEFAULT 15000,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_mcp_servers_account
+            ON mcp_servers(account_id, enabled, approved);
+
+          CREATE TABLE IF NOT EXISTS mcp_execution_logs (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            server_id TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            agent_id TEXT,
+            status TEXT NOT NULL,
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            error_message TEXT,
+            created_at INTEGER NOT NULL,
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_mcp_exec_account_time
+            ON mcp_execution_logs(account_id, created_at DESC);
+        `);
+        recordStmt.run(9, Date.now());
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
   }
 
   close(): void {
@@ -3894,6 +4036,21 @@ export class VortexDatabase {
       throw new Error('Request description is required.');
     }
     const now = Date.now();
+    if (input.expiresAt !== null && input.expiresAt !== undefined && input.expiresAt <= now) {
+      throw new Error('Permission expiration timestamp must be in the future.');
+    }
+    const targetKey = digits || senderJid;
+    const existingPending = this.db
+      .prepare(
+        `SELECT id, expires_at FROM ai_permission_requests
+         WHERE account_id = ? AND status = 'pending' AND scope = ?
+           AND (sender_digits = ? OR sender_jid = ?)
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(input.accountId, scope, targetKey, senderJid) as { id: string; expires_at: number | null } | undefined;
+    if (existingPending && (existingPending.expires_at === null || existingPending.expires_at > now)) {
+      throw new Error(`A pending "${scope}" permission request already exists for this target (${existingPending.id}).`);
+    }
     this.db
       .prepare(
         `INSERT INTO ai_permission_requests (
@@ -3929,21 +4086,30 @@ export class VortexDatabase {
     decision: 'approved' | 'denied' | 'revoked',
     decidedBy = 'owner'
   ): { request: AiPermissionRequestRecord; allowList: string[]; denyList: string[] } | null {
-    const existing = this.db
-      .prepare('SELECT * FROM ai_permission_requests WHERE account_id = ? AND id = ?')
-      .get(accountId, requestId) as Record<string, unknown> | undefined;
-    if (!existing) return null;
-
-    const record = this.mapAiPermissionRow(existing);
-    const primaryTarget = record.senderDigits || record.senderJid;
     const now = Date.now();
     const actor = decidedBy.trim().slice(0, 64) || 'owner';
 
-    const allowSet = new Set(this.readKvStringArray(`ai_allow:${accountId}`));
-    const denySet = new Set(this.readKvStringArray(`ai_deny:${accountId}`));
-
-    this.db.exec('BEGIN');
+    this.db.exec('BEGIN IMMEDIATE');
+    let allowArr: string[] = [];
+    let denyArr: string[] = [];
     try {
+      const existing = this.db
+        .prepare('SELECT * FROM ai_permission_requests WHERE account_id = ? AND id = ?')
+        .get(accountId, requestId) as Record<string, unknown> | undefined;
+      if (!existing) {
+        this.db.exec('ROLLBACK');
+        return null;
+      }
+
+      const record = this.mapAiPermissionRow(existing);
+      if (decision === 'approved' && record.expiresAt !== null && record.expiresAt <= now) {
+        throw new Error('Cannot approve an expired permission request.');
+      }
+
+      const primaryTarget = record.senderDigits || record.senderJid;
+      const allowSet = new Set(this.readKvStringArray(`ai_allow:${accountId}`));
+      const denySet = new Set(this.readKvStringArray(`ai_deny:${accountId}`));
+
       this.db
         .prepare(
           `UPDATE ai_permission_requests
@@ -3962,8 +4128,10 @@ export class VortexDatabase {
         denySet.add(primaryTarget);
       }
 
-      this.setKv(`ai_allow:${accountId}`, JSON.stringify(Array.from(allowSet)));
-      this.setKv(`ai_deny:${accountId}`, JSON.stringify(Array.from(denySet)));
+      allowArr = Array.from(allowSet);
+      denyArr = Array.from(denySet);
+      this.setKv(`ai_allow:${accountId}`, JSON.stringify(allowArr));
+      this.setKv(`ai_deny:${accountId}`, JSON.stringify(denyArr));
       this.appendAiAuditLog(
         accountId,
         `permission_${decision}`,
@@ -3981,8 +4149,8 @@ export class VortexDatabase {
       .get(accountId, requestId) as Record<string, unknown>;
     return {
       request: this.mapAiPermissionRow(updated),
-      allowList: Array.from(allowSet),
-      denyList: Array.from(denySet),
+      allowList: allowArr,
+      denyList: denyArr,
     };
   }
 
@@ -3992,17 +4160,24 @@ export class VortexDatabase {
   ): { allowList: string[]; denyList: string[]; removed: boolean } {
     const cleaned = target.trim();
     const digits = cleaned.replace(/\D+/g, '');
-    const allowList = this.readKvStringArray(`ai_allow:${accountId}`);
-    const denyList = this.readKvStringArray(`ai_deny:${accountId}`);
-    const nextAllow = allowList.filter((v) => v !== cleaned && (!digits || v !== digits));
-    const nextDeny = denyList.filter((v) => v !== cleaned && (!digits || v !== digits));
-    const removed = nextAllow.length !== allowList.length || nextDeny.length !== denyList.length;
-    if (removed) {
-      this.setKv(`ai_allow:${accountId}`, JSON.stringify(nextAllow));
-      this.setKv(`ai_deny:${accountId}`, JSON.stringify(nextDeny));
-      this.appendAiAuditLog(accountId, 'permission_rule_removed', null, `target=${digits || cleaned}`);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const allowList = this.readKvStringArray(`ai_allow:${accountId}`);
+      const denyList = this.readKvStringArray(`ai_deny:${accountId}`);
+      const nextAllow = allowList.filter((v) => v !== cleaned && (!digits || v !== digits));
+      const nextDeny = denyList.filter((v) => v !== cleaned && (!digits || v !== digits));
+      const removed = nextAllow.length !== allowList.length || nextDeny.length !== denyList.length;
+      if (removed) {
+        this.setKv(`ai_allow:${accountId}`, JSON.stringify(nextAllow));
+        this.setKv(`ai_deny:${accountId}`, JSON.stringify(nextDeny));
+        this.appendAiAuditLog(accountId, 'permission_rule_removed', null, `target=${digits || cleaned}`);
+      }
+      this.db.exec('COMMIT');
+      return { allowList: nextAllow, denyList: nextDeny, removed };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
     }
-    return { allowList: nextAllow, denyList: nextDeny, removed };
   }
 
   deleteAiPermissionRequest(accountId: string, requestId: string): boolean {
@@ -4014,5 +4189,20 @@ export class VortexDatabase {
       this.appendAiAuditLog(accountId, 'permission_request_deleted', null, `id=${requestId}`);
     }
     return ok;
+  }
+
+  // --- Migration v9: Multi API Key Credentials, Multi-Agent, Token Cache, MCP ---
+
+  encryptSecretForAccount(secret: string): string {
+    return this.vault.encrypt(secret);
+  }
+
+  decryptSecretForAccount(encrypted: string | null | undefined): string | null {
+    if (!encrypted) return null;
+    return this.vault.decrypt(encrypted);
+  }
+
+  getRawDb(): DatabaseSync {
+    return this.db;
   }
 }

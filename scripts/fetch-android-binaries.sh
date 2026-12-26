@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Bundles the shared Vortex server + built web UI into Android assets/bot-runtime.
+# Bundles the shared WA AGENT server + built web UI into Android assets/bot-runtime.
 # Optional ARM64 native FFmpeg/FFprobe binaries can be staged via pinned env vars:
 #   FFMPEG_ARM64_URL + FFMPEG_ARM64_SHA256
 #   FFPROBE_ARM64_URL + FFPROBE_ARM64_SHA256
@@ -33,7 +33,10 @@ npx esbuild "${ROOT_DIR}/server.ts" \
   --external:express \
   --external:dotenv \
   --external:@google/genai \
-  --external:zod
+  --external:zod \
+  --external:pdf-lib \
+  --external:docx
+# NOTE: Production APK packaging must also copy runtime node_modules/ for --external packages above.
 
 echo "[stage] Copying built web UI into bot-runtime/dist/..."
 rm -rf "${RUNTIME_DIR}/dist"

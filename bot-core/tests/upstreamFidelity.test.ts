@@ -347,7 +347,7 @@ describe('Upstream Fidelity Reconstruction Suite (Unit + Boundary Integration)',
     const igAttempts = buildYtDlpAttempts(['https://www.instagram.com/reel/abc/'], null);
     assert.ok(igAttempts.some((a) => a.label === 'instagram:mobile-ua'));
 
-    assert.equal(isRetryableYtDlpError({ stderr: "Sign in to confirm you're not a bot" }), true);
+    assert.equal(isRetryableYtDlpError({ stderr: "Sign in to confirm you're not a bot" }), false);
     assert.equal(isRetryableYtDlpError({ stderr: 'Video unavailable' }), false);
     assert.equal(isRetryableYtDlpError({ stderr: 'File is larger than max-filesize' }), false);
 

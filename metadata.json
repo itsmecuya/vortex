@@ -1,6 +1,6 @@
 {
   "name": "WA AGENT",
-  "description": "WA AGENT (wa.agent.cuya v1.0.0) — Multi-account WhatsApp automation, View Once retrieval, Automation Studio, AFK & Business Hours, and Personal Vault with a Light Liquid Glass × Material You dashboard inspired by CUYARA-Core.",
+  "description": "WA AGENT (wa.agent.cuya v1.0.0) — Multi-account WhatsApp automation, View Once retrieval, Automation Studio, AI Studio, AFK & Business Hours, and Personal Vault with a Light Liquid Glass × Material You dashboard.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

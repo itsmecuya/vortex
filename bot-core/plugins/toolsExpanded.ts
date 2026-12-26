@@ -2,16 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import type { VortexPlugin } from '../types.ts';
 import type { VortexDatabase } from '../database.ts';
 import { normalizeDigits } from '../commandParser.ts';
 import { validateExternalHttpUrl } from '../security.ts';
 import { withDecryptedCookiesFile } from './cookiesHelper.ts';
-import { buildYtDlpBaseArgs, classifyYtDlpError } from './ytdlpHelper.ts';
-
-const execFileAsync = promisify(execFile);
+import { classifyYtDlpError } from './ytdlpHelper.ts';
+import { runYtDlpWithFallback } from '../musicEngine.ts';
 
 async function fetchJsonSafe<T>(url: string, timeoutMs = 10_000): Promise<T> {
   const res = await fetch(url, {
@@ -213,10 +210,20 @@ export function createToolsExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
         category: 'AI',
         permission: 'owner',
         handler: async (ctx) => {
+          const readList = (key: string): string[] => {
+            try {
+              const parsed = JSON.parse(db.getKv(key) || '[]');
+              return Array.isArray(parsed) ? parsed.map((x) => String(x).trim()).filter(Boolean) : [];
+            } catch {
+              return [];
+            }
+          };
           const target = ctx.rawArgs.trim() || ctx.quoted?.senderJid || ctx.chatId;
-          const list = new Set<string>(JSON.parse(db.getKv(`ai_allow:${ctx.accountId}`) || '[]') as string[]);
+          const list = new Set<string>(readList(`ai_allow:${ctx.accountId}`));
+          const deny = readList(`ai_deny:${ctx.accountId}`).filter((x) => x !== target);
           list.add(target);
           db.setKv(`ai_allow:${ctx.accountId}`, JSON.stringify(Array.from(list)));
+          db.setKv(`ai_deny:${ctx.accountId}`, JSON.stringify(deny));
           await ctx.reply(`Allowed ${target} for AI commands.`);
         },
       },
@@ -227,10 +234,20 @@ export function createToolsExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
         category: 'AI',
         permission: 'owner',
         handler: async (ctx) => {
+          const readList = (key: string): string[] => {
+            try {
+              const parsed = JSON.parse(db.getKv(key) || '[]');
+              return Array.isArray(parsed) ? parsed.map((x) => String(x).trim()).filter(Boolean) : [];
+            } catch {
+              return [];
+            }
+          };
           const target = ctx.rawArgs.trim() || ctx.quoted?.senderJid || ctx.chatId;
-          const deny = new Set<string>(JSON.parse(db.getKv(`ai_deny:${ctx.accountId}`) || '[]') as string[]);
+          const deny = new Set<string>(readList(`ai_deny:${ctx.accountId}`));
+          const allow = readList(`ai_allow:${ctx.accountId}`).filter((x) => x !== target);
           deny.add(target);
           db.setKv(`ai_deny:${ctx.accountId}`, JSON.stringify(Array.from(deny)));
+          db.setKv(`ai_allow:${ctx.accountId}`, JSON.stringify(allow));
           await ctx.reply(`Denied ${target} from AI commands.`);
         },
       },
@@ -241,7 +258,14 @@ export function createToolsExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
         permission: 'owner',
         handler: async (ctx) => {
           const target = ctx.rawArgs.trim() || ctx.quoted?.senderJid || ctx.chatId;
-          const list = (JSON.parse(db.getKv(`ai_allow:${ctx.accountId}`) || '[]') as string[]).filter((x) => x !== target);
+          let existing: string[] = [];
+          try {
+            const parsed = JSON.parse(db.getKv(`ai_allow:${ctx.accountId}`) || '[]');
+            existing = Array.isArray(parsed) ? parsed.map((x) => String(x).trim()).filter(Boolean) : [];
+          } catch {
+            existing = [];
+          }
+          const list = existing.filter((x) => x !== target);
           db.setKv(`ai_allow:${ctx.accountId}`, JSON.stringify(list));
           await ctx.reply(`Revoked AI allowlist entry for ${target}.`);
         },
@@ -252,8 +276,16 @@ export function createToolsExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
         category: 'AI',
         permission: 'owner',
         handler: async (ctx) => {
-          const allow = JSON.parse(db.getKv(`ai_allow:${ctx.accountId}`) || '[]') as string[];
-          const deny = JSON.parse(db.getKv(`ai_deny:${ctx.accountId}`) || '[]') as string[];
+          const safeRead = (key: string): string[] => {
+            try {
+              const parsed = JSON.parse(db.getKv(key) || '[]');
+              return Array.isArray(parsed) ? parsed.map((x) => String(x).trim()).filter(Boolean) : [];
+            } catch {
+              return [];
+            }
+          };
+          const allow = safeRead(`ai_allow:${ctx.accountId}`);
+          const deny = safeRead(`ai_deny:${ctx.accountId}`);
           await ctx.reply(
             `AI group mode: ${ctx.config.aiGroupMode}\nAllowed (${allow.length}): ${allow.join(', ') || 'none'}\nDenied (${deny.length}): ${deny.join(', ') || 'none'}`
           );
@@ -621,10 +653,9 @@ export function createToolsExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
           try {
             try {
               await withDecryptedCookiesFile(db, ctx.accountId, async (cookiesPath) => {
-                await execFileAsync(
-                  ctx.capabilities.ytDlp!,
+                await runYtDlpWithFallback(
+                  ctx.capabilities,
                   [
-                    ...buildYtDlpBaseArgs(ctx.capabilities, cookiesPath),
                     '-x',
                     '--audio-format',
                     'mp3',
@@ -633,7 +664,8 @@ export function createToolsExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
                     path.join(outDir, 'track.%(ext)s'),
                     `ytsearch1:${query}`,
                   ],
-                  { timeout: 180_000 }
+                  cookiesPath,
+                  { rungTimeoutMs: 180_000 }
                 );
               });
             } catch (err) {
@@ -641,7 +673,7 @@ export function createToolsExpandedPlugins(db: VortexDatabase): VortexPlugin[] {
               await ctx.reply(`[${classified.category}] ${classified.userMessage}`);
               return;
             }
-            const file = fs.readdirSync(outDir)[0];
+            const file = fs.readdirSync(outDir).find((f) => !f.endsWith('.part') && !f.endsWith('.ytdl'));
             if (!file) throw new Error('No audio file generated.');
             await ctx.sendMedia({
               kind: 'audio',

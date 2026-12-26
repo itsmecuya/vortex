@@ -33,10 +33,20 @@ import {
 } from './bot-core/index.ts';
 import { ANDROID_BUNDLE_META } from './src/core/androidBundle.ts';
 import {
+  evaluateNotificationReadiness,
   resolveAutoForwardDestinations,
+  resolveOwnerDestination,
   resolveViewOnceDestination,
   shouldAutoForwardMessage,
 } from './bot-core/automationEngine.ts';
+import { AI_PROVIDER_CAPABILITY_MATRIX } from './bot-core/aiCatalog.ts';
+import { AiMediaStore } from './bot-core/aiMediaStore.ts';
+import { AiMultimodalService } from './bot-core/aiMultimodal.ts';
+import { generateDocument, type DocumentFormat } from './bot-core/documentGenerator.ts';
+import { AiCredentialManager } from './bot-core/aiCredentialManager.ts';
+import { MultiAgentOrchestrator } from './bot-core/multiAgentOrchestrator.ts';
+import { TokenOptimizer } from './bot-core/tokenOptimizer.ts';
+import { McpEcosystemService } from './bot-core/mcpEcosystem.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -53,6 +63,8 @@ const accountConfigPatchSchema = z
     botName: z.string().trim().min(1).max(40).optional(),
     ownerName: z.string().trim().min(1).max(40).optional(),
     ownerNumber: z.string().max(24).optional(),
+    ownerDestinationMode: z.enum(['OWNER_DM', 'SELF_CHAT', 'CUSTOM_JID']).optional(),
+    ownerCustomJid: z.string().max(100).optional(),
     prefix: z.string().trim().min(1).max(4).optional(),
     mode: z.enum(['private', 'public']).optional(),
     aiName: z.string().trim().min(1).max(32).optional(),
@@ -602,7 +614,7 @@ export async function createApp(options?: {
           config: {
             botName: 'WA AGENT',
             ownerName: 'Preview Owner',
-            ownerNumber: '628000000000',
+            ownerNumber: '',
             mode: 'public',
             reactionCommands: false,
             antiCallEnabled: false,
@@ -830,7 +842,7 @@ export async function createApp(options?: {
         }
         return liveConfig;
       },
-      getOwnerJid: () => resolveViewOnceDestination({ ...liveConfig, viewOnceDestinationMode: 'OWNER_DM' }, null).jid,
+      getOwnerJid: () => resolveOwnerDestination(liveConfig, null).jid,
       resolveViewOnceDestination: () => resolveViewOnceDestination(liveConfig, null),
       getUptimeSeconds: () => Math.floor(process.uptime()),
       getPluginSummaries: () =>
@@ -1196,6 +1208,25 @@ export async function createApp(options?: {
     }
   });
 
+  api.get('/accounts/:id/plugins/manifests', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const account = manager.db.getAccount(accountId);
+      if (!account) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const caps = {
+        ...manager.getCapabilities(),
+        geminiAvailable: Boolean(account.hasCustomGeminiKey || process.env.GEMINI_API_KEY?.trim()),
+      };
+      const manifests = manager.plugins.getPluginManifests(account.pluginStates, caps);
+      res.json({ apiVersion: '1.0.0', manifests });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
   api.put('/accounts/:id/plugins/:pluginId', (req: Request, res: Response) => {
     try {
       const accountId = sanitizeAccountId(String(req.params.id));
@@ -1366,6 +1397,208 @@ export async function createApp(options?: {
         downloadStates: rt?.listViewOnceStates() ?? [],
         deliveryStates: rt?.listViewOnceDeliveryStates() ?? [],
       });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  // --- Shared Owner Destination Resolver & Delivery Readiness ---
+
+  api.get('/accounts/:id/owner-destination', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const account = manager.db.getAccount(accountId);
+      if (!account) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const rt = manager.getRuntime(accountId);
+      const snap = rt?.getSnapshot();
+      const connectedJid = snap?.connectedJid ?? null;
+      const connected = snap?.state === 'CONNECTED' && Boolean(connectedJid);
+      const readiness = rt
+        ? rt.getNotificationReadiness(account)
+        : evaluateNotificationReadiness(account.config, connectedJid);
+      res.json({
+        accountId,
+        connected,
+        connectedJid: connectedJid ? connectedJid.split(':')[0] + (connectedJid.includes('@') ? '@' + connectedJid.split('@')[1] : '') : null,
+        config: {
+          ownerNumber: account.config.ownerNumber,
+          ownerDestinationMode: account.config.ownerDestinationMode ?? account.config.viewOnceDestinationMode ?? 'OWNER_DM',
+          ownerCustomJid: account.config.ownerCustomJid ?? account.config.viewOnceCustomJid ?? '',
+          viewOnceDestinationMode: account.config.viewOnceDestinationMode,
+          viewOnceCustomJid: account.config.viewOnceCustomJid,
+        },
+        readiness,
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/owner-destination/validate', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const account = manager.db.getAccount(accountId);
+      if (!account) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const body = z
+        .object({
+          mode: z.enum(['OWNER_DM', 'SELF_CHAT', 'CUSTOM_JID']).optional(),
+          ownerNumber: z.string().max(32).optional(),
+          customJid: z.string().max(120).optional(),
+        })
+        .parse(req.body ?? {});
+      const rt = manager.getRuntime(accountId);
+      const connectedJid = rt?.getSnapshot().connectedJid ?? null;
+      const candidate = {
+        ...account.config,
+        ownerDestinationMode: body.mode ?? account.config.ownerDestinationMode ?? account.config.viewOnceDestinationMode ?? 'OWNER_DM',
+        ownerNumber: body.ownerNumber !== undefined ? body.ownerNumber.trim() : account.config.ownerNumber,
+        ownerCustomJid: body.customJid !== undefined ? body.customJid.trim() : (account.config.ownerCustomJid ?? account.config.viewOnceCustomJid ?? ''),
+        viewOnceDestinationMode: body.mode ?? account.config.viewOnceDestinationMode,
+        viewOnceCustomJid: body.customJid !== undefined ? body.customJid.trim() : account.config.viewOnceCustomJid,
+      };
+      const resolution = resolveOwnerDestination(candidate, connectedJid);
+      const readiness = evaluateNotificationReadiness(candidate, connectedJid);
+      res.json({
+        accountId,
+        dryRun: true,
+        resolution,
+        readiness,
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.put('/accounts/:id/owner-destination', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const account = manager.db.getAccount(accountId);
+      if (!account) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const body = z
+        .object({
+          mode: z.enum(['OWNER_DM', 'SELF_CHAT', 'CUSTOM_JID']),
+          ownerNumber: z.string().max(32).optional(),
+          customJid: z.string().max(120).optional(),
+          syncViewOnce: z.boolean().optional(),
+        })
+        .parse(req.body ?? {});
+      const rt = manager.getRuntime(accountId);
+      const connectedJid = rt?.getSnapshot().connectedJid ?? null;
+      const rawOwner = body.ownerNumber !== undefined ? body.ownerNumber.trim() : account.config.ownerNumber;
+      const normalizedOwner = rawOwner ? canonicalizePhoneDigits(rawOwner) || rawOwner : '';
+      const rawCustom = body.customJid !== undefined ? body.customJid.trim() : (account.config.ownerCustomJid ?? account.config.viewOnceCustomJid ?? '');
+      const syncVo = body.syncViewOnce !== false;
+
+      const candidate = {
+        ...account.config,
+        ownerNumber: normalizedOwner,
+        ownerDestinationMode: body.mode,
+        ownerCustomJid: rawCustom,
+        ...(syncVo ? { viewOnceDestinationMode: body.mode, viewOnceCustomJid: rawCustom } : {}),
+      };
+      const resolution = resolveOwnerDestination(candidate, connectedJid);
+      if (body.mode === 'OWNER_DM' && resolution.status === 'BLOCKED_CONFIG') {
+        res.status(400).json({ error: resolution.error, resolution });
+        return;
+      }
+      if (body.mode === 'CUSTOM_JID' && resolution.status === 'BLOCKED_CONFIG') {
+        res.status(400).json({ error: resolution.error, resolution });
+        return;
+      }
+
+      const updated = manager.updateAccount(accountId, {
+        config: {
+          ownerNumber: normalizedOwner,
+          ownerDestinationMode: body.mode,
+          ownerCustomJid: rawCustom,
+          ...(syncVo ? { viewOnceDestinationMode: body.mode, viewOnceCustomJid: rawCustom } : {}),
+        },
+      });
+      const readiness = evaluateNotificationReadiness(updated!.config, connectedJid);
+      res.json({
+        account: updated,
+        resolution: readiness.ownerDestination,
+        readiness,
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.delete('/accounts/:id/owner-destination', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const account = manager.db.getAccount(accountId);
+      if (!account) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const updated = manager.updateAccount(accountId, {
+        config: {
+          ownerNumber: '',
+          ownerDestinationMode: 'OWNER_DM',
+          ownerCustomJid: '',
+          viewOnceDestinationMode: 'OWNER_DM',
+          viewOnceCustomJid: '',
+        },
+      });
+      const rt = manager.getRuntime(accountId);
+      const connectedJid = rt?.getSnapshot().connectedJid ?? null;
+      const readiness = evaluateNotificationReadiness(updated!.config, connectedJid);
+      res.json({
+        ok: true,
+        account: updated,
+        readiness,
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/owner-destination/test', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const account = manager.db.getAccount(accountId);
+      if (!account) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const body = z
+        .object({
+          confirmSend: z.boolean().optional(),
+        })
+        .parse(req.body ?? {});
+      const rt = manager.getRuntime(accountId);
+      if (!rt) {
+        const destination = resolveOwnerDestination(account.config, null);
+        res.json({
+          sent: false,
+          dryRun: true,
+          requiresConfirmation: destination.status === 'READY',
+          ackConfirmed: false,
+          waMessageId: null,
+          destination,
+          connected: false,
+          error:
+            destination.status !== 'READY'
+              ? destination.error
+              : body.confirmSend
+                ? 'Akun WhatsApp belum terhubung. Pengiriman test dibatalkan.'
+                : null,
+        });
+        return;
+      }
+      const result = await rt.testOwnerDestination({ confirmSend: Boolean(body.confirmSend) });
+      res.json(result);
     } catch (err) {
       res.status(400).json({ error: sanitizeErrorMessage(err) });
     }
@@ -2027,7 +2260,576 @@ export async function createApp(options?: {
     }
   });
 
+  const aiMediaStore = new AiMediaStore(DATA_DIR);
+  const aiMultimodal = new AiMultimodalService(manager.ai, { mediaStore: aiMediaStore });
   const aiSpecialized = new AiSpecializedService(manager.ai);
+
+  // --- Multimodal Capability Matrix, Image Gen/Edit, Document Studio & Isolated AI Media Library ---
+
+  api.get('/accounts/:id/ai/capability-matrix', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      res.json({
+        accountId,
+        matrix: AI_PROVIDER_CAPABILITY_MATRIX,
+        note: 'Capabilities marked MOCK_TESTED_ONLY or IMPLEMENTED_NOT_LIVE_TESTED have not been verified against live external API keys.',
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/ai/images/generate', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const parsed = z
+        .object({
+          prompt: z.string().trim().min(1).max(2000),
+          aspectRatio: z.enum(['1:1', '16:9', '9:16', '4:3', '3:4']).optional(),
+          size: z.enum(['1K', '2K']).optional(),
+          providerId: z.string().trim().min(1).max(80).optional(),
+          modelId: z.string().trim().min(1).max(160).optional(),
+          consentGranted: z.boolean().optional(),
+          allowPaidOverride: z.boolean().optional(),
+          saveToLibrary: z.boolean().optional(),
+        })
+        .strict()
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid image generation payload.' });
+        return;
+      }
+      const result = await aiMultimodal.generateImage({ accountId, ...parsed.data });
+      if (!result.ok) {
+        const status =
+          result.code === 'PAID_BLOCKED' || result.code === 'AI_DISABLED' || result.code === 'CONSENT_REQUIRED'
+            ? 403
+            : result.code === 'CAPABILITY_MISMATCH' || result.code === 'PROVIDER_UNSUPPORTED'
+              ? 422
+              : result.code === 'INVALID_INPUT'
+                ? 400
+                : 502;
+        res.status(status).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/ai/images/edit', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const parsed = z
+        .object({
+          prompt: z.string().trim().min(1).max(2000),
+          sourceImageBase64: z.string().min(8).max(12 * 1024 * 1024),
+          sourceMimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']),
+          aspectRatio: z.enum(['1:1', '16:9', '9:16', '4:3', '3:4']).optional(),
+          size: z.enum(['1K', '2K']).optional(),
+          providerId: z.string().trim().min(1).max(80).optional(),
+          modelId: z.string().trim().min(1).max(160).optional(),
+          consentGranted: z.boolean().optional(),
+          allowPaidOverride: z.boolean().optional(),
+          saveToLibrary: z.boolean().optional(),
+        })
+        .strict()
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid image edit payload.' });
+        return;
+      }
+      const result = await aiMultimodal.editImage({ accountId, ...parsed.data });
+      if (!result.ok) {
+        const status =
+          result.code === 'PAID_BLOCKED' || result.code === 'AI_DISABLED' || result.code === 'CONSENT_REQUIRED'
+            ? 403
+            : result.code === 'CAPABILITY_MISMATCH' || result.code === 'PROVIDER_UNSUPPORTED'
+              ? 422
+              : result.code === 'INVALID_INPUT' || result.code === 'UNSUPPORTED_MIME' || result.code === 'PAYLOAD_TOO_LARGE'
+                ? 400
+                : 502;
+        res.status(status).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/ai/documents/generate', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const parsed = z
+        .object({
+          format: z.enum(['pdf', 'docx', 'xlsx', 'pptx', 'csv', 'md', 'txt']),
+          title: z.string().trim().min(1).max(140),
+          subtitle: z.string().max(240).optional(),
+          author: z.string().max(100).optional(),
+          body: z.string().max(100_000).optional(),
+          sections: z
+            .array(
+              z.object({
+                heading: z.string().max(200),
+                paragraphs: z.array(z.string().max(10_000)).max(30),
+                bullets: z.array(z.string().max(1000)).max(40).optional(),
+              })
+            )
+            .max(30)
+            .optional(),
+          table: z
+            .object({
+              sheetName: z.string().max(40).optional(),
+              headers: z.array(z.string().max(120)).min(1).max(30),
+              rows: z.array(z.array(z.union([z.string().max(2000), z.number(), z.boolean(), z.null()]))).max(500),
+            })
+            .optional(),
+          slides: z
+            .array(
+              z.object({
+                title: z.string().max(160),
+                bullets: z.array(z.string().max(600)).max(12),
+              })
+            )
+            .max(25)
+            .optional(),
+          saveToLibrary: z.boolean().optional(),
+        })
+        .strict()
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid document generation payload.' });
+        return;
+      }
+
+      const generated = await generateDocument({
+        ...parsed.data,
+        format: parsed.data.format as DocumentFormat,
+      });
+
+      const mediaItem =
+        parsed.data.saveToLibrary !== false
+          ? aiMediaStore.saveItem({
+              accountId,
+              buffer: generated.buffer,
+              mimeType: generated.mimeType,
+              fileName: generated.fileName,
+              source: 'ai_doc_gen',
+              providerId: 'local_pure_js',
+              model: `document-generator/${generated.format}`,
+              promptSummary: parsed.data.title,
+            })
+          : null;
+
+      res.json({
+        ok: true,
+        format: generated.format,
+        fileName: generated.fileName,
+        mimeType: generated.mimeType,
+        sizeBytes: generated.sizeBytes,
+        validated: generated.validated,
+        validationDetail: generated.validationDetail,
+        mediaItem,
+        draftOnly: true,
+        requiresExplicitSendApproval: true,
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/ai-media', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const kindRaw = String(req.query.kind ?? 'all').toLowerCase();
+      const kind = (['all', 'image', 'audio', 'video', 'document'].includes(kindRaw) ? kindRaw : 'all') as
+        | 'all'
+        | 'image'
+        | 'audio'
+        | 'video'
+        | 'document';
+      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+      const limit = Number(req.query.limit ?? 30);
+      const offset = Number(req.query.offset ?? 0);
+      res.json(aiMediaStore.listItems(accountId, { kind, search, limit, offset }));
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/ai-media/:itemId', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const itemId = String(req.params.itemId);
+      const loaded = aiMediaStore.readItemBytes(accountId, itemId);
+      if (!loaded) {
+        res.status(404).json({ error: 'AI media item not found.' });
+        return;
+      }
+      const isDownload = req.query.download === '1';
+      res.setHeader('Content-Type', loaded.item.mimeType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader(
+        'Content-Disposition',
+        `${isDownload ? 'attachment' : 'inline'}; filename="${loaded.item.fileName.replace(/["\\\r\n]/g, '_')}"`
+      );
+      res.send(loaded.buffer);
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.patch('/accounts/:id/ai-media/:itemId', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const itemId = String(req.params.itemId);
+      const parsed = z.object({ fileName: z.string().trim().min(1).max(120) }).strict().safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid file name.' });
+        return;
+      }
+      const updated = aiMediaStore.renameItem(accountId, itemId, parsed.data.fileName);
+      if (!updated) {
+        res.status(404).json({ error: 'AI media item not found.' });
+        return;
+      }
+      res.json({ item: updated });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.delete('/accounts/:id/ai-media/:itemId', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const itemId = String(req.params.itemId);
+      const deleted = aiMediaStore.deleteItem(accountId, itemId);
+      if (!deleted) {
+        res.status(404).json({ error: 'AI media item not found.' });
+        return;
+      }
+      res.json({ deleted: true, itemId });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  // --- Phase 5–9: Multi API Keys, Multi-Agent, Token Optimizer & MCP Ecosystem ---
+  const credentialManager = new AiCredentialManager(manager.db);
+  const tokenOptimizer = new TokenOptimizer(manager.db);
+  const multiAgent = new MultiAgentOrchestrator(manager.db, manager.ai, tokenOptimizer);
+  const mcpService = new McpEcosystemService(manager.db);
+
+  // Multi API Key Credential Manager (unlimited entries per provider, AES-256-GCM)
+  api.get('/accounts/:id/ai/credentials', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const providerId = typeof req.query.providerId === 'string' ? req.query.providerId : undefined;
+      res.json({ credentials: credentialManager.listCredentials(accountId, providerId) });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/ai/credentials', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const schema = z.object({
+        providerId: z.string().trim().min(2).max(48),
+        label: z.string().trim().min(1).max(80),
+        secret: z.string().trim().min(6).max(512),
+        priority: z.number().int().min(1).max(999).optional(),
+        enabled: z.boolean().optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid credential payload.' });
+        return;
+      }
+      const credential = credentialManager.addCredential({ accountId, ...parsed.data });
+      res.status(201).json({ credential });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.patch('/accounts/:id/ai/credentials/:credId', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const schema = z.object({
+        label: z.string().trim().min(1).max(80).optional(),
+        secret: z.string().trim().min(6).max(512).optional(),
+        enabled: z.boolean().optional(),
+        priority: z.number().int().min(1).max(999).optional(),
+        clearCooldown: z.boolean().optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid patch payload.' });
+        return;
+      }
+      const updated = credentialManager.updateCredential(accountId, String(req.params.credId), parsed.data);
+      if (!updated) {
+        res.status(404).json({ error: 'Credential not found.' });
+        return;
+      }
+      res.json({ credential: updated });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.delete('/accounts/:id/ai/credentials/:credId', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const deleted = credentialManager.deleteCredential(accountId, String(req.params.credId));
+      if (!deleted) {
+        res.status(404).json({ error: 'Credential not found.' });
+        return;
+      }
+      res.json({ deleted: true });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  // Multi-Agent Builder & Orchestrator
+  api.get('/accounts/:id/ai/agents', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      res.json({ agents: multiAgent.ensureDefaultAgents(accountId) });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/ai/agents', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const schema = z.object({
+        id: z.string().trim().max(80).optional(),
+        name: z.string().trim().min(1).max(80),
+        role: z.enum(['orchestrator', 'research', 'analyst', 'strategist', 'specialist', 'reviewer', 'synthesis']),
+        description: z.string().max(260).optional(),
+        providerId: z.string().max(48).nullable().optional(),
+        modelId: z.string().max(128).nullable().optional(),
+        capabilities: z.array(z.string().max(40)).max(16).optional(),
+        permissions: z.array(z.string().max(40)).max(12).optional(),
+        contextBudget: z.number().int().min(200).max(8000).optional(),
+        tokenBudget: z.number().int().min(100).max(4000).optional(),
+        timeoutMs: z.number().int().min(2000).max(60000).optional(),
+        enabled: z.boolean().optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid agent payload.' });
+        return;
+      }
+      const agent = multiAgent.saveAgent(accountId, parsed.data);
+      res.json({ agent });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.delete('/accounts/:id/ai/agents/:agentId', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const deleted = multiAgent.deleteAgent(accountId, String(req.params.agentId));
+      res.json({ deleted });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/ai/orchestrate', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const schema = z.object({
+        prompt: z.string().trim().min(1).max(4000),
+        mode: z.enum(['SIMPLE', 'SMART', 'EXPERT', 'CONSENSUS']).optional(),
+        consentGranted: z.boolean().optional(),
+        useCache: z.boolean().optional(),
+        maxTaskTokens: z.number().int().min(150).max(6000).optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid orchestration request.' });
+        return;
+      }
+      const result = await multiAgent.execute({ accountId, ...parsed.data });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/ai/orchestrate/runs', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      res.json({ runs: multiAgent.listRuns(accountId, 30) });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  // Token Optimizer
+  api.get('/accounts/:id/ai/optimizer/analytics', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      res.json(tokenOptimizer.getAnalytics(accountId));
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/ai/optimizer/cache/clear', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const cleared = tokenOptimizer.clearCache(accountId);
+      res.json({ cleared });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  // MCP Manager, Client & Tool Registry
+  api.get('/accounts/:id/mcp/connectors', (_req: Request, res: Response) => {
+    res.json({ connectors: mcpService.getPreparedConnectors() });
+  });
+
+  api.get('/accounts/:id/mcp/servers', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      res.json({ servers: mcpService.listServers(accountId) });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/mcp/servers', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const schema = z.object({
+        name: z.string().trim().min(1).max(80),
+        transport: z.enum(['streamable_http', 'stdio']),
+        endpointOrCmd: z.string().trim().min(1).max(300),
+        args: z.array(z.string().max(120)).max(12).optional(),
+        authToken: z.string().max(512).optional(),
+        riskLevel: z.enum(['low', 'medium', 'high']).optional(),
+        timeoutMs: z.number().int().min(2000).max(45000).optional(),
+        allowedTools: z.array(z.string().max(80)).max(50).optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid MCP server payload.' });
+        return;
+      }
+      const server = mcpService.addServer(accountId, parsed.data);
+      res.status(201).json({ server });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/mcp/servers/:srvId/approve', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const schema = z.object({ approved: z.boolean(), note: z.string().max(200).optional() });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid approval payload.' });
+        return;
+      }
+      const server = mcpService.approveServer(accountId, String(req.params.srvId), parsed.data.approved, parsed.data.note);
+      if (!server) {
+        res.status(404).json({ error: 'MCP server not found.' });
+        return;
+      }
+      res.json({ server });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/mcp/servers/:srvId/enabled', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const enabled = Boolean(req.body?.enabled);
+      const server = mcpService.setServerEnabled(accountId, String(req.params.srvId), enabled);
+      if (!server) {
+        res.status(404).json({ error: 'MCP server not found.' });
+        return;
+      }
+      res.json({ server });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/mcp/servers/:srvId/connect', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const out = await mcpService.connectAndDiscover(accountId, String(req.params.srvId));
+      res.json(out);
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.delete('/accounts/:id/mcp/servers/:srvId', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const deleted = mcpService.deleteServer(accountId, String(req.params.srvId));
+      res.json({ deleted });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/mcp/tools', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      res.json({ tools: mcpService.listDiscoveredTools(accountId) });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/mcp/logs', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      res.json({ logs: mcpService.listExecutionLogs(accountId, 30) });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
 
   api.post('/accounts/:id/ai/specialized/:capability', async (req: Request, res: Response) => {
     try {
@@ -2205,6 +3007,10 @@ export async function createApp(options?: {
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid permission request payload.' });
+        return;
+      }
+      if (parsed.data.expiresAt !== null && parsed.data.expiresAt !== undefined && parsed.data.expiresAt <= Date.now()) {
+        res.status(400).json({ error: 'expiresAt must be a future timestamp.' });
         return;
       }
       const created = manager.db.createAiPermissionRequest({

@@ -95,12 +95,269 @@ export function normalizeBareJid(jid: string | null | undefined): string | null 
   return `${digits}@s.whatsapp.net`;
 }
 
+export type OwnerDestinationReasonCode =
+  | 'OK'
+  | 'MISSING_OWNER_NUMBER'
+  | 'PLACEHOLDER_OWNER_NUMBER'
+  | 'INVALID_OWNER_NUMBER'
+  | 'SELF_CHAT_NOT_CONNECTED'
+  | 'INVALID_CUSTOM_JID'
+  | 'CUSTOM_JID_PLACEHOLDER';
+
+export interface OwnerDestinationResolution {
+  jid: string | null;
+  mode: ViewOnceDestinationMode;
+  status: 'READY' | 'BLOCKED_CONFIG';
+  reasonCode: OwnerDestinationReasonCode;
+  error: string | null;
+  normalizedPhone: string | null;
+  warnings: string[];
+}
+
+export interface NotificationReadinessSummary {
+  ownerDestination: OwnerDestinationResolution;
+  modes: {
+    OWNER_DM: OwnerDestinationResolution;
+    SELF_CHAT: OwnerDestinationResolution;
+    CUSTOM_JID: OwnerDestinationResolution;
+  };
+  antiDelete: {
+    enabled: boolean;
+    mode: AccountConfig['antiDeleteMode'];
+    status: 'READY' | 'DISABLED' | 'BLOCKED_CONFIG';
+    destinationJid: string | null;
+    reason: string | null;
+  };
+  antiEdit: {
+    enabled: boolean;
+    status: 'READY' | 'DISABLED' | 'BLOCKED_CONFIG';
+    destinationJid: string | null;
+    reason: string | null;
+  };
+  startupNotification: {
+    enabled: boolean;
+    status: 'READY' | 'DISABLED' | 'BLOCKED_CONFIG';
+    destinationJid: string | null;
+    reason: string | null;
+  };
+  viewOnce: {
+    enabled: boolean;
+    status: 'READY' | 'DISABLED' | 'BLOCKED_CONFIG';
+    destinationJid: string | null;
+    reason: string | null;
+  };
+}
+
+/**
+ * Shared Owner Destination Resolver for all private owner notifications:
+ * Anti-Delete (private), Anti-Edit, Startup Notification, and View Once forwarding.
+ *
+ * Strict invariants:
+ * - Never fabricates an owner number.
+ * - Never assumes connected bot JID === owner JID.
+ * - Never silently falls back from an invalid OWNER_DM / CUSTOM_JID to SELF_CHAT.
+ */
+export function resolveOwnerDestination(
+  config: Pick<
+    AccountConfig,
+    'ownerNumber' | 'ownerDestinationMode' | 'ownerCustomJid' | 'viewOnceDestinationMode' | 'viewOnceCustomJid'
+  >,
+  connectedJid: string | null,
+  overrideMode?: ViewOnceDestinationMode
+): OwnerDestinationResolution {
+  const mode: ViewOnceDestinationMode =
+    overrideMode ?? config.ownerDestinationMode ?? config.viewOnceDestinationMode ?? 'OWNER_DM';
+  const rawCustomJid = (config.ownerCustomJid || config.viewOnceCustomJid || '').trim();
+  const warnings: string[] = [];
+
+  if (mode === 'CUSTOM_JID') {
+    const custom = normalizeBareJid(rawCustomJid);
+    if (!custom || (!custom.endsWith('@s.whatsapp.net') && !custom.endsWith('@g.us'))) {
+      return {
+        jid: null,
+        mode,
+        status: 'BLOCKED_CONFIG',
+        reasonCode: 'INVALID_CUSTOM_JID',
+        error: 'BLOCKED_CONFIG: CUSTOM_JID belum valid. Isi nomor internasional atau JID lengkap (@s.whatsapp.net / @g.us).',
+        normalizedPhone: null,
+        warnings,
+      };
+    }
+    if (custom.endsWith('@s.whatsapp.net')) {
+      const userDigits = custom.split('@')[0];
+      if (isPlaceholderOwnerNumber(userDigits)) {
+        return {
+          jid: null,
+          mode,
+          status: 'BLOCKED_CONFIG',
+          reasonCode: 'CUSTOM_JID_PLACEHOLDER',
+          error: 'BLOCKED_CONFIG: CUSTOM_JID menggunakan nomor placeholder yang diblokir.',
+          normalizedPhone: null,
+          warnings,
+        };
+      }
+      return { jid: custom, mode, status: 'READY', reasonCode: 'OK', error: null, normalizedPhone: userDigits, warnings };
+    }
+    return { jid: custom, mode, status: 'READY', reasonCode: 'OK', error: null, normalizedPhone: null, warnings };
+  }
+
+  if (mode === 'SELF_CHAT') {
+    const selfJid = normalizeBareJid(connectedJid);
+    if (!selfJid || !selfJid.endsWith('@s.whatsapp.net')) {
+      return {
+        jid: null,
+        mode,
+        status: 'BLOCKED_CONFIG',
+        reasonCode: 'SELF_CHAT_NOT_CONNECTED',
+        error: 'BLOCKED_CONFIG: SELF_CHAT belum READY karena JID akun aktif belum teridentifikasi dari sesi WhatsApp.',
+        normalizedPhone: null,
+        warnings,
+      };
+    }
+    const selfDigits = selfJid.split('@')[0];
+    return {
+      jid: selfJid,
+      mode,
+      status: 'READY',
+      reasonCode: 'OK',
+      error: null,
+      normalizedPhone: selfDigits || null,
+      warnings,
+    };
+  }
+
+  // OWNER_DM (default) — must explicitly configure a valid non-placeholder ownerNumber
+  const rawOwner = (config.ownerNumber ?? '').trim();
+  if (!rawOwner) {
+    return {
+      jid: null,
+      mode,
+      status: 'BLOCKED_CONFIG',
+      reasonCode: 'MISSING_OWNER_NUMBER',
+      error: 'BLOCKED_CONFIG: OWNER_DM belum dikonfigurasi dengan nomor Owner valid (placeholder diblokir). Isi nomor Owner di Pengaturan atau pilih SELF_CHAT / CUSTOM_JID.',
+      normalizedPhone: null,
+      warnings,
+    };
+  }
+  const ownerDigits = canonicalizePhoneDigits(rawOwner);
+  if (isPlaceholderOwnerNumber(ownerDigits)) {
+    const isTooShortOrInvalid = ownerDigits.length > 0 && ownerDigits.length < 7;
+    return {
+      jid: null,
+      mode,
+      status: 'BLOCKED_CONFIG',
+      reasonCode: isTooShortOrInvalid ? 'INVALID_OWNER_NUMBER' : 'PLACEHOLDER_OWNER_NUMBER',
+      error: 'BLOCKED_CONFIG: OWNER_DM belum dikonfigurasi dengan nomor Owner valid (placeholder diblokir). Isi nomor Owner di Pengaturan atau pilih SELF_CHAT / CUSTOM_JID.',
+      normalizedPhone: null,
+      warnings,
+    };
+  }
+  if (ownerDigits.length > 16 || /^(\d)\1+$/.test(ownerDigits)) {
+    return {
+      jid: null,
+      mode,
+      status: 'BLOCKED_CONFIG',
+      reasonCode: 'INVALID_OWNER_NUMBER',
+      error: 'BLOCKED_CONFIG: Format nomor Owner tidak valid (harus 7–16 digit internasional, bukan angka berulang).',
+      normalizedPhone: null,
+      warnings,
+    };
+  }
+  const selfJid = normalizeBareJid(connectedJid);
+  if (selfJid && selfJid === `${ownerDigits}@s.whatsapp.net`) {
+    warnings.push('Nomor Owner sama dengan JID akun WhatsApp bot aktif.');
+  }
+  return {
+    jid: `${ownerDigits}@s.whatsapp.net`,
+    mode,
+    status: 'READY',
+    reasonCode: 'OK',
+    error: null,
+    normalizedPhone: ownerDigits,
+    warnings,
+  };
+}
+
+/**
+ * Computes delivery readiness across all private owner notification pipelines.
+ */
+export function evaluateNotificationReadiness(
+  config: Pick<
+    AccountConfig,
+    | 'ownerNumber'
+    | 'ownerDestinationMode'
+    | 'ownerCustomJid'
+    | 'viewOnceDestinationMode'
+    | 'viewOnceCustomJid'
+    | 'antiDeleteMode'
+    | 'antiEditEnabled'
+    | 'startupMessage'
+    | 'autoSaveViewOnce'
+  >,
+  connectedJid: string | null
+): NotificationReadinessSummary {
+  const ownerDestination = resolveOwnerDestination(config, connectedJid);
+  const modes = {
+    OWNER_DM: resolveOwnerDestination(config, connectedJid, 'OWNER_DM'),
+    SELF_CHAT: resolveOwnerDestination(config, connectedJid, 'SELF_CHAT'),
+    CUSTOM_JID: resolveOwnerDestination(config, connectedJid, 'CUSTOM_JID'),
+  };
+  const voDest = resolveOwnerDestination(
+    {
+      ...config,
+      ownerDestinationMode: config.viewOnceDestinationMode ?? config.ownerDestinationMode,
+      ownerCustomJid: config.viewOnceCustomJid || config.ownerCustomJid,
+    },
+    connectedJid
+  );
+
+  const antiDelete =
+    config.antiDeleteMode === 'off'
+      ? { enabled: false, mode: config.antiDeleteMode, status: 'DISABLED' as const, destinationJid: null, reason: null }
+      : config.antiDeleteMode === 'chat'
+        ? { enabled: true, mode: config.antiDeleteMode, status: 'READY' as const, destinationJid: 'source_chat', reason: null }
+        : ownerDestination.status === 'READY'
+          ? { enabled: true, mode: config.antiDeleteMode, status: 'READY' as const, destinationJid: ownerDestination.jid, reason: null }
+          : { enabled: true, mode: config.antiDeleteMode, status: 'BLOCKED_CONFIG' as const, destinationJid: null, reason: ownerDestination.error };
+
+  const antiEdit = !config.antiEditEnabled
+    ? { enabled: false, status: 'DISABLED' as const, destinationJid: null, reason: null }
+    : ownerDestination.status === 'READY'
+      ? { enabled: true, status: 'READY' as const, destinationJid: ownerDestination.jid, reason: null }
+      : { enabled: true, status: 'BLOCKED_CONFIG' as const, destinationJid: null, reason: ownerDestination.error };
+
+  const startupNotification = !config.startupMessage
+    ? { enabled: false, status: 'DISABLED' as const, destinationJid: null, reason: null }
+    : ownerDestination.status === 'READY'
+      ? { enabled: true, status: 'READY' as const, destinationJid: ownerDestination.jid, reason: null }
+      : { enabled: true, status: 'BLOCKED_CONFIG' as const, destinationJid: null, reason: ownerDestination.error };
+
+  const viewOnce = !config.autoSaveViewOnce
+    ? { enabled: false, status: 'DISABLED' as const, destinationJid: null, reason: null }
+    : voDest.status === 'READY'
+      ? { enabled: true, status: 'READY' as const, destinationJid: voDest.jid, reason: null }
+      : { enabled: true, status: 'BLOCKED_CONFIG' as const, destinationJid: null, reason: voDest.error };
+
+  return {
+    ownerDestination,
+    modes,
+    antiDelete,
+    antiEdit,
+    startupNotification,
+    viewOnce,
+  };
+}
+
 /**
  * Resolves the View Once destination JID strictly according to account settings.
+ * Delegates to the shared resolveOwnerDestination resolver.
  * NEVER assumes owner JID === connected bot JID.
  */
 export function resolveViewOnceDestination(
-  config: Pick<AccountConfig, 'ownerNumber' | 'viewOnceDestinationMode' | 'viewOnceCustomJid'>,
+  config: Pick<
+    AccountConfig,
+    'ownerNumber' | 'ownerDestinationMode' | 'ownerCustomJid' | 'viewOnceDestinationMode' | 'viewOnceCustomJid'
+  >,
   connectedJid: string | null
 ): {
   jid: string | null;
@@ -108,45 +365,14 @@ export function resolveViewOnceDestination(
   status: 'READY' | 'BLOCKED_CONFIG';
   error: string | null;
 } {
-  const mode: ViewOnceDestinationMode = config.viewOnceDestinationMode ?? 'OWNER_DM';
-
-  if (mode === 'CUSTOM_JID') {
-    const custom = normalizeBareJid(config.viewOnceCustomJid);
-    if (!custom || (!custom.endsWith('@s.whatsapp.net') && !custom.endsWith('@g.us'))) {
-      return {
-        jid: null,
-        mode,
-        status: 'BLOCKED_CONFIG',
-        error: 'BLOCKED_CONFIG: CUSTOM_JID belum valid. Isi nomor internasional atau JID lengkap (@s.whatsapp.net / @g.us).',
-      };
-    }
-    return { jid: custom, mode, status: 'READY', error: null };
-  }
-
-  if (mode === 'SELF_CHAT') {
-    const selfJid = normalizeBareJid(connectedJid);
-    if (!selfJid) {
-      return {
-        jid: null,
-        mode,
-        status: 'BLOCKED_CONFIG',
-        error: 'BLOCKED_CONFIG: SELF_CHAT belum tersedia karena akun WhatsApp belum terhubung.',
-      };
-    }
-    return { jid: selfJid, mode, status: 'READY', error: null };
-  }
-
-  // OWNER_DM (default) — must explicitly configure a valid non-placeholder ownerNumber
-  const ownerDigits = canonicalizePhoneDigits(config.ownerNumber);
-  if (isPlaceholderOwnerNumber(ownerDigits)) {
-    return {
-      jid: null,
-      mode,
-      status: 'BLOCKED_CONFIG',
-      error: 'BLOCKED_CONFIG: OWNER_DM belum dikonfigurasi dengan nomor Owner valid (placeholder diblokir). Isi nomor Owner di Pengaturan atau pilih SELF_CHAT / CUSTOM_JID.',
-    };
-  }
-  return { jid: `${ownerDigits}@s.whatsapp.net`, mode, status: 'READY', error: null };
+  const effectiveMode = config.viewOnceDestinationMode ?? config.ownerDestinationMode ?? 'OWNER_DM';
+  const res = resolveOwnerDestination(config, connectedJid, effectiveMode);
+  return {
+    jid: res.jid,
+    mode: res.mode,
+    status: res.status,
+    error: res.error,
+  };
 }
 
 /**

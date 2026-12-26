@@ -54,11 +54,13 @@ import { installSoundStickerSupport, sendSoundSticker as sendSoundStickerRelay }
 import {
   evaluateAccessList,
   evaluateAutomationRules,
+  evaluateNotificationReadiness,
   isPlaceholderOwnerNumber,
   isSingleGraphemeTrigger,
   isWithinBusinessHours,
   normalizeBareJid,
   resolveAutoForwardDestinations,
+  resolveOwnerDestination,
   resolveViewOnceDestination,
   shouldAutoForwardMessage,
 } from './automationEngine.ts';
@@ -710,10 +712,32 @@ export class WhatsAppAccountRuntime {
     return Array.from(this.viewOnceDeliveryStates.entries()).map(([id, s]) => ({ id, ...s }));
   }
 
+  getOwnerDestination(account?: AccountRecord) {
+    const resolved = account ?? this.db.getAccount(this.accountId);
+    if (!resolved) {
+      return {
+        jid: null,
+        mode: 'OWNER_DM' as const,
+        status: 'BLOCKED_CONFIG' as const,
+        reasonCode: 'MISSING_OWNER_NUMBER' as const,
+        error: 'Account not found.',
+        normalizedPhone: null,
+        warnings: [],
+      };
+    }
+    return resolveOwnerDestination(resolved.config, this.connectedJid);
+  }
+
+  getNotificationReadiness(account?: AccountRecord) {
+    const resolved = account ?? this.db.getAccount(this.accountId);
+    if (!resolved) return null;
+    return evaluateNotificationReadiness(resolved.config, this.connectedJid);
+  }
+
   getViewOnceDestination(account?: AccountRecord) {
     const resolved = account ?? this.db.getAccount(this.accountId);
     if (!resolved) {
-      return { jid: null, mode: 'OWNER_DM' as const, error: 'Account not found.' };
+      return { jid: null, mode: 'OWNER_DM' as const, status: 'BLOCKED_CONFIG' as const, error: 'Account not found.' };
     }
     return resolveViewOnceDestination(resolved.config, this.connectedJid);
   }
@@ -1573,18 +1597,37 @@ export class WhatsAppAccountRuntime {
         !this.startupNotifiedInSession
       ) {
         this.startupNotifiedInSession = true;
-        const ownerDigits = !isPlaceholderOwnerNumber(account.config.ownerNumber)
-          ? canonicalizePhoneDigits(account.config.ownerNumber)
-          : '';
-        // Safety: Never send startup notifications to placeholder/unverified numbers or fallback self JID
-        if (ownerDigits) {
-          const targetJid = `${ownerDigits}@s.whatsapp.net`;
+        const dest = this.getOwnerDestination(account);
+        // Safety: Never send startup notifications to placeholder/unverified numbers or fallback implicitly
+        if (dest.status !== 'READY' || !dest.jid) {
+          this.logger.warn(
+            'WhatsAppRuntime',
+            `Startup notification skipped (${dest.error ?? 'BLOCKED_CONFIG'}).`,
+            this.accountId
+          );
+        } else {
           const msgText =
             `WA AGENT aktif & terhubung.\n` +
             `Akun: ${account.label}\n` +
             `Mode: ${account.config.mode === 'private' ? 'Private (Owner & Developer)' : 'Public'}\n` +
             `Prefix: ${account.config.prefix}`;
-          await this.sendText(targetJid, msgText, undefined, { isAutomated: true }).catch(() => undefined);
+          const delivery = await this.sendTextWithAck(dest.jid, msgText, undefined, { isAutomated: true }).catch(
+            (err) => {
+              this.logger.warn(
+                'WhatsAppRuntime',
+                `Startup notification failed: ${sanitizeErrorMessage(err)}`,
+                this.accountId
+              );
+              return null;
+            }
+          );
+          if (delivery && !delivery.ackConfirmed) {
+            this.logger.warn(
+              'WhatsAppRuntime',
+              `Startup notification unacknowledged for ${dest.jid} (missing WhatsApp message ID).`,
+              this.accountId
+            );
+          }
         }
       }
 
@@ -2558,13 +2601,7 @@ export class WhatsAppAccountRuntime {
               this.emitSnapshot();
               return updated!.config;
             },
-            getOwnerJid: () => {
-              const dest = resolveViewOnceDestination(
-                { ...account.config, viewOnceDestinationMode: 'OWNER_DM' },
-                this.connectedJid
-              );
-              return dest.jid;
-            },
+            getOwnerJid: () => this.getOwnerDestination(account).jid,
             resolveViewOnceDestination: () => this.getViewOnceDestination(account),
             getUptimeSeconds: () =>
               this.connectedAt ? Math.max(0, Math.floor((Date.now() - this.connectedAt) / 1000)) : 0,
@@ -2812,22 +2849,40 @@ export class WhatsAppAccountRuntime {
             blacklistEnabled: Boolean(account.config.antiDeleteBlacklistEnabled),
           });
           if (allowed.allowed) {
-            const validOwnerDigits = !isPlaceholderOwnerNumber(account.config.ownerNumber)
-              ? canonicalizePhoneDigits(account.config.ownerNumber)
-              : '';
+            const ownerDest = this.getOwnerDestination(account);
             const target =
               account.config.antiDeleteMode === 'chat'
                 ? chatId
-                : validOwnerDigits
-                  ? `${validOwnerDigits}@s.whatsapp.net`
+                : ownerDest.status === 'READY'
+                  ? ownerDest.jid
                   : null;
-            if (target) {
-              await this.sendText(
+            if (!target) {
+              this.logger.warn(
+                'WhatsAppRuntime',
+                `Anti-Delete notification skipped (${ownerDest.error ?? 'BLOCKED_CONFIG'}).`,
+                this.accountId
+              );
+            } else {
+              const delivery = await this.sendTextWithAck(
                 target,
                 `Anti-Delete [Recovered Copy] (${deleted.senderName}): ${deleted.text || `[${deleted.kind}]`}`,
                 undefined,
                 { isAutomated: true }
-              ).catch(() => undefined);
+              ).catch((err) => {
+                this.logger.warn(
+                  'WhatsAppRuntime',
+                  `Anti-Delete delivery failed: ${sanitizeErrorMessage(err)}`,
+                  this.accountId
+                );
+                return null;
+              });
+              if (delivery && !delivery.ackConfirmed) {
+                this.logger.warn(
+                  'WhatsAppRuntime',
+                  `Anti-Delete delivery unacknowledged for ${target}.`,
+                  this.accountId
+                );
+              }
             }
           }
         }
@@ -2840,10 +2895,7 @@ export class WhatsAppAccountRuntime {
         const cls = classifyMessage(content);
         if (cls.text) {
           const diff = this.db.recordMessageEdit(this.accountId, chatId, waMessageId, cls.text);
-          const validOwnerDigits = !isPlaceholderOwnerNumber(account.config.ownerNumber)
-            ? canonicalizePhoneDigits(account.config.ownerNumber)
-            : '';
-          if (diff && this.sock && validOwnerDigits && !diff.message.fromMe) {
+          if (diff && this.sock && !diff.message.fromMe) {
             const lists = this.db.getEffectiveAccessLists(this.accountId, 'anti_edit');
             const allowed = evaluateAccessList({
               target: diff.message.senderJid || chatId,
@@ -2853,13 +2905,35 @@ export class WhatsAppAccountRuntime {
               blacklistEnabled: Boolean(account.config.antiEditBlacklistEnabled),
             });
             if (allowed.allowed) {
-              const ownerJid = `${validOwnerDigits}@s.whatsapp.net`;
-              await this.sendText(
-                ownerJid,
-                `Anti-Edit [Version Diff] (${diff.message.senderName})\nBefore: ${diff.before}\nAfter: ${diff.after}`,
-                undefined,
-                { isAutomated: true }
-              ).catch(() => undefined);
+              const ownerDest = this.getOwnerDestination(account);
+              if (ownerDest.status !== 'READY' || !ownerDest.jid) {
+                this.logger.warn(
+                  'WhatsAppRuntime',
+                  `Anti-Edit notification skipped (${ownerDest.error ?? 'BLOCKED_CONFIG'}).`,
+                  this.accountId
+                );
+              } else {
+                const delivery = await this.sendTextWithAck(
+                  ownerDest.jid,
+                  `Anti-Edit [Version Diff] (${diff.message.senderName})\nBefore: ${diff.before}\nAfter: ${diff.after}`,
+                  undefined,
+                  { isAutomated: true }
+                ).catch((err) => {
+                  this.logger.warn(
+                    'WhatsAppRuntime',
+                    `Anti-Edit delivery failed: ${sanitizeErrorMessage(err)}`,
+                    this.accountId
+                  );
+                  return null;
+                });
+                if (delivery && !delivery.ackConfirmed) {
+                  this.logger.warn(
+                    'WhatsAppRuntime',
+                    `Anti-Edit delivery unacknowledged for ${ownerDest.jid}.`,
+                    this.accountId
+                  );
+                }
+              }
             }
           }
         }
@@ -2883,23 +2957,25 @@ export class WhatsAppAccountRuntime {
     }
   }
 
-  async sendText(
+  async sendTextWithAck(
     chatId: string,
     text: string,
     quoted?: WAMessage,
     options?: { isAutomated?: boolean }
-  ): Promise<StoredMessage> {
+  ): Promise<{ message: StoredMessage; ackConfirmed: boolean; waMessageId: string | null }> {
     if (!this.sock || this.state !== 'CONNECTED') {
       throw new Error('WhatsApp account is not connected.');
     }
     const sent = await this.sock.sendMessage(chatId, { text }, quoted ? { quoted } : undefined);
+    const ackId = sent?.key?.id ? String(sent.key.id) : null;
+    const ackConfirmed = Boolean(ackId);
     const now = Date.now();
-    this.messagesSent += 1;
-    const isGroup = chatId.endsWith('@g.us');
-    const waMessageId = sent?.key?.id ?? `local-${crypto.randomBytes(8).toString('hex')}`;
-    if (sent?.key?.id) {
-      this.sentTracker.add(sent.key.id);
+    if (ackConfirmed) {
+      this.messagesSent += 1;
+      this.sentTracker.add(ackId!);
     }
+    const isGroup = chatId.endsWith('@g.us');
+    const waMessageId = ackId ?? `unacked-${crypto.randomBytes(8).toString('hex')}`;
     const upsert = this.db.upsertMessage({
       id: `msg-${crypto.randomBytes(10).toString('hex')}`,
       accountId: this.accountId,
@@ -2919,7 +2995,88 @@ export class WhatsAppAccountRuntime {
     });
     this.events.onMessage?.(upsert.message);
     this.emitSnapshot();
-    return upsert.message;
+    return { message: upsert.message, ackConfirmed, waMessageId: ackId };
+  }
+
+  async sendText(
+    chatId: string,
+    text: string,
+    quoted?: WAMessage,
+    options?: { isAutomated?: boolean }
+  ): Promise<StoredMessage> {
+    const result = await this.sendTextWithAck(chatId, text, quoted, options);
+    return result.message;
+  }
+
+  /**
+   * Validates or sends a test message to the resolved Owner destination.
+   * Dry-run ONLY by default (`confirmSend !== true`) — NEVER sends automatically without explicit approval.
+   */
+  async testOwnerDestination(options?: { confirmSend?: boolean }): Promise<{
+    sent: boolean;
+    dryRun: boolean;
+    requiresConfirmation: boolean;
+    ackConfirmed: boolean;
+    waMessageId: string | null;
+    destination: ReturnType<WhatsAppAccountRuntime['getOwnerDestination']>;
+    connected: boolean;
+    error: string | null;
+  }> {
+    const destination = this.getOwnerDestination();
+    const connected = Boolean(this.sock && this.state === 'CONNECTED');
+    if (destination.status !== 'READY' || !destination.jid) {
+      return {
+        sent: false,
+        dryRun: true,
+        requiresConfirmation: false,
+        ackConfirmed: false,
+        waMessageId: null,
+        destination,
+        connected,
+        error: destination.error,
+      };
+    }
+    if (!options?.confirmSend) {
+      return {
+        sent: false,
+        dryRun: true,
+        requiresConfirmation: true,
+        ackConfirmed: false,
+        waMessageId: null,
+        destination,
+        connected,
+        error: null,
+      };
+    }
+    if (!connected) {
+      return {
+        sent: false,
+        dryRun: false,
+        requiresConfirmation: false,
+        ackConfirmed: false,
+        waMessageId: null,
+        destination,
+        connected,
+        error: 'Akun WhatsApp belum terhubung. Pengiriman test dibatalkan.',
+      };
+    }
+    const account = this.getAccount();
+    const delivery = await this.sendTextWithAck(
+      destination.jid,
+      `[WA AGENT Test Destination]\nMode: ${destination.mode}\nAkun: ${account?.label ?? this.accountId}\nTujuan terkonfirmasi.`,
+      undefined,
+      { isAutomated: true }
+    );
+    return {
+      sent: delivery.ackConfirmed,
+      dryRun: false,
+      requiresConfirmation: false,
+      ackConfirmed: delivery.ackConfirmed,
+      waMessageId: delivery.waMessageId,
+      destination,
+      connected,
+      error: delivery.ackConfirmed ? null : 'Pesan dikirim tanpa acknowledgement (key.id) dari WhatsApp.',
+    };
   }
 
   /**

@@ -1,11 +1,8 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import type { MediaEngine } from './mediaEngine.ts';
-
-const execFileAsync = promisify(execFile);
+import { resolveYtDlpInvocation, runMediaCommand } from './mediaExecEngine.ts';
 
 export type DependencyStatus = 'ok' | 'missing' | 'optional_missing' | 'error';
 
@@ -55,10 +52,10 @@ export interface DependencyHealthReport {
 
 async function probeBinaryVersion(binPath: string, args: string[]): Promise<{ version: string | null; error: string | null }> {
   try {
-    const { stdout, stderr } = await execFileAsync(binPath, args, {
-      timeout: 3500,
+    const { stdout, stderr } = await runMediaCommand(binPath, args, {
+      timeoutMs: 3500,
       maxBuffer: 256 * 1024,
-      windowsHide: true,
+      retries: 0,
     });
     const combined = `${stdout}\n${stderr}`.trim();
     const firstLine = combined.split(/\r?\n/).find((l) => l.trim().length > 0)?.trim() ?? null;
@@ -302,24 +299,45 @@ export async function runDependencyHealthCheck(media: MediaEngine): Promise<Depe
     });
   }
 
-  // 7. yt-dlp downloader
-  if (caps.ytDlp) {
-    const execOk = checkExecutable(caps.ytDlp);
-    const fmt = isElfOrScriptHeader(caps.ytDlp);
-    const probe = execOk !== false ? await probeBinaryVersion(caps.ytDlp, ['--version']) : { version: null, error: 'Missing executable permission (+x)' };
+  // 7. yt-dlp downloader (via shared Media Execution Engine resolver)
+  const ytResolved = resolveYtDlpInvocation(caps);
+  if (ytResolved.ok) {
+    const probeRes = await runMediaCommand(
+      ytResolved.command,
+      [...ytResolved.prefixArgs, '--version'],
+      { timeoutMs: 4000, maxBuffer: 256 * 1024 }
+    ).then(
+      (r) => ({ version: r.stdout.trim().split(/\r?\n/)[0]?.trim() || null, error: null }),
+      (e) => ({ version: null, error: e instanceof Error ? e.message : String(e) })
+    );
     items.push({
       id: 'yt-dlp',
       name: 'yt-dlp',
       category: 'downloader',
       required: false,
-      status: execOk === false || probe.error ? 'error' : 'ok',
-      path: caps.ytDlp,
-      version: probe.version ? `${probe.version}${fmt ? ` (${fmt})` : ''}` : fmt,
-      executable: execOk,
-      notes: probe.error
-        ? `Tidak dapat dieksekusi: ${probe.error}. Jalankan chmod +x atau install ulang untuk arsitektur ${process.arch}.`
-        : 'Mendukung .play, .playdoc, .audio, dan .dl dengan fallback multi-klien.',
-      setupHint: 'Sertakan di bin/yt-dlp (chmod +x) atau install via pip install yt-dlp.',
+      status: probeRes.error ? 'error' : 'ok',
+      path: ytResolved.resolvedPath ?? caps.ytDlp,
+      version: probeRes.version
+        ? `${probeRes.version} (${ytResolved.kind}, ${ytResolved.mode})`
+        : `${ytResolved.kind}, ${ytResolved.mode}`,
+      executable: true,
+      notes: probeRes.error
+        ? `Gagal dijalankan: ${probeRes.error}`
+        : ytResolved.note ?? 'Siap untuk .play, .playdoc, .audio, .spotify, dan .dl melalui shared media execution engine.',
+      setupHint: 'Sertakan di bin/yt-dlp (Python zipapp + python3, atau chmod +x) atau install via pip install yt-dlp.',
+    });
+  } else if (caps.ytDlp || ytResolved.resolvedPath) {
+    items.push({
+      id: 'yt-dlp',
+      name: 'yt-dlp',
+      category: 'downloader',
+      required: false,
+      status: 'error',
+      path: ytResolved.resolvedPath ?? caps.ytDlp,
+      version: ytResolved.kind,
+      executable: false,
+      notes: ytResolved.errorMessage ?? `Tidak dapat dieksekusi (${ytResolved.errorCode ?? 'ERROR'}).`,
+      setupHint: 'Jalankan chmod +x bin/yt-dlp, install python3 (untuk zipapp), atau gunakan binary sesuai arsitektur host.',
     });
   } else {
     items.push({
@@ -331,7 +349,7 @@ export async function runDependencyHealthCheck(media: MediaEngine): Promise<Depe
       path: null,
       version: null,
       executable: false,
-      notes: 'Opsional: dibutuhkan untuk unduh musik/video (.play, .audio, .dl).',
+      notes: 'Opsional: dibutuhkan untuk unduh musik/video (.play, .audio, .spotify, .dl).',
       setupHint: 'Install yt-dlp via pip/apt/winget atau letakkan di bin/yt-dlp.',
     });
   }

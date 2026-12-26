@@ -1,25 +1,34 @@
-import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import type { BotPlatformCapabilities } from './types.ts';
 import { resolveSafeSubpath } from './security.ts';
 import { extractSoundStickerAudio, MAX_SOUND_SECONDS, type ExtractedSoundStickerAudio } from './soundSticker.ts';
+import { isFileExecutable, resolveYtDlpInvocation, runMediaCommand } from './mediaExecEngine.ts';
 
-const execFileAsync = promisify(execFile);
+async function execFileAsync(
+  command: string,
+  args: string[],
+  opts?: { timeout?: number; maxBuffer?: number }
+): Promise<{ stdout: string; stderr: string }> {
+  const res = await runMediaCommand(command, args, {
+    timeoutMs: opts?.timeout,
+    maxBuffer: opts?.maxBuffer,
+  });
+  return { stdout: res.stdout, stderr: res.stderr };
+}
 
 function locateBinary(names: string[], envOverride?: string): string | null {
-  if (envOverride && fs.existsSync(envOverride)) {
+  if (envOverride && fs.existsSync(envOverride) && isFileExecutable(envOverride)) {
     return envOverride;
   }
   const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
   for (const name of names) {
-    if (path.isAbsolute(name) && fs.existsSync(name)) return name;
+    if (path.isAbsolute(name) && fs.existsSync(name) && isFileExecutable(name)) return name;
     for (const dir of pathDirs) {
       const candidate = path.join(dir, name);
-      if (fs.existsSync(candidate)) return candidate;
+      if (fs.existsSync(candidate) && isFileExecutable(candidate)) return candidate;
       if (process.platform === 'win32' && fs.existsSync(candidate + '.exe')) {
         return candidate + '.exe';
       }
@@ -48,10 +57,8 @@ export function detectPlatformCapabilities(): BotPlatformCapabilities {
   const ffmpeg = locateBinary(['ffmpeg'], process.env.FFMPEG_PATH);
   const ffprobe = locateBinary(['ffprobe'], process.env.FFPROBE_PATH);
   const magick = locateBinary(['magick', 'convert'], process.env.MAGICK_PATH);
-  const localYtDlp = path.resolve(process.cwd(), 'bin', process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp');
-  const ytDlp =
-    locateBinary(['yt-dlp'], process.env.YTDLP_PATH) ??
-    (fs.existsSync(localYtDlp) ? localYtDlp : null);
+  const ytResolved = resolveYtDlpInvocation(null);
+  const ytDlp = ytResolved.ok ? (ytResolved.resolvedPath ?? ytResolved.command) : null;
   const jsRuntime = detectJsRuntime();
   return {
     ffmpeg,

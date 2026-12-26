@@ -1,9 +1,7 @@
-import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import {
   generateWAMessageContent,
   generateWAMessageFromContent,
@@ -11,8 +9,16 @@ import {
   type WAMessage,
   type WASocket,
 } from '@whiskeysockets/baileys';
+import { runMediaCommand } from './mediaExecEngine.ts';
 
-const execFileAsync = promisify(execFile);
+async function execFileAsync(
+  command: string,
+  args: string[],
+  opts?: { timeout?: number }
+): Promise<{ stdout: string; stderr: string }> {
+  const res = await runMediaCommand(command, args, { timeoutMs: opts?.timeout });
+  return { stdout: res.stdout, stderr: res.stderr };
+}
 
 /**
  * WhatsApp protobuf wire numbers for Sound Stickers (animated WebP + attached Opus audio).
@@ -411,10 +417,14 @@ export async function sendSoundSticker(
     content.messageContextInfo = messageContextInfo;
   }
 
-  if (built.key?.id) {
-    options.onMessageId?.(built.key.id);
+  if (!built.key?.id) {
+    throw new Error('WhatsApp relay did not generate a message acknowledgement ID for sound sticker.');
   }
-  await sock.relayMessage(jid, content as never, { messageId: built.key.id ?? undefined });
+  options.onMessageId?.(built.key.id);
+  const relayResult = await sock.relayMessage(jid, content as never, { messageId: built.key.id });
+  if (relayResult === undefined && !built.key.id) {
+    throw new Error('Sound sticker relay was not acknowledged by WhatsApp.');
+  }
   built.message = { stickerMessage } as WAMessage['message'];
   return built;
 }

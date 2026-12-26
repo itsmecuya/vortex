@@ -88,7 +88,7 @@ export function createUtilityPlugins(db: VortexDatabase): VortexPlugin[] {
   const viewOnce: VortexPlugin = {
     id: 'viewonce',
     name: 'View-Once Saver',
-    description: 'Recover view-once media via persistent vocache, msgcache original, or relay copy fallback.',
+    description: 'Recover view-once media via persistent vocache and msgcache original (no speculative relay fallback).',
     category: 'Privacy',
     enabledByDefault: true,
     commands: [

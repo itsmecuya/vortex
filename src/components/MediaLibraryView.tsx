@@ -21,6 +21,7 @@ import {
   type MediaLibraryItemDto,
 } from '../core/apiClient';
 import { GlassCard } from './LiquidGlass';
+import { AiMediaLibraryPanel } from './AiMediaLibraryPanel';
 
 const PAGE_SIZE = 24;
 
@@ -131,6 +132,7 @@ export function MediaLibraryView({
   const isId = language === 'id';
   const activeAccount = accounts.find((a) => a.id === selectedAccountId) ?? accounts[0] ?? null;
 
+  const [sourceTab, setSourceTab] = useState<'whatsapp' | 'ai'>('whatsapp');
   const [category, setCategory] = useState<MediaLibraryCategoryDto>('all');
   const [searchInput, setSearchInput] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -240,11 +242,40 @@ export function MediaLibraryView({
 
   return (
     <div className="space-y-4">
+      <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[var(--md-surface-container)] border border-[var(--md-outline-variant)]">
+        <button
+          type="button"
+          onClick={() => setSourceTab('whatsapp')}
+          className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap ${
+            sourceTab === 'whatsapp'
+              ? 'bg-[var(--md-primary)] text-[var(--md-on-primary)]'
+              : 'text-[var(--md-on-surface-variant)] hover:text-[var(--md-on-surface)]'
+          }`}
+        >
+          {isId ? 'Media WhatsApp' : 'WhatsApp Media'}
+        </button>
+        <button
+          type="button"
+          onClick={() => setSourceTab('ai')}
+          className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap ${
+            sourceTab === 'ai'
+              ? 'bg-[var(--md-primary)] text-[var(--md-on-primary)]'
+              : 'text-[var(--md-on-surface-variant)] hover:text-[var(--md-on-surface)]'
+          }`}
+        >
+          {isId ? 'Galeri AI Studio' : 'AI Studio Library'}
+        </button>
+      </div>
+
+      {sourceTab === 'ai' ? (
+        <AiMediaLibraryPanel language={language} accountId={activeAccount.id} />
+      ) : (
+      <>
       <GlassCard className="p-4 space-y-3">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div>
             <h2 className="text-base font-bold text-[var(--md-on-surface)]">
-              {isId ? 'Galeri Media Tersimpan' : 'Saved Media Gallery'}
+              {isId ? 'Galeri Media WhatsApp' : 'WhatsApp Media Gallery'}
             </h2>
             <p className="text-xs text-[var(--md-on-surface-muted)]">
               {isId
@@ -451,6 +482,8 @@ export function MediaLibraryView({
             </div>
           </GlassCard>
         </div>
+      )}
+      </>
       )}
     </div>
   );

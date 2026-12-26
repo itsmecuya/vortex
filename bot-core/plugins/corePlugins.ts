@@ -396,25 +396,41 @@ export function createCorePlugins(db?: VortexDatabase): VortexPlugin[] {
             );
             return;
           }
-          const allowList = db
-            ? (JSON.parse(db.getKv(`ai_allow:${ctx.accountId}`) || '[]') as string[])
-            : [];
-          const denyList = db
-            ? (JSON.parse(db.getKv(`ai_deny:${ctx.accountId}`) || '[]') as string[])
-            : [];
-          const isDenied =
-            !ctx.isOwner &&
-            (denyList.includes(ctx.chatId) ||
-              denyList.includes(ctx.senderJid) ||
-              denyList.includes(ctx.senderDigits));
+          let allowList: string[] = [];
+          let denyList: string[] = [];
+          let permReadFailed = false;
+          if (db) {
+            try {
+              const rawAllow = JSON.parse(db.getKv(`ai_allow:${ctx.accountId}`) || '[]');
+              allowList = Array.isArray(rawAllow) ? rawAllow.map((v) => String(v).trim()).filter(Boolean) : [];
+            } catch {
+              allowList = [];
+            }
+            try {
+              const rawDeny = JSON.parse(db.getKv(`ai_deny:${ctx.accountId}`) || '[]');
+              if (!Array.isArray(rawDeny)) permReadFailed = true;
+              else denyList = rawDeny.map((v) => String(v).trim()).filter(Boolean);
+            } catch {
+              permReadFailed = true;
+            }
+          }
+          const matchesEntry = (list: string[]): boolean => {
+            if (list.includes(ctx.chatId) || list.includes(ctx.senderJid)) return true;
+            if (ctx.senderDigits) {
+              return list.some((entry) => entry === ctx.senderDigits || entry.replace(/:\d+/, '').replace(/\D+/g, '') === ctx.senderDigits);
+            }
+            return false;
+          };
+          const isDenied = !ctx.isOwner && (permReadFailed || matchesEntry(denyList));
           if (isDenied) {
-            await ctx.reply('AI access is denied for this user/chat by owner settings.');
+            await ctx.reply(
+              permReadFailed
+                ? 'AI access temporarily denied (permission list verification failed).'
+                : 'AI access is denied for this user/chat by owner settings.'
+            );
             return;
           }
-          const isAllowed =
-            allowList.includes(ctx.chatId) ||
-            allowList.includes(ctx.senderJid) ||
-            allowList.includes(ctx.senderDigits);
+          const isAllowed = matchesEntry(allowList);
           if (ctx.isGroup && ctx.config.aiGroupMode === 'off' && !ctx.isOwner && !isAllowed) {
             await ctx.reply('AI replies are disabled in groups by owner settings.');
             return;

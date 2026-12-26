@@ -23,6 +23,7 @@ import { GlassButton, GlassCard, GlassToggle } from './LiquidGlass';
 import { MaterialYouPalettePicker } from './MaterialYouPalettePicker';
 import { GlassDropdown } from './GlassDropdown';
 import { AiProviderCenterView } from './AiProviderCenterView';
+import { OwnerDestinationCard } from './OwnerDestinationCard';
 
 export interface SettingsViewProps {
   language: Language;
@@ -388,6 +389,8 @@ export function SettingsView({
           language={language}
           seed={seed}
           onChangeSeed={onChangeSeed}
+          themeMode={themeMode}
+          onChangeThemeMode={onChangeThemeMode}
         />
 
         <div>
@@ -411,6 +414,16 @@ export function SettingsView({
           />
         </div>
       </GlassCard>
+
+      {/* Shared Owner Destination Resolver (Anti-Delete, Anti-Edit, Startup, View Once) */}
+      <OwnerDestinationCard
+        accountId={accountId}
+        language={language}
+        onSaved={() => {
+          onRefreshAccounts();
+          void refreshVoStatus();
+        }}
+      />
 
       {/* View Once Automation (Real Backend-Synced) */}
       <GlassCard className="space-y-4">

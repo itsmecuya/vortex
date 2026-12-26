@@ -616,6 +616,7 @@ export class AiSpecializedService {
       const parsed = JSON.parse(raw) as { choices?: Array<{ message?: { content?: string } }> };
       const text = parsed.choices?.[0]?.message?.content?.trim() ?? '';
       if (!text) {
+        this.recordUsage(req.accountId, picked.provider.id, picked.model, 'vision', 'error', latencyMs, estimateTokenCount(safePrompt), 0, 'EMPTY', 'Empty vision response');
         return this.baseFail('vision', 'UPSTREAM_ERROR', 'Vision provider returned empty text.', { text: null, providerId: picked.provider.id, model: picked.model, tier: picked.tier, latencyMs });
       }
       this.recordUsage(req.accountId, picked.provider.id, picked.model, 'vision', 'ok', latencyMs, estimateTokenCount(safePrompt), estimateTokenCount(text), null, null);
@@ -727,6 +728,7 @@ export class AiSpecializedService {
       const parsed = JSON.parse(raw) as { text?: string };
       const text = parsed.text?.trim() ?? '';
       if (!text) {
+        this.recordUsage(req.accountId, picked.provider.id, picked.model, 'audio_transcription', 'error', latencyMs, null, 0, 'EMPTY', 'Empty STT output');
         return this.baseFail('audio_transcription', 'UPSTREAM_ERROR', 'Transcription provider returned empty text.', { text: null, providerId: picked.provider.id, model: picked.model, tier: picked.tier, latencyMs });
       }
       this.recordUsage(req.accountId, picked.provider.id, picked.model, 'audio_transcription', 'ok', latencyMs, null, estimateTokenCount(text), null, null);
@@ -971,18 +973,21 @@ export class AiSpecializedService {
 
       let vectors: number[][] = [];
       if (picked.provider.adapter === 'cohere') {
-        vectors = Array.isArray(parsed.embeddings)
+        const rawVecs = Array.isArray(parsed.embeddings)
           ? parsed.embeddings
           : Array.isArray(parsed.embeddings?.float)
             ? parsed.embeddings.float
             : [];
+        vectors = rawVecs.filter((v) => Array.isArray(v) && v.length > 0);
       } else if (picked.provider.adapter === 'cloudflare_ai') {
-        vectors = Array.isArray(parsed.result?.data) ? parsed.result.data : [];
+        const rawVecs = Array.isArray(parsed.result?.data) ? parsed.result.data : [];
+        vectors = rawVecs.filter((v) => Array.isArray(v) && v.length > 0);
       } else {
-        vectors = (parsed.data ?? []).map((d) => d.embedding ?? []).filter((v) => v.length > 0);
+        vectors = (parsed.data ?? []).map((d) => d.embedding ?? []).filter((v) => Array.isArray(v) && v.length > 0);
       }
 
       if (vectors.length === 0) {
+        this.recordUsage(req.accountId, picked.provider.id, picked.model, 'embedding', 'error', latencyMs, safeTexts.reduce((s, t) => s + estimateTokenCount(t), 0), null, 'EMPTY', 'Empty embedding vectors');
         return this.baseFail('embedding', 'UPSTREAM_ERROR', 'Embedding provider returned empty vectors.', { embeddings: null, dimensions: null, providerId: picked.provider.id, model: picked.model, tier: picked.tier, latencyMs });
       }
       this.recordUsage(req.accountId, picked.provider.id, picked.model, 'embedding', 'ok', latencyMs, safeTexts.reduce((s, t) => s + estimateTokenCount(t), 0), null, null, null);
@@ -1057,11 +1062,20 @@ export class AiSpecializedService {
       const parsed = JSON.parse(raw) as {
         results?: Array<{ index: number; relevance_score: number }>;
       };
-      const items: RerankItem[] = (parsed.results ?? [])
+      const items: RerankItem[] = (Array.isArray(parsed.results) ? parsed.results : [])
+        .filter(
+          (r) =>
+            typeof r?.index === 'number' &&
+            Number.isInteger(r.index) &&
+            r.index >= 0 &&
+            r.index < safeDocs.length &&
+            typeof r?.relevance_score === 'number' &&
+            Number.isFinite(r.relevance_score)
+        )
         .map((r) => ({
-          index: Number(r.index),
-          relevanceScore: Number(r.relevance_score),
-          document: safeDocs[Number(r.index)],
+          index: r.index,
+          relevanceScore: r.relevance_score,
+          document: safeDocs[r.index],
         }))
         .sort((a, b) => b.relevanceScore - a.relevanceScore);
       this.recordUsage(req.accountId, picked.provider.id, picked.model, 'rerank', 'ok', latencyMs, estimateTokenCount(safeQuery), null, null, null);

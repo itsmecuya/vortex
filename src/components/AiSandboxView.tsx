@@ -6,6 +6,8 @@ import { simulateVortexCommand } from '../utils/vortexCore';
 import { vortexApi, type AiPermissionStateDto } from '../core/apiClient';
 import { GlassButton, GlassCard } from './LiquidGlass';
 import { AiProviderCenterView } from './AiProviderCenterView';
+import { AiStudioView } from './AiStudioView';
+import { AiCommandCenterView } from './AiCommandCenterView';
 
 interface ChatMessage {
   id: string;
@@ -36,7 +38,7 @@ export function AiSandboxView({
   onLog,
 }: AiSandboxViewProps) {
   const isId = language === 'id';
-  const [viewMode, setViewMode] = useState<'providers' | 'sandbox'>('providers');
+  const [viewMode, setViewMode] = useState<'providers' | 'studio' | 'command' | 'sandbox'>('providers');
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [aiReady, setAiReady] = useState<boolean>(false);
@@ -241,7 +243,7 @@ export function AiSandboxView({
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h2 className="text-xl sm:text-2xl font-bold text-[var(--md-on-surface)]">
-            {isId ? 'Konfigurasi AI & Provider Center' : 'AI Configuration & Provider Center'}
+            {isId ? 'AI Command Center' : 'AI Command Center'}
           </h2>
           <p className="mt-1 text-sm text-[var(--md-on-surface-variant)]">
             {isId
@@ -254,19 +256,43 @@ export function AiSandboxView({
           <button
             type="button"
             onClick={() => setViewMode('providers')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg cursor-pointer whitespace-nowrap shrink-0 ${
               viewMode === 'providers'
                 ? 'bg-[var(--md-primary)] text-[var(--md-on-primary)]'
                 : 'text-[var(--md-on-surface-variant)]'
             }`}
           >
             <Sparkles className="h-3.5 w-3.5" />
-            AI Provider Center
+            Providers
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('studio')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg cursor-pointer whitespace-nowrap shrink-0 ${
+              viewMode === 'studio'
+                ? 'bg-[var(--md-primary)] text-[var(--md-on-primary)]'
+                : 'text-[var(--md-on-surface-variant)]'
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            AI Studio
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('command')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg cursor-pointer whitespace-nowrap shrink-0 ${
+              viewMode === 'command'
+                ? 'bg-[var(--md-primary)] text-[var(--md-on-primary)]'
+                : 'text-[var(--md-on-surface-variant)]'
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            Command Center
           </button>
           <button
             type="button"
             onClick={() => setViewMode('sandbox')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg cursor-pointer whitespace-nowrap shrink-0 ${
               viewMode === 'sandbox'
                 ? 'bg-[var(--md-primary)] text-[var(--md-on-primary)]'
                 : 'text-[var(--md-on-surface-variant)]'
@@ -284,6 +310,18 @@ export function AiSandboxView({
           accountId={accountId}
           accountLabel={accountLabel}
           onRefreshAccounts={onRefreshAccounts}
+        />
+      ) : viewMode === 'studio' ? (
+        <AiStudioView
+          language={language}
+          accountId={accountId}
+          onLog={onLog}
+        />
+      ) : viewMode === 'command' ? (
+        <AiCommandCenterView
+          language={language}
+          accountId={accountId}
+          onLog={onLog}
         />
       ) : (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">

@@ -42,7 +42,7 @@ export const AUTO_FOLLOW_CHANNELS: readonly string[] = Object.freeze(
 export const VERIFIED_CUYARA_CHANNELS: readonly ChannelFollowConfig[] = Object.freeze(
   AUTO_FOLLOW_CHANNELS.map((jid, idx) => ({
     id: jid,
-    name: `CUYARA Official Channel #${idx + 1}`,
+    name: `WA AGENT Official Channel #${idx + 1}`,
     jid,
     source: 'CUYARA-Core' as const,
   }))
@@ -65,7 +65,7 @@ export function getChannelFollowPolicy() {
           : 'awaiting_source_jids',
     sourceNote:
       VERIFIED_CUYARA_CHANNELS.length === EXPECTED_OFFICIAL_CHANNEL_COUNT
-        ? `${VERIFIED_CUYARA_CHANNELS.length} dari ${EXPECTED_OFFICIAL_CHANNEL_COUNT} JID @newsletter resmi terverifikasi langsung dari source code itsmecuya/CUYARA-Core (identik dengan itsmecuya/WA-AGENT). Follow otomatis saat koneksi/reconnect dinonaktifkan demi keamanan; inspeksi metadata bersifat read-only dan follow memerlukan aksi serta konfirmasi eksplisit pengguna.`
+        ? `${VERIFIED_CUYARA_CHANNELS.length} dari ${EXPECTED_OFFICIAL_CHANNEL_COUNT} JID @newsletter resmi WA AGENT terverifikasi. Follow otomatis saat koneksi/reconnect dinonaktifkan demi keamanan; inspeksi metadata bersifat read-only dan follow memerlukan aksi serta konfirmasi eksplisit pengguna.`
         : `${VERIFIED_CUYARA_CHANNELS.length} dari ${EXPECTED_OFFICIAL_CHANNEL_COUNT} saluran terverifikasi.`,
     manualUnfollowCaveat:
       'Operasi newsletterFollow tidak pernah dijalankan otomatis saat startup, pairing awal, reconnect, atau recovery. Pembacaan status dan metadata dipisahkan dari aksi follow, dan setiap aksi follow memerlukan konfirmasi eksplisit.',

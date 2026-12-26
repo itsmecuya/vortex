@@ -22,7 +22,7 @@ export const MATERIAL_YOU_SEEDS: MaterialYouSeedOption[] = [
     labelEn: 'Iris Glass',
     swatchHex: '#5B3FD9',
     secondaryHex: '#917AFF',
-    descriptionId: 'Porcelain ungu iris lembut khas CUYARA Core',
+    descriptionId: 'Porcelain ungu iris lembut khas WA AGENT',
     descriptionEn: 'Signature soft iris Liquid Glass palette',
   },
   {

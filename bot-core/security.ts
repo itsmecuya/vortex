@@ -51,8 +51,21 @@ export function isPrivateOrLoopbackHost(hostname: string): boolean {
   if (ipVersion === 6) {
     if (lower === '::1' || lower === '::') return true;
     if (lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80')) return true;
+    if (lower.startsWith('64:ff9b:')) return true;
     if (lower.startsWith('::ffff:')) {
-      return isPrivateOrLoopbackHost(lower.slice('::ffff:'.length));
+      const suffix = lower.slice('::ffff:'.length);
+      if (net.isIP(suffix) === 4) {
+        return isPrivateOrLoopbackHost(suffix);
+      }
+      // Node URL.hostname normalizes ::ffff:127.0.0.1 -> [::ffff:7f00:1]
+      const hexPair = suffix.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+      if (hexPair) {
+        const hi = parseInt(hexPair[1], 16);
+        const lo = parseInt(hexPair[2], 16);
+        const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        return isPrivateOrLoopbackHost(ipv4);
+      }
+      return true;
     }
     return false;
   }

@@ -48,6 +48,9 @@ export const SPECIALIZED_CAPABILITIES: ReadonlySet<AiModelCapability> = new Set(
   'document',
   'embedding',
   'rerank',
+  'image_generation',
+  'image_editing',
+  'document_generation',
 ]);
 
 export interface AiAccountSettings {

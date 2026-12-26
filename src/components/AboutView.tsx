@@ -76,10 +76,10 @@ export const AboutView: React.FC<AboutViewProps> = ({ language }) => {
         </h3>
         <ul className="space-y-1.5 text-xs text-[var(--md-on-surface-variant)] leading-relaxed">
           <li>
-            <strong className="text-[var(--md-on-surface)]">CUYARA Core</strong> —{' '}
+            <strong className="text-[var(--md-on-surface)]">WA AGENT Design System</strong> —{' '}
             {isId
-              ? 'Referensi sistem desain Light Liquid Glass × Material You dan arsitektur produktivitas (CUYARA Core Proprietary License — CCPL v1.0, pemilik: SURYA ALFARIZKY / @ITSME.CUYA).'
-              : 'Light Liquid Glass × Material You design system and productivity reference (CCPL v1.0, owner: SURYA ALFARIZKY / @ITSME.CUYA).'}
+              ? 'Sistem desain Light Liquid Glass × Material You dan arsitektur produktivitas (hak cipta @ITSME.CUYA - SURYA ALFARIZKY).'
+              : 'Light Liquid Glass × Material You design system and productivity architecture (© @ITSME.CUYA - SURYA ALFARIZKY).'}
           </li>
           <li>
             <strong className="text-[var(--md-on-surface)]">@whiskeysockets/baileys</strong> (MIT) —{' '}

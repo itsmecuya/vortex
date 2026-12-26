@@ -72,7 +72,7 @@ class JavetNodeRuntime(private val context: Context) {
                     return@Thread
                 }
 
-                runtime.getExecutor(entryFile).executeVoid()
+                runtime.getExecutor(entryFile).setModule(true).executeVoid()
                 while (running.get()) {
                     runtime.await()
                     Thread.sleep(50)

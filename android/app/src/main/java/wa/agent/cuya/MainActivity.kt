@@ -54,7 +54,10 @@ class MainActivity : ComponentActivity() {
             ): Boolean {
                 val uri = request?.url ?: return true
                 // Only permit loopback local runtime origin inside WebView
-                val isLocal = (uri.host == "127.0.0.1" || uri.host == "localhost") && uri.port == LOCAL_PORT
+                val isLocal =
+                    uri.scheme == "http" &&
+                        (uri.host == "127.0.0.1" || uri.host == "localhost") &&
+                        uri.port == LOCAL_PORT
                 if (isLocal) return false
 
                 // Open external main-frame links in system browser safely
