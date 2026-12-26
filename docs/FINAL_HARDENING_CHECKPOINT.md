@@ -89,6 +89,16 @@
 - **Build Preparation:** **PASS** | **APK Compilation:** **BLOCKED** *(no JDK/SDK/Gradle in container)* | **Device Runtime Verification:** **NOT VERIFIED** *(requires real APK + ARM64 Android device for `node:sqlite`, 16 KB ELF alignment, and foreground service lifecycle)*.
 - **Final Verdict:** **READY FOR EXTERNAL APK BUILD**.
 
+---
+
+## Turn 9 Addendum — Authorized Debug APK Build Pre-Flight Audit (2026-12-25)
+
+- **Remote State Verified:** `itsmecuya/vortex` `main` @ **`637bfe0c8358e43ce9ea18e439793bdccb391cad`** already contains Gradle Wrapper `8.11.1`, `distributionSha256Sum`, `javet-node-android:4.1.4`, `scripts/stage-android-deps.mjs`, updated `scripts/fetch-android-binaries.sh`, cleaned `proguard-rules.pro`, and `MainActivity.kt` `packageName`.
+- **Workflow Audited:** `.github/workflows/build-apk.yml` (`Build WA AGENT Android APK`, ID `468051504`, `permissions: contents: read`, `build_release` defaults `"false"`, artifact `wa-agent-debug-arm64`).
+- **Build Status: NOT DISPATCHED / BLOCKED** — (1) Prior run **`51789009332`** failed at Step 3 (`Setup Node.js 22`) because line 28 uses `cache: "npm"` while **`package-lock.json` is missing** on GitHub and locally (only `bun.lock` exists). (2) Container lacks `gh` CLI / GitHub auth token to dispatch `workflow_dispatch`.
+- **Pending Owner Approval:** Remove `cache: "npm"` in `.github/workflows/build-apk.yml` **or** generate/commit `package-lock.json`, then trigger `Build WA AGENT Android APK` with `build_release = "false"` on `main`.
+
+
 
 
 

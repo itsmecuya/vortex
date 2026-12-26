@@ -164,5 +164,20 @@ All previously completed media repair functions were independently verified pres
 - **Device Runtime Verification:** **NOT VERIFIED** *(requires real APK + ARM64 Android device)*
 - **Final Verdict:** **READY FOR EXTERNAL APK BUILD**
 
+---
+
+## 9. Turn 9 Addendum — Authorized Debug APK Build Pre-Flight Audit (2026-12-25)
+
+- **Repository Checked (read-only public API):** `itsmecuya/vortex`, branch `main`, HEAD commit **`637bfe0c8358e43ce9ea18e439793bdccb391cad`** (`2026-12-26T02:43:45Z`).
+- **All Latest Android Fixes Confirmed on GitHub:** `android/gradlew`, `android/gradlew.bat`, `android/gradle/wrapper/gradle-wrapper.jar`, `gradle-wrapper.properties` (`distributionSha256Sum` = true), `scripts/stage-android-deps.mjs`, `scripts/fetch-android-binaries.sh` (calls `stage-android-deps.mjs` = true), `android/app/build.gradle.kts` (`javet-node-android:4.1.4`), `android/app/proguard-rules.pro` (`com.vortex.core` removed, `JavascriptInterface` kept), `MainActivity.kt` (`packageName`).
+- **Existing Workflow Audited:** `.github/workflows/build-apk.yml` (**`Build WA AGENT Android APK`**, ID **`468051504`**, `state: active`), `permissions: contents: read`, `workflow_dispatch` with `build_release` default **`"false"`** (`assembleDebug` only), runs `scripts/fetch-android-binaries.sh`, validates via `scripts/validate-apk.mjs`, uploads `wa-agent-debug-arm64` from `android/app/build/outputs/apk/debug/*.apk`, zero secret echo.
+- **Prior Run Inspected:** Run **`51789009332`** (`a46b58840f9a8ea072b801b00d85071a2aba730a`) failed at **Step 3: `Setup Node.js 22`**.
+- **Build Status: NOT DISPATCHED / BLOCKED (2 Real Blockers):**
+  1. **Workflow Root Cause (`cache: "npm"` without `package-lock.json`):** `.github/workflows/build-apk.yml:28` specifies `cache: "npm"`, but **`package-lock.json` returns HTTP 404 on GitHub** and does not exist locally (only `bun.lock` exists). Triggering the workflow as-is will fail immediately at Step 3 (`Setup Node.js 22`). Requires either removing `cache: "npm"` from `.github/workflows/build-apk.yml` **or** generating/committing `package-lock.json` (awaiting Owner approval before modifying workflow/pushing).
+  2. **No GitHub Dispatch Auth in Container:** `gh` CLI and GitHub auth env vars are absent, so this environment cannot invoke `workflow_dispatch` directly.
+- **APK Artifact / SHA-256 / ABI / 16 KB Alignment:** **NOT GENERATED / NOT VERIFIED** (no new workflow run executed).
+- **Safety:** Zero commits, zero pushes, zero workflow edits, zero workflow dispatches, zero WhatsApp sends, zero data/session/key/Owner Destination changes.
+
+
 
 
