@@ -36,7 +36,10 @@ android {
 
     buildTypes {
         debug {
-            applicationIdSuffix = ".debug"
+            // Single WA AGENT identity (wa.agent.cuya) across Debug and Release to avoid
+            // duplicate launcher icons, isolated app data, and localhost:4822 port collisions.
+            // Trade-off: switching between debug-signed and release-signed builds requires
+            // uninstalling the previous APK first (INSTALL_FAILED_UPDATE_INCOMPATIBLE).
             isDebuggable = true
         }
         release {

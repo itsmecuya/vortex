@@ -648,12 +648,16 @@ test('RELEASE FINALIZATION: Offline Signer 8-channel alignment, PROJECT_CHECKPOI
   assert.match(signerVault, /DataProtectionScope\.CurrentUser/);
   assert.match(signerVault, /ZeroMemory/);
 
-  // 2. Persistent checkpoint JSON validity, hash parity, and zero secrets
+  // 2. Persistent checkpoint JSON validity, hash parity, reconciled metadata, and zero secrets
   const checkpointRaw = fs.readFileSync(path.resolve(root, 'docs/PROJECT_CHECKPOINT.json'), 'utf8');
   const checkpoint = JSON.parse(checkpointRaw) as Record<string, unknown>;
   assert.equal(checkpoint.schemaVersion, 1);
   assert.equal(checkpoint.projectVersion, '1.0.0');
   assert.equal(checkpoint.applicationId, 'wa.agent.cuya');
+  assert.equal(checkpoint.debugApplicationId, 'wa.agent.cuya');
+  assert.equal(checkpoint.releaseApplicationId, 'wa.agent.cuya');
+  assert.equal(checkpoint.repositoryBranch, 'main');
+  assert.equal(checkpoint.githubVerificationStatus, 'NOT_VERIFIED_IN_CONTAINER');
   assert.equal(checkpoint.currentManifestHash, EXPECTED_PINNED_SHA256);
   assert.equal(checkpoint.officialChannelCount, 8);
   assert.equal(checkpoint.integrityStatus, 'CHANNEL_INTEGRITY_SHA256_ONLY');
@@ -664,7 +668,13 @@ test('RELEASE FINALIZATION: Offline Signer 8-channel alignment, PROJECT_CHECKPOI
   const pemMarker = ['-----BEGIN ', 'PRIVATE KEY-----'].join('');
   assert.equal(checkpointRaw.includes(pemMarker), false);
 
-  // 3. GitHub Actions workflow validates both Debug and Release APKs and writes SHA-256 checksums
+  // 3. Single WA AGENT Android applicationId (no .debug suffix duplication)
+  const gradle = fs.readFileSync(path.resolve(root, 'android/app/build.gradle.kts'), 'utf8');
+  assert.doesNotMatch(gradle, /applicationIdSuffix/);
+  assert.match(gradle, /applicationId\s*=\s*"wa\.agent\.cuya"/);
+  assert.match(gradle, /namespace\s*=\s*"wa\.agent\.cuya"/);
+
+  // 4. GitHub Actions workflow validates both Debug and Release APKs and writes SHA-256 checksums
   const workflow = fs.readFileSync(path.resolve(root, '.github/workflows/build-apk.yml'), 'utf8');
   assert.match(workflow, /permissions:\s*\n\s*contents:\s*read/);
   const validateMatches = workflow.match(/node scripts\/validate-apk\.mjs "\$\{APK_PATH\}"/g) ?? [];

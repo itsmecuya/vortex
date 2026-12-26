@@ -1,16 +1,21 @@
 {
   "schemaVersion": 1,
-  "checkpointId": "wa-agent-v1.0.0-pre-signing-2026-12-26",
+  "checkpointId": "wa-agent-v1.0.0-audit-reconciled-2026-12-26",
   "projectVersion": "1.0.0",
   "product": "WA AGENT",
   "applicationId": "wa.agent.cuya",
+  "debugApplicationId": "wa.agent.cuya",
+  "releaseApplicationId": "wa.agent.cuya",
   "versionCode": 1,
   "developer": "@ITSME.CUYA - SURYA ALFARIZKY",
   "repositoryUrl": "https://github.com/itsmecuya/vortex",
-  "repositoryBranch": "unknown (no .git in workspace)",
-  "lastKnownCommit": "unavailable (no .git in workspace)",
-  "updatedAtUtc": "2026-12-26T11:34:00Z",
-  "activePhase": "PRE_SIGNING_AND_EXTERNAL_BUILD_READY",
+  "repositoryBranch": "main",
+  "gitLocalMetadata": "ABSENT_IN_CONTAINER",
+  "githubVerificationStatus": "NOT_VERIFIED_IN_CONTAINER",
+  "lastKnownCommit": "unverified (no .git or GitHub access in container)",
+  "commitPushStatus": "PENDING_EXTERNAL_VERIFICATION",
+  "updatedAtUtc": "2026-12-26T11:45:00Z",
+  "activePhase": "LOCAL_AUDIT_COMPLETE_PRE_SIGNING",
   "completedPhases": [
     "GITHUB_IMPORT_MIGRATION",
     "MANIFEST_CLEANUP_9_TO_8_CHANNELS",
@@ -19,12 +24,16 @@
     "PRE_SIGNING_CANONICAL_ORDER_VALIDATION",
     "SQLITE_READ_ONLY_INTEGRITY_CHECK",
     "ANDROID_NODE_MODULES_STAGING_DRY_RUN",
+    "ANDROID_SINGLE_APP_IDENTITY_RECONCILIATION",
     "STATIC_SECURITY_AND_READ_RECEIPT_AUDIT",
+    "GITIGNORE_SECRET_HARDENING",
     "WINDOWS_OFFLINE_SIGNER_SOURCE_COMPLETION",
     "GITHUB_ACTIONS_RELEASE_APK_VALIDATION_HARDENING",
-    "CROSS_PLATFORM_DOCUMENTATION_UPDATE"
+    "CROSS_PLATFORM_DOCUMENTATION_UPDATE",
+    "CHECKPOINT_METADATA_RECONCILIATION"
   ],
   "pendingPhases": [
+    "VERIFY_LATEST_MAIN_COMMIT_SHA_ON_GITHUB",
     "OFFLINE_ED25519_KEYGEN_AND_SIGNING_ON_TRUSTED_WINDOWS_OR_LOCAL_MACHINE",
     "PUBLIC_KEY_ANCHOR_PROVISIONING_AND_RECHECK",
     "DOTNET_8_WPF_BUILD_OF_OFFLINE_SIGNER_ON_WINDOWS",
@@ -38,9 +47,11 @@
     "Live WhatsApp server check for read-only QueryId 6388546374527196 (requires paired session)",
     "Windows .NET 8 WPF build & runtime smoke test for WaAgentOfflineSigner",
     "Android Gradle assembleDebug / assembleRelease & validate-apk.mjs on real APK",
-    "Physical device install, foreground service, reboot/battery, and 16 KB page test (Redmi Note 8 Pro Android 13, Xiaomi 14)"
+    "Physical device install, localhost:4822 WebView, foreground service, reboot/battery, and 16 KB page test (Redmi Note 8 Pro Android 13, Xiaomi 14)"
   ],
   "changedFiles": [
+    "android/app/build.gradle.kts",
+    ".gitignore",
     "tools/offline-signer/WaAgentOfflineSigner/Models/SignerModels.cs",
     "tools/offline-signer/WaAgentOfflineSigner/Services/CanonicalManifestService.cs",
     "tools/offline-signer/WaAgentOfflineSigner/Services/Ed25519KeyVaultService.cs",
@@ -74,7 +85,7 @@
     "Windows Offline Signer WPF compilation blocked: dotnet (.NET 8 SDK / net8.0-windows) missing in Linux container",
     "Physical device testing blocked: no adb / physical devices attached",
     "Live WhatsApp protocol verification blocked: existing account s1-5a3f01 is unlinked and no mutations/messages are allowed",
-    "git commit / push / GitHub Actions dispatch intentionally not executed per user boundaries"
+    "GitHub remote inspection/commit/push prohibited in this audit turn and unavailable via container CLI"
   ],
-  "nextRecommendedAction": "Generate and store the Ed25519 keypair offline outside the repo (using tools/offline-signer on Windows or scripts/channel-signing.mjs locally), sign config/channels.manifest.json, paste ONLY the Base64 SPKI public key into src/security/channelPublicKey.ts and ChannelTrustAnchor.kt, run check-anchors and npm test, then trigger .github/workflows/build-apk.yml on GitHub Actions and verify on Redmi Note 8 Pro (Android 13) and Xiaomi 14."
+  "nextRecommendedAction": "Commit/push local audit updates (especially android/app/build.gradle.kts removing .debug suffix, .gitignore, and reconciled docs) to itsmecuya/vortex branch main via GitHub panel when ready, perform offline Ed25519 signing outside the repo, paste ONLY Base64 SPKI public key into channelPublicKey.ts and ChannelTrustAnchor.kt, verify check-anchors and npm test, then dispatch .github/workflows/build-apk.yml and execute physical device QA on Redmi Note 8 Pro (Android 13) and Xiaomi 14."
 }
