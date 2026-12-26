@@ -18,3 +18,6 @@ export * from './parityCatalog.ts';
 export * from './dependencyHealth.ts';
 export * from './channelsConfig.ts';
 export * from './automationEngine.ts';
+export * from './avatarDiskCache.ts';
+export * from './aiProvider.ts';
+export * from './updateService.ts';

@@ -25,6 +25,8 @@ const STATE_PIPELINE = [
   'CONNECTING',
   'CONNECTED',
   'RECONNECTING',
+  'WAITING_FOR_NETWORK',
+  'RECOVERING',
   'DISCONNECTED',
   'LOGGED_OUT',
   'AUTH_INVALID',
@@ -83,12 +85,12 @@ export function ConnectionMonitorView({
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div>
             <h2 className="text-lg font-bold text-[var(--md-on-surface)]">
-              {isId ? 'Monitor Koneksi & Auto-Reconnect' : 'Connection & Auto-Reconnect Monitor'}
+              {isId ? 'Pusat Kesehatan Runtime & Auto-Recovery' : 'Runtime Health & Auto-Recovery Center'}
             </h2>
             <p className="text-xs text-[var(--md-on-surface-muted)] mt-0.5">
               {isId
-                ? 'Backoff eksponensial + jitter ±25% tanpa batas kaku untuk gangguan jaringan sementara. Crash-loop guard otomatis cooldown 120 detik.'
-                : 'Unlimited capped exponential backoff with ±25% jitter for transient disconnects. Crash-loop guard auto-recovers after a 120s cooldown.'}
+                ? 'Status RUNNING disimpan persisten sehingga koneksi pulih otomatis saat server/perangkat restart atau jaringan kembali. STOP menonaktifkan pemulihan otomatis.'
+                : 'RUNNING desiredState persists across server/device restarts and network recovery. Explicit STOP disables auto-recovery.'}
             </p>
           </div>
           <select
@@ -128,6 +130,32 @@ export function ConnectionMonitorView({
 
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4 pt-2">
           <div>
+            <p className="text-[11px] text-[var(--md-on-surface-muted)]">{isId ? 'Target Persisten (Desired)' : 'Desired State'}</p>
+            <p className={`text-sm font-mono font-semibold mt-0.5 ${rt.desiredState === 'RUNNING' ? 'text-[var(--lg-success-text)]' : 'text-[var(--md-on-surface-muted)]'}`}>
+              {rt.desiredState}
+            </p>
+          </div>
+          <div>
+            <p className="text-[11px] text-[var(--md-on-surface-muted)]">{isId ? 'Status Aktual' : 'Actual State'}</p>
+            <p className="text-sm font-mono font-semibold text-[var(--md-on-surface)] mt-0.5">{rt.state}</p>
+          </div>
+          <div>
+            <p className="text-[11px] text-[var(--md-on-surface-muted)]">{isId ? 'Jaringan' : 'Network'}</p>
+            <p className={`text-sm font-mono font-semibold mt-0.5 ${rt.networkState === 'offline' ? 'text-[var(--lg-warning-text)]' : 'text-[var(--md-on-surface)]'}`}>
+              {rt.networkState}
+            </p>
+          </div>
+          <div>
+            <p className="text-[11px] text-[var(--md-on-surface-muted)]">{isId ? 'Layanan Host' : 'Host Service'}</p>
+            <p className="text-sm font-mono text-[var(--md-on-surface)] mt-0.5">
+              {rt.serviceState === 'running'
+                ? (isId ? 'Android Service' : 'Android Service')
+                : rt.serviceState === 'stopped'
+                  ? (isId ? 'Berhenti' : 'Stopped')
+                  : (isId ? 'Server / Preview' : 'Server / Preview')}
+            </p>
+          </div>
+          <div>
             <p className="text-[11px] text-[var(--md-on-surface-muted)]">{isId ? 'Kesehatan Sesi' : 'Session Health'}</p>
             <p className="text-sm font-semibold text-[var(--md-on-surface)] mt-0.5">{rt.sessionHealth}</p>
           </div>
@@ -142,8 +170,10 @@ export function ConnectionMonitorView({
             </p>
           </div>
           <div>
-            <p className="text-[11px] text-[var(--md-on-surface-muted)]">{isId ? 'Identitas Browser' : 'Browser Identity'}</p>
-            <p className="text-sm font-mono text-[var(--md-on-surface)] mt-0.5">{rt.browserIdentity}</p>
+            <p className="text-[11px] text-[var(--md-on-surface-muted)]">{isId ? 'Koneksi Terakhir' : 'Last Connected'}</p>
+            <p className="text-sm font-mono tabular-nums text-[var(--md-on-surface)] mt-0.5">
+              {rt.lastConnectedAt ? new Date(rt.lastConnectedAt).toLocaleTimeString() : '—'}
+            </p>
           </div>
         </div>
 
@@ -180,7 +210,15 @@ export function ConnectionMonitorView({
             variant="danger"
             icon={<Square className="h-3.5 w-3.5" />}
             disabled={busy !== null}
-            onClick={() => void run('stop', () => onStopAccount(account.id), isId ? 'Runtime berhenti.' : 'Runtime stopped.')}
+            onClick={() =>
+              void run(
+                'stop',
+                () => onStopAccount(account.id),
+                isId
+                  ? 'Runtime dihentikan & pemulihan otomatis dinonaktifkan (desiredState=STOPPED).'
+                  : 'Runtime stopped & auto-recovery disabled (desiredState=STOPPED).'
+              )
+            }
           >
             Stop
           </GlassButton>

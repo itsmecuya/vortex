@@ -36,7 +36,13 @@ export class StudioInboxService {
 
   listConversations(
     accountId: string,
-    opts?: { search?: string; filter?: 'ALL' | 'PRIVATE' | 'GROUP' | 'UNREAD' | 'UNREPLIED'; limit?: number; offset?: number }
+    opts?: {
+      search?: string;
+      filter?: 'ALL' | 'PRIVATE' | 'GROUP' | 'UNREAD' | 'UNREPLIED';
+      sort?: 'recent' | 'unread' | 'unreplied' | 'priority' | 'name';
+      limit?: number;
+      offset?: number;
+    }
   ): {
     accountId: string;
     total: number;

@@ -31,6 +31,7 @@ import { ContactAvatar } from './ContactAvatar';
 
 const CHAT_PAGE_SIZE = 40;
 const MSG_PAGE_SIZE = 50;
+const MSG_INITIAL_WINDOW = 160;
 const BOTTOM_THRESHOLD_PX = 96;
 
 const StoredMediaPreview: React.FC<{
@@ -107,6 +108,7 @@ interface StudioInboxViewProps {
 }
 
 type InboxFilter = 'ALL' | 'UNREPLIED' | 'UNREAD' | 'PRIVATE' | 'GROUP';
+type InboxSort = 'recent' | 'unread' | 'unreplied' | 'priority' | 'name';
 
 function formatClock(ts: number): string {
   if (!ts) return '';
@@ -180,6 +182,7 @@ export function StudioInboxView({
 }: StudioInboxViewProps) {
   const isId = language === 'id';
   const [filter, setFilter] = useState<InboxFilter>('ALL');
+  const [sortBy, setSortBy] = useState<InboxSort>('recent');
   const [searchInput, setSearchInput] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
 
@@ -201,6 +204,7 @@ export function StudioInboxView({
   const [messagesTotal, setMessagesTotal] = useState(0);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [msgRenderLimit, setMsgRenderLimit] = useState(MSG_INITIAL_WINDOW);
 
   const [receiptStatus, setReceiptStatus] = useState<StudioReadReceiptStatusDto | null>(null);
   const [composer, setComposer] = useState('');
@@ -255,6 +259,7 @@ export function StudioInboxView({
       try {
         const res = await vortexApi.listChats(activeAccount.id, {
           filter,
+          sort: sortBy,
           search: debouncedSearch || undefined,
           limit: CHAT_PAGE_SIZE,
           offset,
@@ -276,7 +281,7 @@ export function StudioInboxView({
         setLoadingMoreChats(false);
       }
     },
-    [activeAccount, debouncedSearch, filter, isId]
+    [activeAccount, debouncedSearch, filter, isId, sortBy]
   );
 
   // Load chats when filter/search/account changes or live event arrives
@@ -365,6 +370,9 @@ export function StudioInboxView({
       return;
     }
     const switched = prevActiveChatRef.current !== activeChatId;
+    if (switched) {
+      setMsgRenderLimit(MSG_INITIAL_WINDOW);
+    }
     prevActiveChatRef.current = activeChatId;
     void loadLatestMessages(activeChatId, switched);
   }, [activeAccount, activeChatId, liveMessageTick, loadLatestMessages]);
@@ -393,6 +401,7 @@ export function StudioInboxView({
           prevScrollTop,
         };
         setMessages((prev) => mergeDedupeMessages(res.items, prev));
+        setMsgRenderLimit((limit) => limit + res.items.length);
       }
     } catch {
       // ignore transient pagination error
@@ -417,7 +426,7 @@ export function StudioInboxView({
       const delta = el.scrollHeight - action.prevScrollHeight;
       el.scrollTop = action.prevScrollTop + Math.max(0, delta);
     }
-  }, [messages]);
+  }, [messages, msgRenderLimit]);
 
   const handleScroll = () => {
     const el = scrollBoxRef.current;
@@ -597,6 +606,24 @@ export function StudioInboxView({
                 placeholder={isId ? 'Cari nama, nomor, grup, atau isi pesan…' : 'Search name, number, group, or message…'}
                 className="w-full h-9 pl-9 pr-3 rounded-xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-xs text-[var(--md-on-surface)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--md-primary)]"
               />
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-[var(--md-on-surface-muted)]">
+                {isId ? 'Urutkan:' : 'Sort:'}
+              </span>
+              <select
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as InboxSort)}
+                aria-label={isId ? 'Urutkan percakapan' : 'Sort conversations'}
+                className="h-7 px-2 rounded-lg bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-[11px] font-medium text-[var(--md-on-surface)]"
+              >
+                <option value="recent">{isId ? 'Aktivitas terbaru' : 'Latest activity'}</option>
+                <option value="priority">{isId ? 'Prioritas (Belum dibaca & dibalas)' : 'Priority'}</option>
+                <option value="unreplied">{isId ? 'Belum dibalas dulu' : 'Unreplied first'}</option>
+                <option value="unread">{isId ? 'Belum dibaca dulu' : 'Unread first'}</option>
+                <option value="name">{isId ? 'Nama kontak (A–Z)' : 'Contact name (A–Z)'}</option>
+              </select>
             </div>
 
             <div className="flex flex-wrap gap-1.5">
@@ -911,11 +938,41 @@ export function StudioInboxView({
                   <div className="py-16 text-center text-xs text-[var(--md-on-surface-muted)]">
                     {isId ? 'Belum ada pesan pada percakapan ini.' : 'No messages in this conversation yet.'}
                   </div>
-                ) : (
-                  messages.map((m, idx) => {
-                    const prev = idx > 0 ? messages[idx - 1] : null;
-                    const dayLabel = formatDayLabel(m.timestampMs, isId);
-                    const showDay = !prev || formatDayLabel(prev.timestampMs, isId) !== dayLabel;
+                ) : (() => {
+                  const hiddenLoadedCount = Math.max(0, messages.length - msgRenderLimit);
+                  const visibleMessages =
+                    hiddenLoadedCount > 0 ? messages.slice(hiddenLoadedCount) : messages;
+                  return (
+                    <>
+                      {hiddenLoadedCount > 0 && (
+                        <div className="text-center pb-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const el = scrollBoxRef.current;
+                              if (el) {
+                                pendingScrollActionRef.current = {
+                                  type: 'preserve',
+                                  prevScrollHeight: el.scrollHeight,
+                                  prevScrollTop: el.scrollTop,
+                                };
+                              }
+                              setMsgRenderLimit((prev) => prev + MSG_INITIAL_WINDOW);
+                            }}
+                            className="h-7 px-3 rounded-lg bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-[11px] font-medium text-[var(--md-on-surface-variant)] hover:text-[var(--md-on-surface)] inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <span>
+                              {isId
+                                ? `Tampilkan pesan yang dimuat sebelumnya (+${hiddenLoadedCount})`
+                                : `Show earlier loaded messages (+${hiddenLoadedCount})`}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+                      {visibleMessages.map((m, idx) => {
+                        const prev = idx > 0 ? visibleMessages[idx - 1] : null;
+                        const dayLabel = formatDayLabel(m.timestampMs, isId);
+                        const showDay = !prev || formatDayLabel(prev.timestampMs, isId) !== dayLabel;
                     const senderLabel =
                       m.senderDisplayLabel ||
                       (m.fromMe ? (isId ? 'Anda' : 'You') : m.senderName && !m.senderName.includes('@') ? m.senderName : m.senderPhone || (isId ? 'Kontak WhatsApp' : 'WhatsApp Contact'));
@@ -1023,8 +1080,10 @@ export function StudioInboxView({
                         </div>
                       </React.Fragment>
                     );
-                  })
-                )}
+                  })}
+                    </>
+                  );
+                })()}
               </div>
 
               {/* Floating New Message / Back to Latest Button */}

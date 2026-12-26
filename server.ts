@@ -8,11 +8,16 @@ import { GoogleGenAI } from '@google/genai';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import {
+  buildAiProviderStatus,
   buildParityInventory,
+  canonicalizePhoneDigits,
+  checkOfficialUpdates,
   DEFAULT_ACCOUNT_CONFIG,
+  getAvatarDiskUsage,
   getChannelFollowPolicy,
   MultiAccountManager,
   parseCommandText,
+  resolveLocalAvatarFile,
   resolveSafeSubpath,
   sanitizeAccountId,
   sanitizeErrorMessage,
@@ -25,7 +30,11 @@ import {
   type ReadReceiptPolicy,
 } from './bot-core/index.ts';
 import { ANDROID_BUNDLE_META } from './src/core/androidBundle.ts';
-import { resolveViewOnceDestination } from './bot-core/automationEngine.ts';
+import {
+  resolveAutoForwardDestinations,
+  resolveViewOnceDestination,
+  shouldAutoForwardMessage,
+} from './bot-core/automationEngine.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -457,6 +466,51 @@ export async function createApp(options?: {
       const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
       const report = await manager.getDependencyHealth(refresh);
       res.json(report);
+    } catch (err) {
+      res.status(500).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/system/runtime-health', (_req: Request, res: Response) => {
+    const accounts = manager.listAccountsWithRuntime().map((a) => ({
+      accountId: a.id,
+      label: a.label,
+      desiredState: a.runtime.desiredState,
+      actualState: a.runtime.state,
+      sessionHealth: a.runtime.sessionHealth,
+      hasAuthState: a.runtime.hasAuthState,
+      retryCount: a.runtime.reconnectAttempts,
+      nextReconnectAt: a.runtime.nextReconnectAt,
+      lastConnectedAt: a.runtime.lastConnectedAt,
+      lastDisconnectReason: a.runtime.lastDisconnectReason,
+    }));
+    res.json({
+      networkState: manager.getNetworkState(),
+      serviceState: manager.getHostServiceState(),
+      autoResumeEnabled: true,
+      accounts,
+      connectedCount: accounts.filter((a) => a.actualState === 'CONNECTED').length,
+      runningDesiredCount: accounts.filter((a) => a.desiredState === 'RUNNING').length,
+    });
+  });
+
+  api.post('/system/network-state', (req: Request, res: Response) => {
+    const schema = z.object({
+      state: z.enum(['online', 'offline', 'wifi', 'cellular', 'unknown']),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid network state.' });
+      return;
+    }
+    const result = manager.setNetworkState(parsed.data.state);
+    res.json(result);
+  });
+
+  api.post('/system/stop-all', async (_req: Request, res: Response) => {
+    try {
+      const result = await manager.stopAllExplicitly();
+      res.json({ ok: true, ...result });
     } catch (err) {
       res.status(500).json({ error: sanitizeErrorMessage(err) });
     }
@@ -906,7 +960,15 @@ export async function createApp(options?: {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid update payload.' });
       return;
     }
-    const updated = manager.updateAccount(accountId, parsed.data);
+    const patchData = { ...parsed.data };
+    if (patchData.config && typeof patchData.config.ownerNumber === 'string') {
+      const trimmedOwner = patchData.config.ownerNumber.trim();
+      patchData.config = {
+        ...patchData.config,
+        ownerNumber: trimmedOwner ? canonicalizePhoneDigits(trimmedOwner) || trimmedOwner : '',
+      };
+    }
+    const updated = manager.updateAccount(accountId, patchData);
     if (!updated) {
       res.status(404).json({ error: 'Account not found.' });
       return;
@@ -1483,10 +1545,14 @@ export async function createApp(options?: {
       const filter = ['ALL', 'PRIVATE', 'GROUP', 'UNREAD', 'UNREPLIED'].includes(filterRaw)
         ? (filterRaw as 'ALL' | 'PRIVATE' | 'GROUP' | 'UNREAD' | 'UNREPLIED')
         : 'ALL';
+      const sortRaw = typeof req.query.sort === 'string' ? req.query.sort.toLowerCase() : 'recent';
+      const sort = ['recent', 'unread', 'unreplied', 'priority', 'name'].includes(sortRaw)
+        ? (sortRaw as 'recent' | 'unread' | 'unreplied' | 'priority' | 'name')
+        : 'recent';
       const search = typeof req.query.search === 'string' ? req.query.search : undefined;
       const limit = Number(req.query.limit || 50);
       const offset = Number(req.query.offset || 0);
-      const result = manager.inbox.listConversations(accountId, { search, filter, limit, offset });
+      const result = manager.inbox.listConversations(accountId, { search, filter, sort, limit, offset });
       if (!result) {
         res.status(404).json({ error: 'Account not found.' });
         return;
@@ -1588,6 +1654,53 @@ export async function createApp(options?: {
       }
       const result = await rt.getProfilePictureUrlCached(jid, forceRefresh);
       res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/avatar-file/:fileName', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const rawName = String(req.params.fileName);
+      const absPath = resolveLocalAvatarFile(manager.db.dataDir, accountId, rawName);
+      if (!absPath) {
+        res.status(404).json({ error: 'Cached avatar not found.' });
+        return;
+      }
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=86400');
+      res.sendFile(absPath);
+    } catch {
+      res.status(404).json({ error: 'Cached avatar not accessible.' });
+    }
+  });
+
+  api.get('/system/updates', async (_req: Request, res: Response) => {
+    try {
+      const result = await checkOfficialUpdates({
+        currentVersion: ANDROID_BUNDLE_META.versionName,
+        currentVersionCode: ANDROID_BUNDLE_META.versionCode,
+        pluginCount: manager.plugins.getPlugins().length,
+        commandCount: manager.plugins.getUniqueCommands().length,
+        manifestUrl: process.env.WA_AGENT_UPDATE_MANIFEST_URL || null,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/ai-status', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const account = manager.db.getAccount(accountId);
+      if (!account) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const geminiConfigured = Boolean(process.env.GEMINI_API_KEY?.trim()) || account.hasCustomGeminiKey;
+      res.json(buildAiProviderStatus(geminiConfigured));
     } catch (err) {
       res.status(400).json({ error: sanitizeErrorMessage(err) });
     }
@@ -2117,6 +2230,115 @@ export async function createApp(options?: {
     }
   });
 
+  api.get('/accounts/:id/diagnostics', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const account = manager.db.getAccount(accountId);
+      if (!account) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const diag = manager.db.getAccountDiagnostics(accountId);
+      const dbPath = path.join(manager.db.dataDir, 'vortex.sqlite');
+      const dbSizeBytes = fs.existsSync(dbPath) ? fs.statSync(dbPath).size : 0;
+      const authDir = resolveSafeSubpath(manager.db.dataDir, 'accounts', accountId, 'auth');
+      const authFiles = fs.existsSync(authDir) ? fs.readdirSync(authDir).length : 0;
+      const snapshot = manager.getRuntime(accountId)?.getSnapshot() ?? null;
+      const avatarDisk = getAvatarDiskUsage(manager.db.dataDir, accountId);
+      res.json({
+        ...diag,
+        storage: { dbSizeBytes, authFiles, avatarDiskCount: avatarDisk.count, avatarDiskBytes: avatarDisk.totalBytes },
+        runtime: {
+          state: snapshot?.state ?? 'STOPPED',
+          sessionHealth: snapshot?.sessionHealth ?? 'unknown',
+          hasAuthState: snapshot?.hasAuthState ?? false,
+          readReceiptPolicy: snapshot?.readReceiptPolicy ?? account.config.readReceiptPolicy,
+          connectedAt: snapshot?.connectedAt ?? null,
+          totalReconnects: snapshot?.totalReconnects ?? 0,
+        },
+        ai: buildAiProviderStatus(Boolean(process.env.GEMINI_API_KEY?.trim()) || account.hasCustomGeminiKey),
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/auto-forward/dry-run', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const account = manager.db.getAccount(accountId);
+      if (!account) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const schema = z.object({
+        sourceChatId: z.string().trim().min(3).max(80).default('628555000111@s.whatsapp.net'),
+        senderJid: z.string().trim().min(3).max(80).default('628555000111@s.whatsapp.net'),
+        kind: z.enum(['TEXT', 'IMAGE', 'VIDEO', 'AUDIO', 'DOCUMENT', 'STICKER', 'GIF', 'VOICE_NOTE']).default('TEXT'),
+        text: z.string().max(1000).default('Contoh pesan simulasi lokal'),
+        isGroup: z.boolean().default(false),
+        fromMe: z.boolean().default(false),
+        targets: z
+          .array(
+            z.object({
+              type: z.enum(['current_chat', 'contact', 'phone', 'group']),
+              value: z.string().min(1).max(80),
+              label: z.string().min(1).max(120),
+              phone: z.string().max(24).optional(),
+            })
+          )
+          .max(25)
+          .optional(),
+        textFilter: z.string().max(160).optional(),
+      });
+      const parsed = schema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid dry-run payload.' });
+        return;
+      }
+      const fx = parsed.data;
+      const targetsInput = fx.targets ?? account.config.autoForwardTargets ?? [];
+      const resolvedDestinations = resolveAutoForwardDestinations({
+        targets: targetsInput,
+        legacyDestinationJid: account.config.autoForwardDestinationJid,
+        sourceChatId: fx.sourceChatId,
+      });
+      const lists = manager.db.getEffectiveAccessLists(accountId, 'auto_forward');
+      const evaluations = resolvedDestinations.map((dest) => {
+        const resEval = shouldAutoForwardMessage({
+          enabled: Boolean(account.config.autoForwardEnabled),
+          fromMe: fx.fromMe,
+          isGroup: fx.isGroup,
+          destinationJid: dest,
+          chatId: fx.sourceChatId,
+          senderJid: fx.senderJid,
+          kind: fx.kind,
+          text: fx.text,
+          mediaFilter: account.config.autoForwardMediaFilter ?? [],
+          textFilter: fx.textFilter ?? account.config.autoForwardTextFilter ?? '',
+          whitelist: lists.whitelist,
+          blacklist: lists.blacklist,
+          whitelistEnabled: lists.whitelist.length > 0,
+          blacklistEnabled: lists.blacklist.length > 0,
+        });
+        return {
+          ...resEval,
+          destinationJid: resEval.destinationJid ?? dest,
+        };
+      });
+      res.json({
+        simulated: true,
+        sentRealMessage: false,
+        enabled: Boolean(account.config.autoForwardEnabled),
+        sourceChatId: fx.sourceChatId,
+        skippedCurrentChatCount: targetsInput.filter((t) => t.type === 'current_chat').length,
+        evaluations,
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
   api.get('/accounts/:id/recovered-messages', (req: Request, res: Response) => {
     try {
       const accountId = sanitizeAccountId(String(req.params.id));
@@ -2301,11 +2523,15 @@ if (isDirectEntry) {
         console.log(
           `WA AGENT Console running at http://${bind.host === '0.0.0.0' ? 'localhost' : bind.host}:${PORT} (mode: ${bind.previewProxyMode ? 'preview-proxy' : 'local-only'})`
         );
+        // Auto-resume only paired, enabled accounts whose persisted desiredState === 'RUNNING'
+        void manager.autoResumeDesiredAccounts().catch((err) => {
+          console.warn('Auto-resume failed:', sanitizeErrorMessage(err));
+        });
       });
 
       const gracefulShutdown = async (signal: string) => {
-        console.log(`Received ${signal}; shutting down WA AGENT runtimes cleanly...`);
-        await manager.shutdownAll();
+        console.log(`Received ${signal}; suspending WA AGENT runtimes while preserving desiredState...`);
+        await manager.shutdownAll({ preserveDesiredState: true });
         server.close(() => process.exit(0));
         setTimeout(() => process.exit(0), 5000).unref();
       };

@@ -466,6 +466,51 @@ export class VortexDatabase {
         throw err;
       }
     }
+
+    // Migration v5 — additive & idempotent: persistent disk-backed avatar thumbnail cache column
+    if (!applied.has(5)) {
+      this.db.exec('BEGIN');
+      try {
+        const avCols = this.db.prepare('PRAGMA table_info(avatar_cache)').all() as Array<{ name: string }>;
+        if (!avCols.some((c) => c.name === 'local_file')) {
+          this.db.exec('ALTER TABLE avatar_cache ADD COLUMN local_file TEXT;');
+        }
+        recordStmt.run(5, Date.now());
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+
+    // Migration v6 — additive & idempotent: persistent desiredState & recovery metadata on accounts
+    if (!applied.has(6)) {
+      this.db.exec('BEGIN');
+      try {
+        const accCols = this.db.prepare('PRAGMA table_info(accounts)').all() as Array<{ name: string }>;
+        const names = new Set(accCols.map((c) => c.name));
+        if (!names.has('desired_state')) {
+          this.db.exec("ALTER TABLE accounts ADD COLUMN desired_state TEXT NOT NULL DEFAULT 'STOPPED';");
+        }
+        if (!names.has('last_connected_at')) {
+          this.db.exec('ALTER TABLE accounts ADD COLUMN last_connected_at INTEGER;');
+        }
+        if (!names.has('last_disconnect_reason')) {
+          this.db.exec('ALTER TABLE accounts ADD COLUMN last_disconnect_reason TEXT;');
+        }
+        if (!names.has('retry_count')) {
+          this.db.exec('ALTER TABLE accounts ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;');
+        }
+        if (!names.has('recovery_history_json')) {
+          this.db.exec("ALTER TABLE accounts ADD COLUMN recovery_history_json TEXT NOT NULL DEFAULT '[]';");
+        }
+        recordStmt.run(6, Date.now());
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
   }
 
   close(): void {
@@ -480,12 +525,28 @@ export class VortexDatabase {
     const id = String(row.id);
     const authDir = resolveSafeSubpath(this.dataDir, 'accounts', id, 'auth');
     const hasAuthState = fs.existsSync(path.join(authDir, 'creds.json'));
+    const rawDesired = String(row.desired_state || 'STOPPED').toUpperCase();
+    const desiredState = rawDesired === 'RUNNING' ? 'RUNNING' : 'STOPPED';
+    let recoveryHistory: AccountRecord['recoveryHistory'] = [];
+    try {
+      const parsedHist = JSON.parse(String(row.recovery_history_json || '[]'));
+      if (Array.isArray(parsedHist)) {
+        recoveryHistory = parsedHist.slice(0, 20);
+      }
+    } catch {
+      recoveryHistory = [];
+    }
     return {
       id,
       label: String(row.label),
       phoneNumber: row.phone_number ? String(row.phone_number) : null,
       enabled: Number(row.enabled) === 1,
       hasAuthState,
+      desiredState,
+      lastConnectedAt: row.last_connected_at ? Number(row.last_connected_at) : null,
+      lastDisconnectReason: row.last_disconnect_reason ? String(row.last_disconnect_reason) : null,
+      retryCount: Number(row.retry_count ?? 0) || 0,
+      recoveryHistory,
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
       config: { ...DEFAULT_ACCOUNT_CONFIG, ...parsedConfig },
@@ -559,6 +620,42 @@ export class VortexDatabase {
         accountId
       );
     return this.getAccount(accountId);
+  }
+
+  updateAccountRuntimeMeta(
+    accountId: string,
+    patch: {
+      desiredState?: 'RUNNING' | 'STOPPED';
+      lastConnectedAt?: number | null;
+      lastDisconnectReason?: string | null;
+      retryCount?: number;
+      recoveryHistory?: AccountRecord['recoveryHistory'];
+    }
+  ): void {
+    const sets: string[] = ['updated_at = ?'];
+    const args: Array<string | number | null> = [Date.now()];
+    if (patch.desiredState !== undefined) {
+      sets.push('desired_state = ?');
+      args.push(patch.desiredState);
+    }
+    if (patch.lastConnectedAt !== undefined) {
+      sets.push('last_connected_at = ?');
+      args.push(patch.lastConnectedAt);
+    }
+    if (patch.lastDisconnectReason !== undefined) {
+      sets.push('last_disconnect_reason = ?');
+      args.push(patch.lastDisconnectReason ? patch.lastDisconnectReason.slice(0, 400) : null);
+    }
+    if (patch.retryCount !== undefined) {
+      sets.push('retry_count = ?');
+      args.push(Math.max(0, Math.floor(patch.retryCount)));
+    }
+    if (patch.recoveryHistory !== undefined) {
+      sets.push('recovery_history_json = ?');
+      args.push(JSON.stringify(patch.recoveryHistory.slice(0, 20)));
+    }
+    args.push(accountId);
+    this.db.prepare(`UPDATE accounts SET ${sets.join(', ')} WHERE id = ?`).run(...args);
   }
 
   setAccountGeminiKey(accountId: string, apiKey: string | null): void {
@@ -766,6 +863,62 @@ export class VortexDatabase {
     return `${userPart.split(':')[0]}@${domain}`;
   }
 
+  private contactQualityScore(c: ContactRecord): number {
+    let score = 0;
+    const hasPhone = Boolean(canonicalizePhoneDigits(c.phoneNumber ?? '') || canonicalizePhoneDigits(c.jid));
+    if (c.isSaved && c.name?.trim()) score += 8;
+    else if (c.name?.trim()) score += 5;
+    if (hasPhone) score += 4;
+    if (c.notify?.trim()) score += 2;
+    if (c.verifiedName?.trim()) score += 2;
+    if (!c.jid.toLowerCase().endsWith('@lid')) score += 1;
+    return score;
+  }
+
+  /**
+   * Merge missing fields from secondary into primary ONLY when both rows refer to the exact
+   * same WhatsApp account identity (matching normalized LID or canonical phone number).
+   * Never merges unrelated people who happen to share a display name.
+   */
+  private mergeContactRecords(a: ContactRecord, b: ContactRecord): ContactRecord {
+    const aScore = this.contactQualityScore(a);
+    const bScore = this.contactQualityScore(b);
+    const primary = bScore > aScore || (bScore === aScore && b.updatedAt > a.updatedAt) ? b : a;
+    const secondary = primary === a ? b : a;
+
+    const pPhone = canonicalizePhoneDigits(primary.phoneNumber ?? primary.jid);
+    const sPhone = canonicalizePhoneDigits(secondary.phoneNumber ?? secondary.jid);
+    const pLid = this.normalizeLookupJid(primary.lid);
+    const sLid = this.normalizeLookupJid(secondary.lid);
+    const sameIdentity =
+      (Boolean(pLid) && pLid === sLid) ||
+      (Boolean(pPhone) && pPhone === sPhone) ||
+      this.normalizeLookupJid(primary.jid) === this.normalizeLookupJid(secondary.jid);
+
+    if (!sameIdentity) return primary;
+
+    return {
+      ...primary,
+      lid: primary.lid || secondary.lid,
+      phoneNumber: primary.phoneNumber || secondary.phoneNumber,
+      name: primary.name?.trim() ? primary.name : secondary.name,
+      notify: primary.notify?.trim() ? primary.notify : secondary.notify,
+      verifiedName: primary.verifiedName?.trim() ? primary.verifiedName : secondary.verifiedName,
+      isSaved: primary.isSaved || secondary.isSaved,
+      updatedAt: Math.max(primary.updatedAt, secondary.updatedAt),
+    };
+  }
+
+  private setBestContact(map: Map<string, ContactRecord>, key: string, candidate: ContactRecord): void {
+    if (!key) return;
+    const existing = map.get(key);
+    if (!existing) {
+      map.set(key, candidate);
+      return;
+    }
+    map.set(key, this.mergeContactRecords(existing, candidate));
+  }
+
   private loadContactsIndex(accountId: string): {
     byJid: Map<string, ContactRecord>;
     byLid: Map<string, ContactRecord>;
@@ -789,10 +942,15 @@ export class VortexDatabase {
         isSaved: Number(r.is_saved) === 1,
         updatedAt: Number(r.updated_at),
       };
-      byJid.set(this.normalizeLookupJid(rec.jid), rec);
-      if (rec.lid) byLid.set(this.normalizeLookupJid(rec.lid), rec);
+      const normJid = this.normalizeLookupJid(rec.jid);
+      this.setBestContact(byJid, normJid, rec);
+      if (rec.lid) {
+        this.setBestContact(byLid, this.normalizeLookupJid(rec.lid), rec);
+      } else if (normJid.endsWith('@lid')) {
+        this.setBestContact(byLid, normJid, rec);
+      }
       const phoneDigits = canonicalizePhoneDigits(rec.phoneNumber ?? rec.jid);
-      if (phoneDigits) byPhone.set(phoneDigits, rec);
+      if (phoneDigits) this.setBestContact(byPhone, phoneDigits, rec);
     }
     return { byJid, byLid, byPhone };
   }
@@ -800,11 +958,15 @@ export class VortexDatabase {
   private loadAvatarIndex(accountId: string): Map<string, { url: string | null; status: AvatarStatus }> {
     const map = new Map<string, { url: string | null; status: AvatarStatus }>();
     const rows = this.db
-      .prepare('SELECT jid, url, status FROM avatar_cache WHERE account_id = ?')
+      .prepare('SELECT jid, url, local_file, status FROM avatar_cache WHERE account_id = ?')
       .all(accountId) as Array<Record<string, unknown>>;
     for (const r of rows) {
+      const localFile = r.local_file ? String(r.local_file) : null;
+      const localUrl = localFile
+        ? `/api/accounts/${encodeURIComponent(accountId)}/avatar-file/${encodeURIComponent(localFile)}`
+        : null;
       map.set(this.normalizeLookupJid(String(r.jid)), {
-        url: r.url ? String(r.url) : null,
+        url: localUrl || (r.url ? String(r.url) : null),
         status: (String(r.status) as AvatarStatus) || 'unknown',
       });
     }
@@ -835,10 +997,39 @@ export class VortexDatabase {
     }
     const norm = this.normalizeLookupJid(jid);
     const phoneFromJid = canonicalizePhoneDigits(jid);
-    const contact =
-      idx.byJid.get(norm) ??
-      idx.byLid.get(norm) ??
-      (phoneFromJid ? idx.byPhone.get(phoneFromJid) : undefined);
+
+    // Collect ALL matching records across jid, lid, and canonical phone (never stop at an empty @lid stub!)
+    const candidates: ContactRecord[] = [];
+    const byJidHit = idx.byJid.get(norm);
+    if (byJidHit) candidates.push(byJidHit);
+    const byLidHit = idx.byLid.get(norm);
+    if (byLidHit && byLidHit !== byJidHit) candidates.push(byLidHit);
+    if (phoneFromJid) {
+      const byPhoneHit = idx.byPhone.get(phoneFromJid);
+      if (byPhoneHit && !candidates.includes(byPhoneHit)) candidates.push(byPhoneHit);
+    }
+    // Also chain from any candidate's resolved lid/phone to catch split stub + rich rows
+    for (const c of [...candidates]) {
+      if (c.lid) {
+        const linked = idx.byLid.get(this.normalizeLookupJid(c.lid));
+        if (linked && !candidates.includes(linked)) candidates.push(linked);
+      }
+      const cPhone = canonicalizePhoneDigits(c.phoneNumber ?? c.jid);
+      if (cPhone) {
+        const linked = idx.byPhone.get(cPhone);
+        if (linked && !candidates.includes(linked)) candidates.push(linked);
+      }
+    }
+
+    let contact: ContactRecord | undefined;
+    for (const c of candidates) {
+      if (!contact) {
+        contact = c;
+      } else {
+        const merged = this.mergeContactRecords(contact, c);
+        contact = merged;
+      }
+    }
 
     const phone =
       canonicalizePhoneDigits(contact?.phoneNumber ?? '') ||
@@ -846,12 +1037,14 @@ export class VortexDatabase {
       (contact?.jid ? canonicalizePhoneDigits(contact.jid) : '') ||
       null;
     const savedName = contact?.isSaved && contact.name?.trim() ? contact.name.trim() : null;
+    const rawLidDigits = norm.endsWith('@lid') ? norm.split('@')[0] : '';
     const cleanFallback =
       fallbackName &&
       !fallbackName.includes('@s.whatsapp.net') &&
       !fallbackName.includes('@lid') &&
       !fallbackName.includes('@g.us') &&
-      canonicalizePhoneDigits(fallbackName) !== phone
+      canonicalizePhoneDigits(fallbackName) !== phone &&
+      fallbackName.trim() !== rawLidDigits
         ? fallbackName.trim()
         : null;
     const profileName =
@@ -860,6 +1053,17 @@ export class VortexDatabase {
       (!contact?.isSaved && contact?.name?.trim() ? contact.name.trim() : null) ||
       cleanFallback ||
       null;
+
+    // Honest fallback when LID has no phone and no name yet — avoid exposing raw @lid suffix
+    if (!phone && !savedName && !profileName && norm.endsWith('@lid')) {
+      return {
+        phoneNumber: null,
+        contactName: null,
+        profileName: null,
+        isSavedContact: false,
+        displayLabel: 'Kontak WhatsApp (Belum Tersinkron)',
+      };
+    }
 
     const fmt = formatIdentityDisplayLabel({
       phoneNumber: phone,
@@ -879,24 +1083,38 @@ export class VortexDatabase {
   resolveLidToPhone(accountId: string, lid: string | null | undefined): string | null {
     if (!lid) return null;
     const norm = this.normalizeLookupJid(lid);
-    const row = this.db
-      .prepare('SELECT phone_number, jid FROM contacts WHERE account_id = ? AND (LOWER(lid) = ? OR LOWER(jid) = ?) LIMIT 1')
-      .get(accountId, norm, norm) as { phone_number: string | null; jid: string } | undefined;
-    if (!row) return null;
-    return canonicalizePhoneDigits(row.phone_number ?? '') || canonicalizePhoneDigits(row.jid) || null;
+    if (!norm) return null;
+    const rows = this.db
+      .prepare(
+        `SELECT phone_number, jid, is_saved, updated_at
+         FROM contacts
+         WHERE account_id = ? AND (LOWER(COALESCE(lid, '')) = ? OR LOWER(jid) = ?)
+         ORDER BY
+           CASE WHEN phone_number IS NOT NULL AND TRIM(phone_number) != '' THEN 0 ELSE 1 END,
+           CASE WHEN LOWER(jid) LIKE '%@s.whatsapp.net' THEN 0 ELSE 1 END,
+           CASE WHEN is_saved = 1 THEN 0 ELSE 1 END,
+           updated_at DESC`
+      )
+      .all(accountId, norm, norm) as Array<{ phone_number: string | null; jid: string }>;
+    for (const row of rows) {
+      const digits = canonicalizePhoneDigits(row.phone_number ?? '') || canonicalizePhoneDigits(row.jid);
+      if (digits) return digits;
+    }
+    return null;
   }
 
   getAvatarCache(
     accountId: string,
     jid: string
-  ): { url: string | null; status: AvatarStatus; fetchedAt: number; error: string | null } | null {
+  ): { url: string | null; localFile: string | null; status: AvatarStatus; fetchedAt: number; error: string | null } | null {
     const norm = this.normalizeLookupJid(jid);
     const row = this.db
-      .prepare('SELECT url, status, fetched_at, error FROM avatar_cache WHERE account_id = ? AND jid = ?')
+      .prepare('SELECT url, local_file, status, fetched_at, error FROM avatar_cache WHERE account_id = ? AND jid = ?')
       .get(accountId, norm) as Record<string, unknown> | undefined;
     if (!row) return null;
     return {
       url: row.url ? String(row.url) : null,
+      localFile: row.local_file ? String(row.local_file) : null,
       status: (String(row.status) as AvatarStatus) || 'unknown',
       fetchedAt: Number(row.fetched_at),
       error: row.error ? String(row.error) : null,
@@ -906,21 +1124,22 @@ export class VortexDatabase {
   upsertAvatarCache(
     accountId: string,
     jid: string,
-    data: { url: string | null; status: AvatarStatus; error?: string | null }
+    data: { url: string | null; localFile?: string | null; status: AvatarStatus; error?: string | null }
   ): void {
     const norm = this.normalizeLookupJid(jid);
     if (!norm) return;
     this.db
       .prepare(
-        `INSERT INTO avatar_cache (account_id, jid, url, status, error, fetched_at)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO avatar_cache (account_id, jid, url, local_file, status, error, fetched_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(account_id, jid) DO UPDATE SET
            url = excluded.url,
+           local_file = COALESCE(excluded.local_file, avatar_cache.local_file),
            status = excluded.status,
            error = excluded.error,
            fetched_at = excluded.fetched_at`
       )
-      .run(accountId, norm, data.url, data.status, data.error ?? null, Date.now());
+      .run(accountId, norm, data.url, data.localFile ?? null, data.status, data.error ?? null, Date.now());
   }
 
   invalidateAvatarCache(accountId: string, jid: string): void {
@@ -998,12 +1217,14 @@ export class VortexDatabase {
     opts?: {
       search?: string;
       filter?: 'ALL' | 'PRIVATE' | 'GROUP' | 'UNREAD' | 'UNREPLIED';
+      sort?: 'recent' | 'unread' | 'unreplied' | 'priority' | 'name';
       limit?: number;
       offset?: number;
     }
   ): { total: number; counts: ConversationCounts; items: ConversationSummary[] } {
     const limit = Math.max(1, Math.min(200, opts?.limit ?? 50));
     const offset = Math.max(0, opts?.offset ?? 0);
+    const sortMode = opts?.sort ?? 'recent';
     const rawSearch = opts?.search?.trim().toLowerCase() ?? '';
     const q = rawSearch ? `%${rawSearch}%` : null;
 
@@ -1017,7 +1238,7 @@ export class VortexDatabase {
         OR EXISTS (
           SELECT 1 FROM contacts ct
           WHERE ct.account_id = c.account_id
-            AND (ct.jid = c.chat_id OR ct.lid = c.chat_id)
+            AND (LOWER(ct.jid) = LOWER(c.chat_id) OR LOWER(COALESCE(ct.lid, '')) = LOWER(c.chat_id))
             AND (
               LOWER(COALESCE(ct.name, '')) LIKE ?
               OR LOWER(COALESCE(ct.notify, '')) LIKE ?
@@ -1074,6 +1295,20 @@ export class VortexDatabase {
       havingClause = 'HAVING last_incoming_at IS NOT NULL AND (last_outgoing_reply_at IS NULL OR last_incoming_at > last_outgoing_reply_at)';
     }
 
+    let orderClause = 'c.last_message_at DESC';
+    if (sortMode === 'unread') {
+      orderClause = 'unread_in_inbox_count DESC, c.last_message_at DESC';
+    } else if (sortMode === 'unreplied') {
+      orderClause =
+        'CASE WHEN last_incoming_at IS NOT NULL AND (last_outgoing_reply_at IS NULL OR last_incoming_at > last_outgoing_reply_at) THEN 0 ELSE 1 END ASC, c.last_message_at DESC';
+    } else if (sortMode === 'priority') {
+      orderClause =
+        'CASE WHEN unread_in_inbox_count > 0 AND last_incoming_at IS NOT NULL AND (last_outgoing_reply_at IS NULL OR last_incoming_at > last_outgoing_reply_at) THEN 0 WHEN unread_in_inbox_count > 0 THEN 1 WHEN last_incoming_at IS NOT NULL AND (last_outgoing_reply_at IS NULL OR last_incoming_at > last_outgoing_reply_at) THEN 2 ELSE 3 END ASC, c.last_message_at DESC';
+    }
+
+    const limitOffsetSql = sortMode === 'name' ? '' : 'LIMIT ? OFFSET ?';
+    const queryParams = sortMode === 'name' ? baseParams : [...baseParams, limit, offset];
+
     const filteredAggSql = `
       SELECT
         c.account_id,
@@ -1094,8 +1329,8 @@ export class VortexDatabase {
       WHERE ${filterWhere.join(' AND ')}
       GROUP BY c.account_id, c.chat_id
       ${havingClause}
-      ORDER BY c.last_message_at DESC
-      LIMIT ? OFFSET ?
+      ORDER BY ${orderClause}
+      ${limitOffsetSql}
     `;
 
     const totalSql = `
@@ -1113,53 +1348,202 @@ export class VortexDatabase {
       )
     `;
 
-    const rows = this.db.prepare(filteredAggSql).all(...baseParams, limit, offset) as Array<Record<string, unknown>>;
+    const rows = this.db.prepare(filteredAggSql).all(...queryParams) as Array<Record<string, unknown>>;
     const countRow = this.db.prepare(totalSql).get(...baseParams) as { cnt: number };
     const contactsIdx = this.loadContactsIndex(accountId);
     const avatarIdx = this.loadAvatarIndex(accountId);
 
+    const mapped = rows.map((r) => {
+      const chatId = String(r.chat_id);
+      const chatType = String(r.chat_type) as ConversationSummary['chatType'];
+      const isGroup = chatType === 'GROUP' || chatId.endsWith('@g.us');
+      const ident = this.resolveIdentityFromIndex(contactsIdx, chatId, String(r.display_name), isGroup);
+      const phoneJid = ident.phoneNumber ? `${ident.phoneNumber}@s.whatsapp.net` : '';
+      const av =
+        avatarIdx.get(this.normalizeLookupJid(chatId)) ??
+        (phoneJid ? avatarIdx.get(phoneJid) : undefined);
+      const lastIn = r.last_incoming_at !== null && r.last_incoming_at !== undefined ? Number(r.last_incoming_at) : null;
+      const lastOut = r.last_outgoing_reply_at !== null && r.last_outgoing_reply_at !== undefined ? Number(r.last_outgoing_reply_at) : null;
+      const isUnreplied = lastIn !== null && (lastOut === null || lastIn > lastOut);
+
+      return {
+        accountId: String(r.account_id),
+        chatId,
+        chatType,
+        displayName:
+          String(r.display_name || '').trim() &&
+          !String(r.display_name).includes('@s.whatsapp.net') &&
+          !String(r.display_name).includes('@lid')
+            ? String(r.display_name).trim()
+            : ident.displayLabel,
+        phoneNumber: ident.phoneNumber,
+        contactName: ident.contactName,
+        profileName: ident.profileName,
+        isSavedContact: ident.isSavedContact,
+        avatarUrl: av?.url ?? null,
+        avatarStatus: av?.status ?? 'unknown',
+        displayLabel: ident.displayLabel,
+        lastMessageText: String(r.last_message_text),
+        lastMessageKind: String(r.last_message_kind) as MessageKind,
+        lastMessageFromMe: Number(r.last_message_from_me) === 1,
+        lastMessageAt: Number(r.last_message_at),
+        lastIncomingAt: lastIn,
+        lastOutgoingReplyAt: lastOut,
+        isUnreplied,
+        messageCount: Number(r.message_count),
+        unreadInInboxCount: Number(r.unread_in_inbox_count ?? 0),
+        pendingReceiptCount: Number(r.pending_receipt_count ?? 0),
+      };
+    });
+
+    if (sortMode === 'name') {
+      mapped.sort((a, b) =>
+        a.displayLabel.localeCompare(b.displayLabel, 'id', { sensitivity: 'base' })
+      );
+      return {
+        total: Number(countRow.cnt),
+        counts,
+        items: mapped.slice(offset, offset + limit),
+      };
+    }
+
     return {
       total: Number(countRow.cnt),
       counts,
-      items: rows.map((r) => {
-        const chatId = String(r.chat_id);
-        const chatType = String(r.chat_type) as ConversationSummary['chatType'];
-        const isGroup = chatType === 'GROUP' || chatId.endsWith('@g.us');
-        const ident = this.resolveIdentityFromIndex(contactsIdx, chatId, String(r.display_name), isGroup);
-        const av = avatarIdx.get(this.normalizeLookupJid(chatId));
-        const lastIn = r.last_incoming_at !== null && r.last_incoming_at !== undefined ? Number(r.last_incoming_at) : null;
-        const lastOut = r.last_outgoing_reply_at !== null && r.last_outgoing_reply_at !== undefined ? Number(r.last_outgoing_reply_at) : null;
-        const isUnreplied = lastIn !== null && (lastOut === null || lastIn > lastOut);
+      items: mapped,
+    };
+  }
 
-        return {
-          accountId: String(r.account_id),
-          chatId,
-          chatType,
-          displayName:
-            String(r.display_name || '').trim() &&
-            !String(r.display_name).includes('@s.whatsapp.net') &&
-            !String(r.display_name).includes('@lid')
-              ? String(r.display_name).trim()
-              : ident.displayLabel,
-          phoneNumber: ident.phoneNumber,
-          contactName: ident.contactName,
-          profileName: ident.profileName,
-          isSavedContact: ident.isSavedContact,
-          avatarUrl: av?.url ?? null,
-          avatarStatus: av?.status ?? 'unknown',
-          displayLabel: ident.displayLabel,
-          lastMessageText: String(r.last_message_text),
-          lastMessageKind: String(r.last_message_kind) as MessageKind,
-          lastMessageFromMe: Number(r.last_message_from_me) === 1,
-          lastMessageAt: Number(r.last_message_at),
-          lastIncomingAt: lastIn,
-          lastOutgoingReplyAt: lastOut,
-          isUnreplied,
-          messageCount: Number(r.message_count),
-          unreadInInboxCount: Number(r.unread_in_inbox_count ?? 0),
-          pendingReceiptCount: Number(r.pending_receipt_count ?? 0),
-        };
-      }),
+  getAccountDiagnostics(accountId: string): {
+    accountId: string;
+    conversations: { total: number; lidChats: number; lidResolved: number; lidUnresolved: number; groups: number };
+    contacts: { total: number; saved: number; unsaved: number; emptyLidStubs: number };
+    messages: { total: number; automated: number; system: number };
+    avatars: { total: number; available: number; unavailable: number; restricted: number };
+    media: { total: number; availableLocal: number; totalBytes: number; statusesDownloaded: number };
+    automations: { rules: number; forwardLogs: number; recoveredMessages: number; accessRules: number };
+  } {
+    const convRows = this.db
+      .prepare('SELECT chat_id, chat_type, display_name FROM conversations WHERE account_id = ?')
+      .all(accountId) as Array<{ chat_id: string; chat_type: string; display_name: string }>;
+    const idx = this.loadContactsIndex(accountId);
+    let lidChats = 0;
+    let lidResolved = 0;
+    let groups = 0;
+    for (const c of convRows) {
+      if (c.chat_type === 'GROUP' || c.chat_id.endsWith('@g.us')) {
+        groups += 1;
+        continue;
+      }
+      if (c.chat_id.endsWith('@lid')) {
+        lidChats += 1;
+        const ident = this.resolveIdentityFromIndex(idx, c.chat_id, c.display_name, false);
+        if (ident.phoneNumber || ident.contactName || ident.profileName) {
+          lidResolved += 1;
+        }
+      }
+    }
+
+    const cRow = this.db
+      .prepare(
+        `SELECT
+          COUNT(*) AS total,
+          SUM(CASE WHEN is_saved = 1 THEN 1 ELSE 0 END) AS saved,
+          SUM(CASE WHEN is_saved = 0 THEN 1 ELSE 0 END) AS unsaved,
+          SUM(CASE WHEN LOWER(jid) LIKE '%@lid' AND (phone_number IS NULL OR TRIM(phone_number) = '') AND (name IS NULL OR TRIM(name) = '') AND (notify IS NULL OR TRIM(notify) = '') THEN 1 ELSE 0 END) AS stubs
+         FROM contacts WHERE account_id = ?`
+      )
+      .get(accountId) as Record<string, unknown>;
+
+    const mRow = this.db
+      .prepare(
+        `SELECT
+          COUNT(*) AS total,
+          SUM(CASE WHEN COALESCE(is_automated, 0) = 1 THEN 1 ELSE 0 END) AS automated,
+          SUM(CASE WHEN kind = 'SYSTEM' THEN 1 ELSE 0 END) AS system
+         FROM messages WHERE account_id = ?`
+      )
+      .get(accountId) as Record<string, unknown>;
+
+    const aRow = this.db
+      .prepare(
+        `SELECT
+          COUNT(*) AS total,
+          SUM(CASE WHEN status = 'available' THEN 1 ELSE 0 END) AS available,
+          SUM(CASE WHEN status = 'unavailable' THEN 1 ELSE 0 END) AS unavailable,
+          SUM(CASE WHEN status = 'restricted' THEN 1 ELSE 0 END) AS restricted
+         FROM avatar_cache WHERE account_id = ?`
+      )
+      .get(accountId) as Record<string, unknown>;
+
+    const medRow = this.db
+      .prepare(
+        `SELECT
+          COUNT(*) AS total,
+          SUM(CASE WHEN available = 1 THEN 1 ELSE 0 END) AS avail,
+          COALESCE(SUM(CASE WHEN available = 1 THEN size_bytes ELSE 0 END), 0) AS bytes
+         FROM media_items WHERE account_id = ?`
+      )
+      .get(accountId) as Record<string, unknown>;
+
+    const stRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM status_items WHERE account_id = ? AND downloaded = 1')
+      .get(accountId) as { cnt: number };
+
+    const ruleRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM automation_rules WHERE account_id = ?')
+      .get(accountId) as { cnt: number };
+
+    const fwdRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM auto_forward_logs WHERE account_id = ?')
+      .get(accountId) as { cnt: number };
+
+    const recRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM messages WHERE account_id = ? AND (is_deleted = 1 OR edited_from_text IS NOT NULL)')
+      .get(accountId) as { cnt: number };
+
+    const accRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM access_list_rules WHERE account_id = ?')
+      .get(accountId) as { cnt: number };
+
+    return {
+      accountId,
+      conversations: {
+        total: convRows.length,
+        lidChats,
+        lidResolved,
+        lidUnresolved: Math.max(0, lidChats - lidResolved),
+        groups,
+      },
+      contacts: {
+        total: Number(cRow.total ?? 0),
+        saved: Number(cRow.saved ?? 0),
+        unsaved: Number(cRow.unsaved ?? 0),
+        emptyLidStubs: Number(cRow.stubs ?? 0),
+      },
+      messages: {
+        total: Number(mRow.total ?? 0),
+        automated: Number(mRow.automated ?? 0),
+        system: Number(mRow.system ?? 0),
+      },
+      avatars: {
+        total: Number(aRow.total ?? 0),
+        available: Number(aRow.available ?? 0),
+        unavailable: Number(aRow.unavailable ?? 0),
+        restricted: Number(aRow.restricted ?? 0),
+      },
+      media: {
+        total: Number(medRow.total ?? 0),
+        availableLocal: Number(medRow.avail ?? 0),
+        totalBytes: Number(medRow.bytes ?? 0),
+        statusesDownloaded: Number(stRow.cnt ?? 0),
+      },
+      automations: {
+        rules: Number(ruleRow.cnt ?? 0),
+        forwardLogs: Number(fwdRow.cnt ?? 0),
+        recoveredMessages: Number(recRow.cnt ?? 0),
+        accessRules: Number(accRow.cnt ?? 0),
+      },
     };
   }
 

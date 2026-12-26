@@ -61,6 +61,7 @@ class JavetNodeRuntime(private val context: Context) {
                     process.env.NODE_ENV = 'production';
                     process.env.VORTEX_DATA_DIR = ${quoteJs(dataDir.absolutePath)};
                     process.env.VORTEX_MASTER_KEY = ${quoteJs(masterKey)};
+                    process.env.WA_AGENT_ANDROID_SERVICE = '1';
                     if (${quoteJs(ffmpegPath)}) process.env.FFMPEG_PATH = ${quoteJs(ffmpegPath)};
                     if (${quoteJs(ffprobePath)}) process.env.FFPROBE_PATH = ${quoteJs(ffprobePath)};
                 """.trimIndent()

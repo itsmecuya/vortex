@@ -15,10 +15,12 @@ import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import org.json.JSONObject
 import wa.agent.cuya.service.BotForegroundService
 
 /**
  * Origin-locked WebView dashboard loading the local WA AGENT server on 127.0.0.1:4822.
+ * Closing the WebView activity NEVER stops BotForegroundService.
  */
 class MainActivity : ComponentActivity() {
     private lateinit var webView: WebView
@@ -40,7 +42,7 @@ class MainActivity : ComponentActivity() {
             allowFileAccess = false
             allowContentAccess = false
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            userAgentString = "$userAgentString WaAgentAndroid/2.0.0"
+            userAgentString = "$userAgentString WaAgentAndroid/1.0.0"
         }
 
         webView.addJavascriptInterface(RestrictedNativeBridge(), "WaAgentNative")
@@ -83,6 +85,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startBotService() {
+        // Starts the local HTTP host so the Dashboard loads; Node respects each account's persisted desiredState.
         val intent = Intent(this, BotForegroundService::class.java)
         ContextCompat.startForegroundService(this, intent)
     }
@@ -90,12 +93,39 @@ class MainActivity : ComponentActivity() {
     private inner class RestrictedNativeBridge {
         @JavascriptInterface
         fun startService() {
+            BotForegroundService.setDesiredState(this@MainActivity, BotForegroundService.STATE_RUNNING)
             startBotService()
         }
 
         @JavascriptInterface
         fun stopService() {
-            stopService(Intent(this@MainActivity, BotForegroundService::class.java))
+            BotForegroundService.setDesiredState(this@MainActivity, BotForegroundService.STATE_STOPPED)
+            val stopIntent = Intent(this@MainActivity, BotForegroundService::class.java).apply {
+                action = BotForegroundService.ACTION_STOP
+            }
+            startService(stopIntent)
+        }
+
+        @JavascriptInterface
+        fun setDesiredRunning(running: Boolean) {
+            BotForegroundService.setDesiredState(
+                this@MainActivity,
+                if (running) BotForegroundService.STATE_RUNNING else BotForegroundService.STATE_STOPPED
+            )
+            if (running) {
+                startBotService()
+            }
+        }
+
+        @JavascriptInterface
+        fun getNativeRuntimeStatus(): String {
+            return JSONObject()
+                .put("platform", "android-api-${Build.VERSION.SDK_INT}")
+                .put("versionName", "1.0.0")
+                .put("packageId", "wa.agent.cuya")
+                .put("desiredState", BotForegroundService.getDesiredState(this@MainActivity))
+                .put("networkState", BotForegroundService.getLastNetworkState(this@MainActivity))
+                .toString()
         }
 
         @JavascriptInterface
@@ -103,6 +133,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        // Destroying the dashboard UI MUST NEVER stop the persistent BotForegroundService
         webView.destroy()
         super.onDestroy()
     }

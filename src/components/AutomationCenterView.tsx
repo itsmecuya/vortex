@@ -71,6 +71,8 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
   const [forwardTargets, setForwardTargets] = useState<ForwardTargetEntry[]>([]);
   const [forwardPickerOpen, setForwardPickerOpen] = useState(false);
   const [forwardTextFilter, setForwardTextFilter] = useState('');
+  const [dryRunResult, setDryRunResult] = useState<Awaited<ReturnType<typeof vortexApi.dryRunAutoForward>> | null>(null);
+  const [dryRunBusy, setDryRunBusy] = useState(false);
   const [storyKind, setStoryKind] = useState<'text' | 'image' | 'video'>('text');
   const [storyCaption, setStoryCaption] = useState('');
   const [storyFile, setStoryFile] = useState<File | null>(null);
@@ -585,21 +587,85 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
               placeholder={isId ? 'Filter kata kunci opsional' : 'Optional keyword filter'}
               className="w-full h-9 px-3 rounded-lg border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] text-xs"
             />
-            <GlassButton
-              onClick={() => {
-                const firstJid = forwardTargets.find((t) => t.type !== 'current_chat')?.value ?? '';
-                void patchConfig(
-                  {
-                    autoForwardTargets: forwardTargets,
-                    autoForwardDestinationJid: firstJid,
-                    autoForwardTextFilter: forwardTextFilter.trim(),
-                  },
-                  isId ? 'Tujuan penerusan pesan disimpan.' : 'Auto Forward destinations saved.'
-                );
-              }}
-            >
-              {isId ? 'Simpan Aturan' : 'Save Rule'}
-            </GlassButton>
+            <div className="flex flex-wrap gap-2">
+              <GlassButton
+                onClick={() => {
+                  const firstJid = forwardTargets.find((t) => t.type !== 'current_chat')?.value ?? '';
+                  void patchConfig(
+                    {
+                      autoForwardTargets: forwardTargets,
+                      autoForwardDestinationJid: firstJid,
+                      autoForwardTextFilter: forwardTextFilter.trim(),
+                    },
+                    isId ? 'Tujuan penerusan pesan disimpan.' : 'Auto Forward destinations saved.'
+                  );
+                }}
+              >
+                {isId ? 'Simpan Aturan' : 'Save Rule'}
+              </GlassButton>
+              <GlassButton
+                variant="secondary"
+                disabled={dryRunBusy}
+                onClick={async () => {
+                  setDryRunBusy(true);
+                  try {
+                    const res = await vortexApi.dryRunAutoForward(account.id, {
+                      kind: 'TEXT',
+                      text: forwardTextFilter.trim() ? `Pesan uji berisi ${forwardTextFilter.trim()}` : 'Contoh pesan simulasi lokal',
+                      targets: forwardTargets,
+                      textFilter: forwardTextFilter.trim(),
+                    });
+                    setDryRunResult(res);
+                  } catch (err) {
+                    setFeedback({
+                      kind: 'err',
+                      text: err instanceof Error ? err.message : isId ? 'Simulasi lokal gagal.' : 'Dry-run failed.',
+                    });
+                  } finally {
+                    setDryRunBusy(false);
+                  }
+                }}
+              >
+                {isId ? 'Uji Lokal (Simulasi)' : 'Test Locally (Dry-Run)'}
+              </GlassButton>
+            </div>
+            {dryRunResult && (
+              <div className="rounded-xl border border-[var(--md-outline-variant)] bg-[var(--md-surface-container-low)] p-3 space-y-1.5 text-[11px]">
+                <p className="font-semibold text-[var(--md-on-surface)]">
+                  {isId
+                    ? 'Hasil Simulasi Lokal (tidak mengirim pesan nyata)'
+                    : 'Local Simulation Result (no real message sent)'}
+                </p>
+                {!dryRunResult.enabled && (
+                  <p className="text-[var(--lg-warning-text)]">
+                    {isId ? 'Auto Forward sedang NONAKTIF — tidak ada pesan yang akan diteruskan.' : 'Auto Forward is OFF — nothing will be forwarded.'}
+                  </p>
+                )}
+                {dryRunResult.skippedCurrentChatCount > 0 && (
+                  <p className="text-[var(--md-on-surface-muted)]">
+                    {isId
+                      ? `${dryRunResult.skippedCurrentChatCount} tujuan "Chat Saat Ini" dilewati otomatis (anti-loop).`
+                      : `${dryRunResult.skippedCurrentChatCount} "Current Chat" target skipped (anti-loop).`}
+                  </p>
+                )}
+                {dryRunResult.evaluations.length === 0 ? (
+                  <p className="text-[var(--md-on-surface-muted)]">
+                    {isId ? 'Tidak ada tujuan aktif yang lolos validasi.' : 'No valid destinations resolved.'}
+                  </p>
+                ) : (
+                  dryRunResult.evaluations.map((ev, i) => (
+                    <div key={`${ev.destinationJid}-${i}`} className="flex items-center justify-between gap-2 font-mono">
+                      <span className="truncate text-[var(--md-on-surface)]">
+                        {(ev.destinationJid ?? '—').replace('@s.whatsapp.net', '').replace('@g.us', ' (Grup)')}
+                      </span>
+                      <span className={ev.forward ? 'text-[var(--lg-success-text)]' : 'text-[var(--md-on-surface-muted)]'}>
+                        {ev.forward ? 'FORWARD' : ev.reason}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
             <ForwardDestinationDialog
               open={forwardPickerOpen}
               language={language}

@@ -1,5 +1,9 @@
 export type ReadReceiptPolicy = 'never' | 'manual' | 'auto_commands' | 'auto_all';
 
+export type DesiredRuntimeState = 'RUNNING' | 'STOPPED';
+export type NetworkState = 'online' | 'offline' | 'wifi' | 'cellular' | 'unknown';
+export type HostServiceState = 'running' | 'stopped' | 'server_process';
+
 export type ConnectionState =
   | 'STOPPED'
   | 'INITIALIZING'
@@ -8,6 +12,8 @@ export type ConnectionState =
   | 'CONNECTING'
   | 'CONNECTED'
   | 'RECONNECTING'
+  | 'WAITING_FOR_NETWORK'
+  | 'RECOVERING'
   | 'DISCONNECTED'
   | 'LOGGED_OUT'
   | 'AUTH_INVALID'
@@ -34,7 +40,18 @@ export interface ReconnectHistoryEventDto {
   code: number | null;
   category: DisconnectCategory;
   reason: string;
-  action: 'reconnect' | 'restart_immediate' | 'stop_logged_out' | 'stop_auth_invalid' | 'stop_replaced' | 'crash_locked' | 'crash_cooldown_reset';
+  action:
+    | 'reconnect'
+    | 'restart_immediate'
+    | 'stop_logged_out'
+    | 'stop_auth_invalid'
+    | 'stop_replaced'
+    | 'crash_locked'
+    | 'crash_cooldown_reset'
+    | 'network_offline'
+    | 'network_recovered'
+    | 'auto_resume'
+    | 'explicit_stop';
   delayMs: number | null;
 }
 
@@ -190,8 +207,11 @@ export interface AccountRuntimeDto {
   accountId: string;
   label: string;
   phoneNumber: string | null;
+  desiredState: DesiredRuntimeState;
   state: ConnectionState;
   sessionHealth: SessionHealth;
+  networkState: NetworkState;
+  serviceState: HostServiceState;
   connectedJid: string | null;
   qrDataUrl: string | null;
   qrRaw: string | null;
@@ -692,10 +712,33 @@ export const vortexApi = {
       method: 'DELETE',
     }),
 
-  startAccount: (accountId: string, resetCrashLock = false) =>
-    requestJson<{ runtime: AccountRuntimeDto }>(`/api/accounts/${encodeURIComponent(accountId)}/start`, {
+  startAccount: async (accountId: string, resetCrashLock = false) => {
+    const res = await requestJson<{ runtime: AccountRuntimeDto }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/start`,
+      { method: 'POST', body: JSON.stringify({ resetCrashLock }) }
+    );
+    try {
+      (window as unknown as { WaAgentNative?: { setDesiredRunning?: (v: boolean) => void } })
+        .WaAgentNative?.setDesiredRunning?.(true);
+    } catch {
+      // ignore outside Android WebView
+    }
+    return res;
+  },
+
+  runtimeHealth: () =>
+    requestJson<{
+      networkState: NetworkState;
+      serviceState: HostServiceState;
+      autoResumeEnabled: boolean;
+      connectedCount: number;
+      runningDesiredCount: number;
+    }>('/api/system/runtime-health'),
+
+  setNetworkState: (state: NetworkState) =>
+    requestJson<{ networkState: NetworkState; affectedAccounts: number }>('/api/system/network-state', {
       method: 'POST',
-      body: JSON.stringify({ resetCrashLock }),
+      body: JSON.stringify({ state }),
     }),
 
   stopAccount: (accountId: string) =>
@@ -787,11 +830,18 @@ export const vortexApi = {
 
   listChats: (
     accountId: string,
-    opts?: { search?: string; filter?: 'ALL' | 'PRIVATE' | 'GROUP' | 'UNREAD' | 'UNREPLIED'; limit?: number; offset?: number }
+    opts?: {
+      search?: string;
+      filter?: 'ALL' | 'PRIVATE' | 'GROUP' | 'UNREAD' | 'UNREPLIED';
+      sort?: 'recent' | 'unread' | 'unreplied' | 'priority' | 'name';
+      limit?: number;
+      offset?: number;
+    }
   ) => {
     const qs = new URLSearchParams();
     if (opts?.search) qs.set('search', opts.search);
     if (opts?.filter) qs.set('filter', opts.filter);
+    if (opts?.sort) qs.set('sort', opts.sort);
     if (opts?.limit) qs.set('limit', String(opts.limit));
     if (opts?.offset) qs.set('offset', String(opts.offset));
     return requestJson<{
@@ -802,6 +852,87 @@ export const vortexApi = {
       readReceiptStatus: StudioReadReceiptStatusDto;
     }>(`/api/accounts/${encodeURIComponent(accountId)}/chats?${qs.toString()}`);
   },
+
+  getDiagnostics: (accountId: string) =>
+    requestJson<{
+      accountId: string;
+      conversations: { total: number; lidChats: number; lidResolved: number; lidUnresolved: number; groups: number };
+      contacts: { total: number; saved: number; unsaved: number; emptyLidStubs: number };
+      messages: { total: number; automated: number; system: number };
+      avatars: { total: number; available: number; unavailable: number; restricted: number };
+      media: { total: number; availableLocal: number; totalBytes: number; statusesDownloaded: number };
+      automations: { rules: number; forwardLogs: number; recoveredMessages: number; accessRules: number };
+      storage: { dbSizeBytes: number; authFiles: number; avatarDiskCount: number; avatarDiskBytes: number };
+      runtime: {
+        state: string;
+        sessionHealth: string;
+        hasAuthState: boolean;
+        readReceiptPolicy: string;
+        connectedAt: number | null;
+        totalReconnects: number;
+      };
+      ai: {
+        available: boolean;
+        provider: 'gemini' | 'none';
+        reason: string;
+        capabilities: Record<string, boolean>;
+        requiresExplicitSendApproval: boolean;
+      };
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/diagnostics`),
+
+  getUpdateStatus: () =>
+    requestJson<{
+      app: {
+        currentVersion: string;
+        currentVersionCode: number;
+        latestVersion: string | null;
+        updateAvailable: boolean;
+        status: 'unconfigured' | 'up_to_date' | 'update_available' | 'check_failed';
+        source: string | null;
+        notes: string | null;
+      };
+      plugins: {
+        bundledCount: number;
+        commandCount: number;
+        updateAvailable: boolean;
+        status: 'bundled_local' | 'unconfigured';
+        notes: string;
+      };
+      autoDownloadEnabled: false;
+      autoInstallEnabled: false;
+      checkedAt: number;
+    }>('/api/system/updates'),
+
+  getAiStatus: (accountId: string) =>
+    requestJson<{
+      available: boolean;
+      provider: 'gemini' | 'none';
+      reason: string;
+      capabilities: Record<string, boolean>;
+      requiresExplicitSendApproval: boolean;
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/ai-status`),
+
+  dryRunAutoForward: (
+    accountId: string,
+    payload: {
+      sourceChatId?: string;
+      kind?: 'TEXT' | 'IMAGE' | 'VIDEO' | 'AUDIO' | 'DOCUMENT' | 'STICKER' | 'GIF' | 'VOICE_NOTE';
+      text?: string;
+      targets?: Array<{ type: 'current_chat' | 'contact' | 'phone' | 'group'; value: string; label: string; phone?: string }>;
+      textFilter?: string;
+    }
+  ) =>
+    requestJson<{
+      simulated: boolean;
+      sentRealMessage: boolean;
+      enabled: boolean;
+      sourceChatId: string;
+      skippedCurrentChatCount: number;
+      evaluations: Array<{ destinationJid: string | null; forward: boolean; reason: string }>;
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/auto-forward/dry-run`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   getAvatar: (accountId: string, jid: string, refresh = false) =>
     requestJson<{ url: string | null; status: AvatarStatusDto; cached: boolean }>(

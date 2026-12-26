@@ -1,5 +1,11 @@
 export type ReadReceiptPolicy = 'never' | 'manual' | 'auto_commands' | 'auto_all';
 
+export type DesiredRuntimeState = 'RUNNING' | 'STOPPED';
+
+export type NetworkState = 'online' | 'offline' | 'wifi' | 'cellular' | 'unknown';
+
+export type HostServiceState = 'running' | 'stopped' | 'server_process';
+
 export type ConnectionState =
   | 'STOPPED'
   | 'INITIALIZING'
@@ -8,6 +14,8 @@ export type ConnectionState =
   | 'CONNECTING'
   | 'CONNECTED'
   | 'RECONNECTING'
+  | 'WAITING_FOR_NETWORK'
+  | 'RECOVERING'
   | 'DISCONNECTED'
   | 'LOGGED_OUT'
   | 'AUTH_INVALID'
@@ -61,7 +69,18 @@ export interface ReconnectHistoryEvent {
   code: number | null;
   category: DisconnectCategory;
   reason: string;
-  action: 'reconnect' | 'restart_immediate' | 'stop_logged_out' | 'stop_auth_invalid' | 'stop_replaced' | 'crash_locked' | 'crash_cooldown_reset';
+  action:
+    | 'reconnect'
+    | 'restart_immediate'
+    | 'stop_logged_out'
+    | 'stop_auth_invalid'
+    | 'stop_replaced'
+    | 'crash_locked'
+    | 'crash_cooldown_reset'
+    | 'network_offline'
+    | 'network_recovered'
+    | 'auto_resume'
+    | 'explicit_stop';
   delayMs: number | null;
 }
 
@@ -274,6 +293,11 @@ export interface AccountRecord {
   phoneNumber: string | null;
   enabled: boolean;
   hasAuthState: boolean;
+  desiredState: DesiredRuntimeState;
+  lastConnectedAt: number | null;
+  lastDisconnectReason: string | null;
+  retryCount: number;
+  recoveryHistory: ReconnectHistoryEvent[];
   createdAt: number;
   updatedAt: number;
   config: AccountConfig;
@@ -285,8 +309,11 @@ export interface AccountRuntimeSnapshot {
   accountId: string;
   label: string;
   phoneNumber: string | null;
+  desiredState: DesiredRuntimeState;
   state: ConnectionState;
   sessionHealth: SessionHealth;
+  networkState: NetworkState;
+  serviceState: HostServiceState;
   connectedJid: string | null;
   qrDataUrl: string | null;
   qrRaw: string | null;

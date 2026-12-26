@@ -501,3 +501,224 @@ test('resolveAutoForwardDestinations: multi-target, Indonesian phone normalizati
   });
   assert.deepEqual(legacyOnly, ['628172300004@s.whatsapp.net']);
 });
+
+test('LID stub-row resolution: rich record beats empty @lid stub across 294 pairs and preserves Developer authority', () => {
+  const dir = makeTempDir('wa-agent-lid-test-');
+  try {
+    const db = new VortexDatabase(dir);
+    createAccount(db, 'acc-lid', 'LID Test');
+    const base = 1_750_000_000_000;
+
+    // Seed Developer split stub + rich record (exact shape found on live WhatsApp DB)
+    db.upsertContact({
+      accountId: 'acc-lid',
+      jid: '97406284726375@lid',
+      lid: '97406284726375@lid',
+      phoneNumber: null,
+      name: null,
+      notify: null,
+      verifiedName: null,
+      isSaved: false,
+    });
+    db.upsertContact({
+      accountId: 'acc-lid',
+      jid: '628172300004@s.whatsapp.net',
+      lid: '97406284726375@lid',
+      phoneNumber: '628172300004',
+      name: 'SURYA ALFARIZKY XL PRIO',
+      notify: '{ITSME.CUYA}',
+      verifiedName: null,
+      isSaved: true,
+    });
+    // Cache avatar under phone JID — @lid chat must resolve it too
+    db.upsertAvatarCache('acc-lid', '628172300004@s.whatsapp.net', {
+      url: 'https://example.com/dev.jpg',
+      status: 'available',
+    });
+    db.upsertMessage({
+      id: 'm-dev-lid',
+      accountId: 'acc-lid',
+      chatId: '97406284726375@lid',
+      chatType: 'PRIVATE',
+      displayName: '97406284726375',
+      waMessageId: 'wa-dev-lid',
+      senderJid: '97406284726375@lid',
+      senderName: '',
+      fromMe: false,
+      isGroup: false,
+      kind: 'TEXT',
+      text: 'Pesan dari LID developer',
+      timestampMs: base + 10_000,
+    });
+
+    // Seed 293 additional split @lid stub + rich pairs (total 294 pairs)
+    for (let i = 1; i < 294; i++) {
+      const lid = `${200000000000 + i}@lid`;
+      const phone = `6285000${String(i).padStart(5, '0')}`;
+      // Insert empty stub FIRST and rich record SECOND (also reverse order covered)
+      db.upsertContact({
+        accountId: 'acc-lid',
+        jid: lid,
+        lid,
+        phoneNumber: null,
+        name: null,
+        notify: null,
+        verifiedName: null,
+        isSaved: false,
+      });
+      db.upsertContact({
+        accountId: 'acc-lid',
+        jid: `${phone}@s.whatsapp.net`,
+        lid,
+        phoneNumber: phone,
+        name: i % 2 === 0 ? `Kontak LID ${i}` : null,
+        notify: `Profil WA ${i}`,
+        verifiedName: null,
+        isSaved: i % 2 === 0,
+      });
+      db.upsertMessage({
+        id: `m-lid-${i}`,
+        accountId: 'acc-lid',
+        chatId: lid,
+        chatType: 'PRIVATE',
+        displayName: lid.split('@')[0],
+        waMessageId: `wa-lid-${i}`,
+        senderJid: lid,
+        senderName: '',
+        fromMe: false,
+        isGroup: false,
+        kind: 'TEXT',
+        text: `Pesan ke-${i}`,
+        timestampMs: base + i,
+      });
+    }
+
+    // Seed 1 genuinely unresolved @lid stub
+    db.upsertContact({
+      accountId: 'acc-lid',
+      jid: '999999999999@lid',
+      lid: '999999999999@lid',
+      phoneNumber: null,
+      name: null,
+      notify: null,
+      verifiedName: null,
+      isSaved: false,
+    });
+    db.upsertMessage({
+      id: 'm-lid-unres',
+      accountId: 'acc-lid',
+      chatId: '999999999999@lid',
+      chatType: 'PRIVATE',
+      displayName: '999999999999',
+      waMessageId: 'wa-lid-unres',
+      senderJid: '999999999999@lid',
+      senderName: '',
+      fromMe: false,
+      isGroup: false,
+      kind: 'TEXT',
+      text: 'Belum tersinkron',
+      timestampMs: base,
+    });
+
+    // Two distinct people sharing the exact same display name MUST NOT merge
+    db.upsertContact({
+      accountId: 'acc-lid',
+      jid: '6281111110001@s.whatsapp.net',
+      lid: null,
+      phoneNumber: '6281111110001',
+      name: 'Budi',
+      notify: 'Budi Satu',
+      verifiedName: null,
+      isSaved: true,
+    });
+    db.upsertContact({
+      accountId: 'acc-lid',
+      jid: '6281111110002@s.whatsapp.net',
+      lid: null,
+      phoneNumber: '6281111110002',
+      name: 'Budi',
+      notify: 'Budi Dua',
+      verifiedName: null,
+      isSaved: true,
+    });
+    db.upsertMessage({
+      id: 'm-budi-1',
+      accountId: 'acc-lid',
+      chatId: '6281111110001@s.whatsapp.net',
+      chatType: 'PRIVATE',
+      displayName: 'Budi',
+      waMessageId: 'wa-budi-1',
+      senderJid: '6281111110001@s.whatsapp.net',
+      senderName: 'Budi',
+      fromMe: false,
+      isGroup: false,
+      kind: 'TEXT',
+      text: 'Halo 1',
+      timestampMs: base + 1,
+    });
+    db.upsertMessage({
+      id: 'm-budi-2',
+      accountId: 'acc-lid',
+      chatId: '6281111110002@s.whatsapp.net',
+      chatType: 'PRIVATE',
+      displayName: 'Budi',
+      waMessageId: 'wa-budi-2',
+      senderJid: '6281111110002@s.whatsapp.net',
+      senderName: 'Budi',
+      fromMe: false,
+      isGroup: false,
+      kind: 'TEXT',
+      text: 'Halo 2',
+      timestampMs: base + 2,
+    });
+
+    // Verify Developer LID resolution & authority
+    const devPhone = db.resolveLidToPhone('acc-lid', '97406284726375@lid');
+    assert.equal(devPhone, '628172300004');
+    const devAuth = resolveSenderAuthority({
+      senderJid: '97406284726375@lid',
+      resolvedPhoneDigits: devPhone,
+      isFromMe: false,
+      config: { ...DEFAULT_ACCOUNT_CONFIG, ownerNumber: '628000000000' },
+    });
+    assert.equal(devAuth.isDeveloper, true);
+    assert.equal(devAuth.isOwner, true);
+    assert.equal(devAuth.role, 'developer');
+
+    // Verify diagnostics counts ALL 294 resolved LIDs and 1 unresolved
+    const diag = db.getAccountDiagnostics('acc-lid');
+    assert.equal(diag.conversations.lidChats, 295);
+    assert.equal(diag.conversations.lidResolved, 294);
+    assert.equal(diag.conversations.lidUnresolved, 1);
+
+    // Verify conversation list resolves Developer label + cross-key avatar + honest fallback
+    const devChat = db.listConversations('acc-lid', { search: '628172300004', limit: 10 }).items[0];
+    assert.equal(devChat.displayLabel, '628172300004 SURYA ALFARIZKY XL PRIO');
+    assert.equal(devChat.avatarUrl, 'https://example.com/dev.jpg');
+    assert.equal(devChat.avatarStatus, 'available');
+
+    const unresChat = db.listConversations('acc-lid', { search: 'Belum tersinkron', limit: 5 }).items[0];
+    assert.equal(unresChat.displayLabel, 'Kontak WhatsApp (Belum Tersinkron)');
+    assert.ok(!unresChat.displayLabel.includes('@lid'));
+
+    // Verify same-name contacts remain separate
+    const budiChats = db.listConversations('acc-lid', { search: 'Budi', limit: 10 }).items;
+    assert.equal(budiChats.length, 2);
+    assert.notEqual(budiChats[0].phoneNumber, budiChats[1].phoneNumber);
+
+    // Verify sort modes
+    const byName = db.listConversations('acc-lid', { sort: 'name', limit: 10 });
+    assert.equal(byName.items.length, 10);
+    assert.ok(
+      (byName.items[0].displayLabel ?? '').localeCompare(byName.items[1].displayLabel ?? '', 'id', {
+        sensitivity: 'base',
+      }) <= 0
+    );
+    const byPriority = db.listConversations('acc-lid', { sort: 'priority', limit: 10 });
+    assert.equal(byPriority.items.length, 10);
+
+    db.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

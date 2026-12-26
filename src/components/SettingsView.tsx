@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Download, EyeOff, Moon, RefreshCw, RotateCcw, Save, Sun, Upload } from 'lucide-react';
+import { Activity, AlertTriangle, Download, EyeOff, Moon, RefreshCw, RotateCcw, Save, Sun, Upload, Users, X } from 'lucide-react';
 import {
   APP_IDENTITY,
   type BotRuntimeConfig,
@@ -12,6 +12,7 @@ import {
   vortexApi,
   type AccountConfigDto,
   type AccountWithRuntimeDto,
+  type ContactListItemDto,
   type ViewOnceStatusResponseDto,
 } from '../core/apiClient';
 import {
@@ -78,16 +79,58 @@ export function SettingsView({
   const [voCustomJid, setVoCustomJid] = useState('');
   const [voOwnerNumber, setVoOwnerNumber] = useState('');
   const [voSaveEmojis, setVoSaveEmojis] = useState('💾');
+  const [ownerPickerOpen, setOwnerPickerOpen] = useState(false);
+  const [ownerSearch, setOwnerSearch] = useState('');
+  const [ownerContacts, setOwnerContacts] = useState<ContactListItemDto[]>([]);
+  const [diagnostics, setDiagnostics] = useState<Awaited<ReturnType<typeof vortexApi.getDiagnostics>> | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<Awaited<ReturnType<typeof vortexApi.getUpdateStatus>> | null>(null);
+
+  const formatDiskBytes = (bytes: number): string => {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  };
+
+  const isPlaceholderOwner = (num: string): boolean => {
+    const digits = num.replace(/\D+/g, '');
+    return !digits || digits === '628000000000' || digits === '6281234567890' || digits === '628123456789';
+  };
+
+  useEffect(() => {
+    if (!ownerPickerOpen || !accountId) return;
+    let cancelled = false;
+    const t = window.setTimeout(() => {
+      void vortexApi
+        .listContacts(accountId, { filter: 'saved', search: ownerSearch.trim() || undefined, limit: 25 })
+        .then((res) => {
+          if (!cancelled) setOwnerContacts((res.items ?? res.contacts ?? []).filter((c) => Boolean(c.phoneNumber)));
+        })
+        .catch(() => {
+          if (!cancelled) setOwnerContacts([]);
+        });
+    }, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
+  }, [ownerPickerOpen, ownerSearch, accountId]);
 
   const refreshVoStatus = useCallback(async () => {
     if (!accountId) {
       setVoStatus(null);
+      setDiagnostics(null);
       return;
     }
     setVoLoading(true);
     try {
-      const data = await vortexApi.getViewOnceStatus(accountId);
+      const [data, diag, upd] = await Promise.all([
+        vortexApi.getViewOnceStatus(accountId),
+        vortexApi.getDiagnostics(accountId).catch(() => null),
+        vortexApi.getUpdateStatus().catch(() => null),
+      ]);
       setVoStatus(data);
+      setDiagnostics(diag);
+      setUpdateStatus(upd);
     } catch {
       setVoStatus(null);
     } finally {
@@ -402,18 +445,84 @@ export function SettingsView({
                 />
 
                 {voDestMode === 'OWNER_DM' && (
-                  <div>
-                    <label htmlFor="vo-owner-num" className="block text-xs text-[var(--md-on-surface-variant)] mb-1">
-                      {isId ? 'Nomor Pemilik (Format Internasional)' : 'Owner Number (International Format)'}
-                    </label>
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="vo-owner-num" className="block text-xs text-[var(--md-on-surface-variant)]">
+                        {isId ? 'Nomor Pemilik (Format Biasa / Internasional)' : 'Owner Number (Local or International)'}
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setOwnerPickerOpen((v) => !v)}
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--md-primary)] hover:underline cursor-pointer"
+                      >
+                        <Users className="h-3 w-3" />
+                        <span>{isId ? 'Pilih dari Kontak' : 'Pick Contact'}</span>
+                      </button>
+                    </div>
                     <input
                       id="vo-owner-num"
                       type="tel"
                       value={voOwnerNumber}
                       onChange={(e) => setVoOwnerNumber(e.target.value)}
-                      placeholder="628xxxxxxxxxx"
+                      placeholder="08xxxxxxxxxx / 628xxxxxxxxxx"
                       className="w-full rounded-xl border border-[var(--lg-glass-border-strong)] bg-[var(--md-surface-container-low)] px-3 py-2 text-sm font-mono text-[var(--md-on-surface)]"
                     />
+                    {isPlaceholderOwner(voOwnerNumber) && (
+                      <p className="flex items-start gap-1.5 text-[11px] text-[var(--lg-warning-text)]">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                        <span>
+                          {isId
+                            ? 'Nomor pemilik masih placeholder/kosong. Notifikasi privat (Anti-Delete/Edit/Startup) tidak akan dikirim ke nomor ini sampai Anda mengisi nomor pemilik yang sah.'
+                            : 'Owner number is still a placeholder or empty. Private notifications will not be sent here until a valid owner number is saved.'}
+                        </span>
+                      </p>
+                    )}
+                    {ownerPickerOpen && (
+                      <div className="rounded-xl border border-[var(--md-outline-variant)] bg-[var(--md-surface-container-low)] p-2.5 space-y-2">
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="search"
+                            value={ownerSearch}
+                            onChange={(e) => setOwnerSearch(e.target.value)}
+                            placeholder={isId ? 'Cari nama atau nomor kontak…' : 'Search contact name or number…'}
+                            className="flex-1 h-8 px-2.5 rounded-lg border border-[var(--md-outline-variant)] bg-[var(--md-surface)] text-xs text-[var(--md-on-surface)]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setOwnerPickerOpen(false)}
+                            className="p-1 text-[var(--md-on-surface-muted)] hover:text-[var(--md-on-surface)] cursor-pointer"
+                            aria-label={isId ? 'Tutup pemilih kontak' : 'Close contact picker'}
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                        <div className="max-h-40 overflow-y-auto divide-y divide-[var(--md-outline-variant)]">
+                          {ownerContacts.length === 0 ? (
+                            <p className="py-2 text-[11px] text-[var(--md-on-surface-muted)]">
+                              {isId ? 'Tidak ada kontak tersimpan yang cocok.' : 'No matching saved contacts.'}
+                            </p>
+                          ) : (
+                            ownerContacts.map((c) => (
+                              <button
+                                key={c.jid}
+                                type="button"
+                                onClick={() => {
+                                  if (c.phoneNumber) {
+                                    setVoOwnerNumber(c.phoneNumber);
+                                    setOwnerPickerOpen(false);
+                                  }
+                                }}
+                                className="w-full py-1.5 px-1.5 text-left hover:bg-[var(--md-surface-container)] rounded-lg cursor-pointer"
+                              >
+                                <p className="text-xs font-medium text-[var(--md-on-surface)] truncate">
+                                  {c.displayLabel || c.name || c.phoneNumber}
+                                </p>
+                              </button>
+                            ))
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -503,6 +612,74 @@ export function SettingsView({
                     </p>
                   ))}
                 </div>
+              </div>
+            )}
+            {diagnostics && (
+              <div className="rounded-xl border border-[var(--md-outline-variant)] bg-[var(--md-surface-container-low)] p-3 space-y-2">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--md-on-surface-muted)]">
+                  <Activity className="h-3.5 w-3.5 text-[var(--md-primary)]" />
+                  <span>{isId ? 'Diagnostik Sesi & Identitas (Data Aktual)' : 'Session & Identity Diagnostics (Live)'}</span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                  <div className="rounded-lg bg-[var(--md-surface)] p-2 border border-[var(--md-outline-variant)]">
+                    <p className="text-[10px] text-[var(--md-on-surface-muted)]">{isId ? 'LID Terpetakan' : 'LID Resolved'}</p>
+                    <p className="font-semibold tabular-nums text-[var(--md-on-surface)]">
+                      {diagnostics.conversations.lidResolved}/{diagnostics.conversations.lidChats}
+                    </p>
+                  </div>
+                  <div className="rounded-lg bg-[var(--md-surface)] p-2 border border-[var(--md-outline-variant)]">
+                    <p className="text-[10px] text-[var(--md-on-surface-muted)]">{isId ? 'Kontak Tersimpan' : 'Saved Contacts'}</p>
+                    <p className="font-semibold tabular-nums text-[var(--md-on-surface)]">
+                      {diagnostics.contacts.saved}/{diagnostics.contacts.total}
+                    </p>
+                  </div>
+                  <div className="rounded-lg bg-[var(--md-surface)] p-2 border border-[var(--md-outline-variant)]">
+                    <p className="text-[10px] text-[var(--md-on-surface-muted)]">{isId ? 'Cache Avatar Disk' : 'Avatar Disk Cache'}</p>
+                    <p className="font-semibold tabular-nums text-[var(--md-on-surface)]">
+                      {diagnostics.storage.avatarDiskCount} ({formatDiskBytes(diagnostics.storage.avatarDiskBytes)})
+                    </p>
+                    <p className="text-[10px] text-[var(--md-on-surface-muted)] tabular-nums">
+                      {diagnostics.avatars.available}/{diagnostics.avatars.total} {isId ? 'tersedia' : 'available'}
+                    </p>
+                  </div>
+                  <div className="rounded-lg bg-[var(--md-surface)] p-2 border border-[var(--md-outline-variant)]">
+                    <p className="text-[10px] text-[var(--md-on-surface-muted)]">{isId ? 'Status AI Opsional' : 'Optional AI'}</p>
+                    <p className={`font-semibold ${diagnostics.ai.available ? 'text-[var(--lg-success-text)]' : 'text-[var(--md-on-surface-muted)]'}`}>
+                      {diagnostics.ai.available ? (isId ? 'Aktif (Gemini)' : 'Available (Gemini)') : (isId ? 'Nonaktif (opsional)' : 'Unavailable (optional)')}
+                    </p>
+                  </div>
+                </div>
+                {updateStatus && (
+                  <div className="rounded-lg bg-[var(--md-surface)] p-2.5 border border-[var(--md-outline-variant)] text-[11px] flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="font-semibold text-[var(--md-on-surface)]">
+                        {isId ? 'Pembaruan Resmi:' : 'Official Updates:'}{' '}
+                        <span className="font-mono">v{updateStatus.app.currentVersion}</span>
+                        {' · '}
+                        {updateStatus.app.status === 'update_available' && updateStatus.app.latestVersion
+                          ? isId
+                            ? `Tersedia v${updateStatus.app.latestVersion}`
+                            : `Available v${updateStatus.app.latestVersion}`
+                          : updateStatus.app.status === 'up_to_date'
+                            ? isId
+                              ? 'Terbaru'
+                              : 'Up to date'
+                            : updateStatus.app.status === 'check_failed'
+                              ? isId
+                                ? 'Pemeriksaan gagal'
+                                : 'Check failed'
+                              : isId
+                                ? 'Sumber rilis belum dikonfigurasi'
+                                : 'Release source unconfigured'}
+                      </p>
+                      <p className="text-[10px] text-[var(--md-on-surface-muted)]">
+                        {isId
+                          ? `Plugin terbundel lokal: ${updateStatus.plugins.bundledCount} plugin / ${updateStatus.plugins.commandCount} perintah (tanpa unduhan otomatis).`
+                          : `Bundled local plugins: ${updateStatus.plugins.bundledCount} plugins / ${updateStatus.plugins.commandCount} commands (no auto-download).`}
+                      </p>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>

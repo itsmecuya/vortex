@@ -6,7 +6,9 @@ import type {
   AccountRecord,
   AccountRuntimeSnapshot,
   BotPlatformCapabilities,
+  HostServiceState,
   LogEntry,
+  NetworkState,
   StoredMessage,
 } from './types.ts';
 import { VortexDatabase } from './database.ts';
@@ -77,6 +79,9 @@ export class MultiAccountManager {
   private reminderTimer: NodeJS.Timeout | null = null;
   private unsubscribeLog: (() => void) | null = null;
   private dependencyCache: { report: DependencyHealthReport; at: number } | null = null;
+  private networkState: NetworkState = 'online';
+  private hostServiceState: HostServiceState =
+    process.env.WA_AGENT_ANDROID_SERVICE === '1' ? 'running' : 'server_process';
 
   constructor(dataDir: string) {
     this.db = new VortexDatabase(dataDir);
@@ -285,6 +290,74 @@ export class MultiAccountManager {
     return rt.getSnapshot();
   }
 
+  getNetworkState(): NetworkState {
+    return this.networkState;
+  }
+
+  setNetworkState(next: NetworkState): { networkState: NetworkState; affectedAccounts: number } {
+    this.networkState = next;
+    let affected = 0;
+    for (const rt of this.runtimes.values()) {
+      rt.setNetworkState(next);
+      affected += 1;
+    }
+    this.logger.info('NetworkRecovery', `Network state updated to "${next}" across ${affected} runtime(s).`);
+    return { networkState: next, affectedAccounts: affected };
+  }
+
+  setHostServiceState(next: HostServiceState): void {
+    this.hostServiceState = next;
+    for (const rt of this.runtimes.values()) {
+      rt.setServiceState(next);
+    }
+  }
+
+  getHostServiceState(): HostServiceState {
+    return this.hostServiceState;
+  }
+
+  /**
+   * Automatically resumes ONLY accounts that are enabled, already paired (hasAuthState),
+   * and have persisted desiredState === 'RUNNING'. Isolated per account.
+   */
+  async autoResumeDesiredAccounts(): Promise<{ resumed: string[]; skipped: string[] }> {
+    const resumed: string[] = [];
+    const skipped: string[] = [];
+    for (const acc of this.db.listAccounts()) {
+      if (!acc.enabled || !acc.hasAuthState || acc.desiredState !== 'RUNNING') {
+        skipped.push(acc.id);
+        continue;
+      }
+      const rt = this.ensureRuntime(acc.id);
+      rt.syncDesiredStateFromDb(acc.desiredState);
+      rt.setServiceState(this.hostServiceState);
+      rt.setNetworkState(this.networkState);
+      try {
+        void rt.start({ persistDesired: false, reason: 'auto_resume' });
+        resumed.push(acc.id);
+      } catch (err) {
+        this.logger.warn(
+          'AutoResume',
+          `Failed auto-resuming account "${acc.id}": ${sanitizeErrorMessage(err)}`,
+          acc.id
+        );
+      }
+    }
+    if (resumed.length > 0) {
+      this.logger.wa('AutoResume', `Auto-resumed ${resumed.length} account(s) with desiredState=RUNNING: ${resumed.join(', ')}`);
+    }
+    return { resumed, skipped };
+  }
+
+  async stopAllExplicitly(): Promise<{ stopped: string[] }> {
+    const stopped: string[] = [];
+    for (const [id, rt] of this.runtimes.entries()) {
+      await rt.stop().catch(() => undefined);
+      stopped.push(id);
+    }
+    return { stopped };
+  }
+
   private async flushDueReminders(): Promise<void> {
     const due = this.db.getDueReminders(Date.now());
     for (const rem of due) {
@@ -303,7 +376,8 @@ export class MultiAccountManager {
     }
   }
 
-  async shutdownAll(): Promise<void> {
+  async shutdownAll(opts?: { preserveDesiredState?: boolean }): Promise<void> {
+    const preserve = opts?.preserveDesiredState !== false;
     if (this.reminderTimer) {
       clearInterval(this.reminderTimer);
       this.reminderTimer = null;
@@ -313,7 +387,11 @@ export class MultiAccountManager {
       this.unsubscribeLog = null;
     }
     for (const rt of this.runtimes.values()) {
-      await rt.stop().catch(() => undefined);
+      if (preserve) {
+        await rt.suspendForShutdown().catch(() => undefined);
+      } else {
+        await rt.stop().catch(() => undefined);
+      }
     }
     this.db.close();
   }

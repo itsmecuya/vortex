@@ -22,9 +22,12 @@ import type {
   AvatarStatus,
   ConnectionState,
   ConversationSummary,
+  DesiredRuntimeState,
   DisconnectCategory,
+  HostServiceState,
   MediaSendResult,
   MessageKind,
+  NetworkState,
   QuotedRef,
   ReconnectHistoryEvent,
   SessionHealth,
@@ -48,6 +51,7 @@ import {
   shouldAutoSendReceipt,
 } from './readReceipts.ts';
 import { resolveSafeSubpath, sanitizeFileName } from './security.ts';
+import { downloadAndCacheAvatar, resolveLocalAvatarFile } from './avatarDiskCache.ts';
 import { AccountMessageCache, SentMessageTracker } from './messageCache.ts';
 import { ViewOnceCache } from './viewOnceCache.ts';
 import { installSoundStickerSupport, sendSoundSticker as sendSoundStickerRelay } from './soundSticker.ts';
@@ -511,6 +515,10 @@ export class WhatsAppAccountRuntime {
 
   private sock: WASocket | null = null;
   private state: ConnectionState = 'STOPPED';
+  private desiredState: DesiredRuntimeState = 'STOPPED';
+  private networkState: NetworkState = 'online';
+  private serviceState: HostServiceState =
+    process.env.WA_AGENT_ANDROID_SERVICE === '1' ? 'running' : 'server_process';
   private connectedJid: string | null = null;
   private qrDataUrl: string | null = null;
   private qrRaw: string | null = null;
@@ -596,6 +604,15 @@ export class WhatsAppAccountRuntime {
     const accountDir = resolveSafeSubpath(this.db.dataDir, 'accounts', this.accountId);
     this.msgCache = new AccountMessageCache(accountDir);
     this.voCache = new ViewOnceCache(accountDir);
+    // Hydrate persisted desiredState and recovery history from SQLite
+    const persisted = this.db.getAccount(this.accountId);
+    if (persisted) {
+      this.desiredState = persisted.desiredState;
+      this.lastConnectedAt = persisted.lastConnectedAt;
+      this.lastDisconnectReason = persisted.lastDisconnectReason;
+      this.reconnectAttempts = persisted.retryCount;
+      this.reconnectHistory = persisted.recoveryHistory.slice(0, MAX_RECONNECT_HISTORY);
+    }
   }
 
   /**
@@ -605,9 +622,14 @@ export class WhatsAppAccountRuntime {
   attachSocketForTesting(sock: WASocket | null, connectedJid: string | null = null): void {
     this.sock = sock;
     this.stopping = !sock;
+    this.desiredState = sock ? 'RUNNING' : 'STOPPED';
     this.connectedJid = connectedJid;
     this.state = sock ? 'CONNECTED' : 'STOPPED';
     this.connectedAt = sock ? Date.now() : null;
+  }
+
+  syncDesiredStateFromDb(desired: DesiredRuntimeState): void {
+    this.desiredState = desired;
   }
 
   getCachedStatuses(): Array<{ jid: string; name: string; count: number; latestAt: number }> {
@@ -771,8 +793,29 @@ export class WhatsAppAccountRuntime {
     if (this.state === 'AUTH_INVALID') return 'auth_invalid';
     if (this.state === 'RECOVERY_REQUIRED' || this.state === 'CRASH_LOCKED') return 'recovery_required';
     if (this.state === 'LOGGED_OUT' || !hasAuthState) return 'unlinked';
-    if (this.state === 'RECONNECTING' || this.state === 'DISCONNECTED') return 'degraded';
+    if (
+      this.state === 'RECONNECTING' ||
+      this.state === 'WAITING_FOR_NETWORK' ||
+      this.state === 'RECOVERING' ||
+      this.state === 'DISCONNECTED'
+    ) {
+      return 'degraded';
+    }
     return hasAuthState ? 'healthy' : 'unlinked';
+  }
+
+  private persistRuntimeMeta(patch: {
+    desiredState?: DesiredRuntimeState;
+    lastConnectedAt?: number | null;
+    lastDisconnectReason?: string | null;
+    retryCount?: number;
+    recoveryHistory?: ReconnectHistoryEvent[];
+  }): void {
+    try {
+      this.db.updateAccountRuntimeMeta(this.accountId, patch);
+    } catch {
+      // Non-fatal during shutdown/temp test teardown
+    }
   }
 
   private pushReconnectEvent(ev: ReconnectHistoryEvent): void {
@@ -780,6 +823,75 @@ export class WhatsAppAccountRuntime {
     if (this.reconnectHistory.length > MAX_RECONNECT_HISTORY) {
       this.reconnectHistory.length = MAX_RECONNECT_HISTORY;
     }
+    this.persistRuntimeMeta({ recoveryHistory: this.reconnectHistory });
+  }
+
+  setServiceState(next: HostServiceState): void {
+    this.serviceState = next;
+    this.emitSnapshot();
+  }
+
+  setNetworkState(next: NetworkState): void {
+    const prev = this.networkState;
+    this.networkState = next;
+
+    if (next === 'offline') {
+      if (this.desiredState === 'RUNNING' && !this.stopping) {
+        this.clearReconnectTimer();
+        this.crashTimestamps = [];
+        if (this.state !== 'CONNECTED') {
+          this.pushReconnectEvent({
+            at: Date.now(),
+            code: null,
+            category: 'transient',
+            reason: 'Network unavailable; pausing reconnect attempts until connectivity returns.',
+            action: 'network_offline',
+            delayMs: null,
+          });
+          this.setState('WAITING_FOR_NETWORK', 'Menunggu koneksi jaringan kembali...');
+          return;
+        }
+      }
+      this.emitSnapshot();
+      return;
+    }
+
+    // Online / Wi-Fi / Cellular recovery or transport handoff
+    const cameOnline = prev === 'offline' || (prev !== next && (prev === 'wifi' || prev === 'cellular'));
+    const canRecover =
+      this.desiredState === 'RUNNING' &&
+      !this.stopping &&
+      (this.state === 'WAITING_FOR_NETWORK' ||
+        this.state === 'RECONNECTING' ||
+        this.state === 'DISCONNECTED' ||
+        this.state === 'CRASH_LOCKED');
+
+    if (cameOnline && canRecover) {
+      this.clearAllTimers();
+      this.crashLoopLocked = false;
+      this.crashCooldownUntil = null;
+      this.crashTimestamps = [];
+      this.reconnectAttempts = 0;
+      this.persistRuntimeMeta({ retryCount: 0 });
+      this.pushReconnectEvent({
+        at: Date.now(),
+        code: null,
+        category: 'transient',
+        reason: `Network transition (${prev} -> ${next}); auto-recovering WhatsApp socket.`,
+        action: 'network_recovered',
+        delayMs: 0,
+      });
+      this.setState('RECOVERING', `Jaringan kembali (${next}). Menghubungkan ulang otomatis...`);
+      const oldSock = this.sock;
+      this.sock = null;
+      this.socketGeneration += 1;
+      this.startInFlight = null;
+      this.cleanupSocket(oldSock);
+      void this.start({ resetCrashLock: true, persistDesired: false });
+      return;
+    }
+
+    this.emitSnapshot();
   }
 
   getSnapshot(): AccountRuntimeSnapshot {
@@ -790,8 +902,11 @@ export class WhatsAppAccountRuntime {
       accountId: this.accountId,
       label: account?.label ?? this.accountId,
       phoneNumber: account?.phoneNumber ?? null,
+      desiredState: this.desiredState,
       state: this.state,
       sessionHealth: this.computeSessionHealth(hasAuthState),
+      networkState: this.networkState,
+      serviceState: this.serviceState,
       connectedJid: this.connectedJid,
       qrDataUrl: this.qrDataUrl,
       qrRaw: this.qrRaw,
@@ -914,6 +1029,11 @@ export class WhatsAppAccountRuntime {
           'messages.upsert',
           'messages.update',
           'call',
+          'messaging-history.set',
+          'contacts.upsert',
+          'contacts.update',
+          'chats.upsert',
+          'chats.update',
         ]) {
           evAny.removeAllListeners(evName);
         }
@@ -941,16 +1061,27 @@ export class WhatsAppAccountRuntime {
     await this.handleConnectionUpdate(update, this.sock);
   }
 
-  async start(opts?: { resetCrashLock?: boolean }): Promise<void> {
+  async start(opts?: { resetCrashLock?: boolean; persistDesired?: boolean; reason?: 'auto_resume' }): Promise<void> {
+    if (opts?.persistDesired !== false) {
+      this.desiredState = 'RUNNING';
+      this.persistRuntimeMeta({ desiredState: 'RUNNING' });
+    }
     if (opts?.resetCrashLock) {
       this.crashLoopLocked = false;
       this.crashCooldownUntil = null;
       this.crashTimestamps = [];
       this.reconnectAttempts = 0;
+      this.persistRuntimeMeta({ retryCount: 0 });
       this.clearCrashRecoveryTimer();
     }
     if (this.crashLoopLocked) {
       this.logger.warn('WhatsAppRuntime', 'Account is crash-locked; wait for cooldown or pass reset.', this.accountId);
+      return;
+    }
+    if (this.networkState === 'offline') {
+      this.stopping = false;
+      this.clearReconnectTimer();
+      this.setState('WAITING_FOR_NETWORK', 'Menunggu koneksi jaringan sebelum menghubungkan WhatsApp...');
       return;
     }
     if (this.sock) {
@@ -965,7 +1096,19 @@ export class WhatsAppAccountRuntime {
     this.stopping = false;
     this.clearReconnectTimer();
     this.startedAt = this.startedAt ?? Date.now();
-    this.setState('INITIALIZING', null);
+    if (opts?.reason === 'auto_resume') {
+      this.pushReconnectEvent({
+        at: Date.now(),
+        code: null,
+        category: 'restart_required',
+        reason: 'Auto-resumed persisted RUNNING desiredState on runtime startup.',
+        action: 'auto_resume',
+        delayMs: 0,
+      });
+      this.setState('RECOVERING', null);
+    } else {
+      this.setState('INITIALIZING', null);
+    }
 
     const run = async (): Promise<void> => {
       try {
@@ -1140,6 +1283,39 @@ export class WhatsAppAccountRuntime {
   }
 
   async stop(): Promise<void> {
+    this.desiredState = 'STOPPED';
+    this.persistRuntimeMeta({ desiredState: 'STOPPED', retryCount: 0 });
+    this.stopping = true;
+    this.socketGeneration += 1;
+    this.startInFlight = null;
+    this.clearAllTimers();
+    const sock = this.sock;
+    this.sock = null;
+    this.qrDataUrl = null;
+    this.qrRaw = null;
+    this.pairingCode = null;
+    this.connectedAt = null;
+    this.cleanupSocket(sock);
+    this.viewOnceInFlight.clear();
+    this.messageReady.clear();
+    this.msgCache.flush();
+    this.pushReconnectEvent({
+      at: Date.now(),
+      code: null,
+      category: 'unknown',
+      reason: 'Stopped explicitly by user; auto-recovery and boot auto-start disabled.',
+      action: 'explicit_stop',
+      delayMs: null,
+    });
+    this.setState('STOPPED', null);
+    this.logger.wa('WhatsAppRuntime', 'Account runtime stopped explicitly (desiredState=STOPPED).', this.accountId);
+  }
+
+  /**
+   * Stops active socket & timers during graceful process/server restart
+   * WITHOUT clearing desiredState so autoResumeDesiredAccounts() restores it cleanly.
+   */
+  async suspendForShutdown(): Promise<void> {
     this.stopping = true;
     this.socketGeneration += 1;
     this.startInFlight = null;
@@ -1155,12 +1331,12 @@ export class WhatsAppAccountRuntime {
     this.messageReady.clear();
     this.msgCache.flush();
     this.setState('STOPPED', null);
-    this.logger.wa('WhatsAppRuntime', 'Account runtime stopped.', this.accountId);
   }
 
   async restart(): Promise<void> {
-    await this.stop();
-    await this.start({ resetCrashLock: true });
+    const keepDesired = this.desiredState;
+    await this.suspendForShutdown();
+    await this.start({ resetCrashLock: true, persistDesired: keepDesired === 'RUNNING' });
   }
 
   async reconnect(force = false): Promise<void> {
@@ -1239,6 +1415,8 @@ export class WhatsAppAccountRuntime {
   }
 
   async logoutAndClearAuth(): Promise<void> {
+    this.desiredState = 'STOPPED';
+    this.persistRuntimeMeta({ desiredState: 'STOPPED', retryCount: 0, lastDisconnectReason: 'Logged out by user' });
     this.stopping = true;
     this.socketGeneration += 1;
     this.cacheGeneration += 1;
@@ -1351,6 +1529,8 @@ export class WhatsAppAccountRuntime {
       const now = Date.now();
       this.connectedAt = now;
       this.lastConnectedAt = now;
+      this.lastDisconnectReason = null;
+      this.persistRuntimeMeta({ lastConnectedAt: now, lastDisconnectReason: null, retryCount: 0 });
       const jid = this.sock?.user?.id ?? null;
       this.connectedJid = jid;
       const phone = jid ? normalizeDigits(jid.split(':')[0].split('@')[0]) : null;
@@ -1394,10 +1574,9 @@ export class WhatsAppAccountRuntime {
         const ownerDigits = !isPlaceholderOwnerNumber(account.config.ownerNumber)
           ? canonicalizePhoneDigits(account.config.ownerNumber)
           : '';
-        const targetJid = ownerDigits
-          ? `${ownerDigits}@s.whatsapp.net`
-          : normalizeBareJid(this.connectedJid);
-        if (targetJid) {
+        // Safety: Never send startup notifications to placeholder/unverified numbers or fallback self JID
+        if (ownerDigits) {
+          const targetJid = `${ownerDigits}@s.whatsapp.net`;
           const msgText =
             `WA AGENT aktif & terhubung.\n` +
             `Akun: ${account.label}\n` +
@@ -1429,9 +1608,25 @@ export class WhatsAppAccountRuntime {
       this.lastDisconnectCode = statusCode ?? null;
       this.lastDisconnectReason = sanitizedReason;
       this.lastDisconnectCategory = category;
+      this.persistRuntimeMeta({ lastDisconnectReason: sanitizedReason });
 
-      if (this.stopping) {
+      if (this.stopping || this.desiredState === 'STOPPED') {
         this.setState('STOPPED', null);
+        return;
+      }
+
+      if (this.networkState === 'offline') {
+        this.clearReconnectTimer();
+        this.crashTimestamps = [];
+        this.pushReconnectEvent({
+          at: now,
+          code: statusCode ?? null,
+          category: 'transient',
+          reason: sanitizedReason,
+          action: 'network_offline',
+          delayMs: null,
+        });
+        this.setState('WAITING_FOR_NETWORK', 'Koneksi terputus karena jaringan offline. Akan otomatis terhubung saat online.');
         return;
       }
 
@@ -1510,6 +1705,7 @@ export class WhatsAppAccountRuntime {
       const delay = computeReconnectDelayMs(this.reconnectAttempts);
       this.reconnectAttempts += 1;
       this.totalReconnects += 1;
+      this.persistRuntimeMeta({ retryCount: this.reconnectAttempts });
       this.clearReconnectTimer();
       this.nextReconnectAt = now + delay;
       this.pushReconnectEvent({
@@ -2727,12 +2923,39 @@ export class WhatsAppAccountRuntime {
 
     const TTL_HIT_MS = 6 * 60 * 60 * 1000;
     const TTL_MISS_MS = 60 * 60 * 1000;
+    const toLocalUrl = (fileName: string) =>
+      `/api/accounts/${encodeURIComponent(this.accountId)}/avatar-file/${encodeURIComponent(fileName)}`;
+
     const cached = this.db.getAvatarCache(this.accountId, cleanJid);
+    const localHit = cached?.localFile
+      ? resolveLocalAvatarFile(this.db.dataDir, this.accountId, cached.localFile)
+      : null;
     const now = Date.now();
     if (!forceRefresh && cached) {
       const age = now - cached.fetchedAt;
-      if (cached.status === 'available' && cached.url && age < TTL_HIT_MS) {
-        return { url: cached.url, status: 'available', cached: true };
+      if (cached.status === 'available' && age < TTL_HIT_MS) {
+        if (localHit && cached.localFile) {
+          return { url: toLocalUrl(cached.localFile), status: 'available', cached: true };
+        }
+        if (cached.url) {
+          // Backfill local disk thumbnail in-place if missing
+          const downloaded = await downloadAndCacheAvatar({
+            dataDir: this.db.dataDir,
+            accountId: this.accountId,
+            jid: cleanJid,
+            url: cached.url,
+          });
+          if (downloaded) {
+            this.db.upsertAvatarCache(this.accountId, cleanJid, {
+              url: cached.url,
+              localFile: downloaded,
+              status: 'available',
+              error: null,
+            });
+            return { url: toLocalUrl(downloaded), status: 'available', cached: true };
+          }
+          return { url: cached.url, status: 'available', cached: true };
+        }
       }
       if ((cached.status === 'unavailable' || cached.status === 'restricted') && age < TTL_MISS_MS) {
         return { url: null, status: cached.status, cached: true };
@@ -2740,6 +2963,9 @@ export class WhatsAppAccountRuntime {
     }
 
     if (!this.sock || this.state !== 'CONNECTED') {
+      if (localHit && cached?.localFile) {
+        return { url: toLocalUrl(cached.localFile), status: 'available', cached: true };
+      }
       return {
         url: cached?.url ?? null,
         status: cached?.status ?? 'unknown',
@@ -2757,8 +2983,19 @@ export class WhatsAppAccountRuntime {
       try {
         const url = await this.sock!.profilePictureUrl(cleanJid, 'image');
         if (url && typeof url === 'string') {
-          this.db.upsertAvatarCache(this.accountId, cleanJid, { url, status: 'available', error: null });
-          return { url, status: 'available' };
+          const downloaded = await downloadAndCacheAvatar({
+            dataDir: this.db.dataDir,
+            accountId: this.accountId,
+            jid: cleanJid,
+            url,
+          });
+          this.db.upsertAvatarCache(this.accountId, cleanJid, {
+            url,
+            localFile: downloaded,
+            status: 'available',
+            error: null,
+          });
+          return { url: downloaded ? toLocalUrl(downloaded) : url, status: 'available' };
         }
         this.db.upsertAvatarCache(this.accountId, cleanJid, { url: null, status: 'unavailable', error: null });
         return { url: null, status: 'unavailable' };
