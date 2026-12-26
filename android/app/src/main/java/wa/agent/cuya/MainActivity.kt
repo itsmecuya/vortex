@@ -128,7 +128,7 @@ class MainActivity : ComponentActivity() {
             return JSONObject()
                 .put("platform", "android-api-${Build.VERSION.SDK_INT}")
                 .put("versionName", "1.0.0")
-                .put("packageId", "wa.agent.cuya")
+                .put("packageId", packageName)
                 .put("desiredState", BotForegroundService.getDesiredState(this@MainActivity))
                 .put("networkState", BotForegroundService.getLastNetworkState(this@MainActivity))
                 .toString()

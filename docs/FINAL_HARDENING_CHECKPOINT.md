@@ -70,5 +70,26 @@
 - **Verification:** `npm test` = **162/162 PASS**, `tsc --noEmit` = **PASS**, `vite build` = **PASS**, SQLite `integrity_check = ok`, `foreign_key_check = []`, `master.key` & `creds.json` intact, `mark-read` live = **HTTP 403**, `/tmp/wa-agent-media/` = 0 leftover files.
 - **Verdicts:** Local Code & Regression **PASS** | Security & Data Integrity **PASS** | Owner Destination **PARTIAL** (`BLOCKED_CONFIG` / `MISSING_OWNER_NUMBER` on `s1-3e24d1`) | Media Live Availability **BLOCKED** | WhatsApp Live Delivery **NOT VERIFIED** | Android Build & Runtime **BLOCKED** | AI/MCP Live Integration **NOT VERIFIED**.
 
+---
+
+## Turn 7 Addendum — Android Build Preparation & Packaging Repair (2026-12-25)
+
+- **Official Gradle 8.11.1 Wrapper:** Installed `android/gradlew`, `android/gradlew.bat`, and `android/gradle/wrapper/gradle-wrapper.jar` (SHA-256 verified: `2db75c40782f5e8ba1fc278a5574bab070adccb2d21ca5a6e5ed840888448046`). Pinned `distributionSha256Sum=f397b287023acdba1e9f6fc5ea72d22dd63669d59ed4a289a29b1a76eee151c6` in `gradle-wrapper.properties`. Matches AGP `8.9.1` and Kotlin `2.1.20` with zero dependency version changes.
+- **Runtime Dependency Staging:** Added `scripts/stage-android-deps.mjs` (single source of truth for `--external` flags and pure-JS closure staging) and wired it into `scripts/fetch-android-binaries.sh`. Dry-run verified: `server.mjs` = `1,021.8 KB`, **263 pure-JS packages** (`72.65 MB`, `0` native `.node`/`.so` binaries), `vite` excluded, all runtime imports resolved cleanly, nested version overrides preserved.
+- **ProGuard (`android/app/proguard-rules.pro`):** Removed stale `com.vortex.core.**` rule; retained `com.caoccao.javet.**` and added minimal `@JavascriptInterface` / `MainActivity$RestrictedNativeBridge` keep rules.
+- **Checks:** `bash -n scripts/fetch-android-binaries.sh` **PASS**, `unzip -t gradle-wrapper.jar` **PASS**, `npm test` **162/162 PASS**, `tsc --noEmit` **PASS**, `vite build` **PASS**. Data, master key, `creds.json`, and `readReceiptPolicy = NEVER` untouched.
+- **APK Build Status:** Repository packaging blockers resolved (**READY FOR EXTERNAL TOOLCHAIN BUILD**); actual APK compilation remains **BLOCKED** in this container (no JDK 17/21, Android SDK 36, Gradle CLI, or `adb`). Optional `arm64-v8a` `libffmpeg.so`/`libffprobe.so` URLs+SHA256 and on-device `javet-node-android:4.1.1` `node:sqlite` check remain pending.
+
+---
+
+## Turn 8 Addendum — Final Android Build Readiness Audit (2026-12-25)
+
+- **Critical Fix (`android/app/build.gradle.kts`):** Upgraded `com.caoccao.javet:javet-node-android` from `4.1.1` (`javet-node-android-4.1.1.aar` = **`HTTP 404`** on Maven Central despite `<packaging>aar</packaging>`, predates 16 KB alignment) to **`4.1.4`** (`javet-node-android-4.1.4.aar` = **`HTTP 200`**, `126,493,759` bytes, adds 16 KB page alignment).
+- **Package Reporting (`MainActivity.kt`):** Changed hardcoded `"wa.agent.cuya"` in `getNativeRuntimeStatus()` to Android `packageName` (reflects `wa.agent.cuya.debug` on debug builds vs `wa.agent.cuya` on release).
+- **Build Preparation:** **PASS** | **APK Compilation:** **BLOCKED** *(no JDK/SDK/Gradle in container)* | **Device Runtime Verification:** **NOT VERIFIED** *(requires real APK + ARM64 Android device for `node:sqlite`, 16 KB ELF alignment, and foreground service lifecycle)*.
+- **Final Verdict:** **READY FOR EXTERNAL APK BUILD**.
+
+
+
 
 

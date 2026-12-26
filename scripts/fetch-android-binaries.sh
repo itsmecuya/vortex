@@ -16,27 +16,17 @@ echo "[stage] Building frontend dist/..."
 (cd "${ROOT_DIR}" && npm run build)
 
 echo "[stage] Bundling shared server.ts -> server.mjs via esbuild..."
+mapfile -t EXTERNAL_FLAGS < <(node "${ROOT_DIR}/scripts/stage-android-deps.mjs" --print-externals)
 npx esbuild "${ROOT_DIR}/server.ts" \
   --bundle \
   --platform=node \
   --format=esm \
   --target=node22 \
   --outfile="${RUNTIME_DIR}/server.mjs" \
-  --external:node:sqlite \
-  --external:vite \
-  --external:@whiskeysockets/baileys \
-  --external:pino \
-  --external:qrcode \
-  --external:yt-search \
-  --external:node-webpmux \
-  --external:jszip \
-  --external:express \
-  --external:dotenv \
-  --external:@google/genai \
-  --external:zod \
-  --external:pdf-lib \
-  --external:docx
-# NOTE: Production APK packaging must also copy runtime node_modules/ for --external packages above.
+  "${EXTERNAL_FLAGS[@]}"
+
+echo "[stage] Staging production runtime node_modules for --external packages..."
+node "${ROOT_DIR}/scripts/stage-android-deps.mjs" --out "${RUNTIME_DIR}"
 
 echo "[stage] Copying built web UI into bot-runtime/dist/..."
 rm -rf "${RUNTIME_DIR}/dist"

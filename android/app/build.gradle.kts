@@ -81,6 +81,6 @@ dependencies {
     implementation("com.google.android.material:material:1.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
-    // Embedded Node.js runtime via Javet Node Android (no ProcessBuilder libnode.so hack)
-    implementation("com.caoccao.javet:javet-node-android:4.1.1")
+    // Embedded Node.js runtime via Javet Node Android (4.1.4 publishes .aar on Maven Central and adds 16 KB alignment)
+    implementation("com.caoccao.javet:javet-node-android:4.1.4")
 }

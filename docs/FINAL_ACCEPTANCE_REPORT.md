@@ -100,3 +100,69 @@ All previously completed media repair functions were independently verified pres
 | 6 | **Android Build & Runtime** | **BLOCKED** | No JDK/Android SDK/Gradle toolchain in non-root container; `gradlew`/`gradle-wrapper.jar` absent; `scripts/fetch-android-binaries.sh` does not yet bundle `--external` `node_modules/`. No APK built or faked. |
 | 7 | **AI/MCP Live Integration** | **NOT VERIFIED** | Static/unit security gates verified (vault encryption, `account_id` scoping, MCP allowlist & approval gate, `stdio` blocked); live DB tables empty (`0` rows) and zero paid API calls executed. |
 
+---
+
+## 7. Turn 7 Addendum — Android Build Preparation & Packaging Repair (2026-12-25)
+
+### Repository Packaging Blockers Resolved
+1. **Official Gradle 8.11.1 Wrapper Installed & Verified:**
+   - Added `android/gradlew` (`chmod +x`), `android/gradlew.bat`, and `android/gradle/wrapper/gradle-wrapper.jar` fetched directly from the official Gradle `v8.11.1` release.
+   - `gradle-wrapper.jar` SHA-256 verified against `services.gradle.org`: `2db75c40782f5e8ba1fc278a5574bab070adccb2d21ca5a6e5ed840888448046`.
+   - Pinned `distributionSha256Sum=f397b287023acdba1e9f6fc5ea72d22dd63669d59ed4a289a29b1a76eee151c6` in `android/gradle/wrapper/gradle-wrapper.properties`.
+   - Compatibility confirmed with AGP `8.9.1` (minimum Gradle `8.11.1`), Kotlin `2.1.20` (supports Gradle `7.6.3–8.12.1`), and Java target `17` — no dependency versions changed.
+2. **Deterministic Android Runtime Dependency Staging:**
+   - Created `scripts/stage-android-deps.mjs` as the single source of truth for `esbuild --external` flags and pure-JS runtime packaging.
+   - Updated `scripts/fetch-android-binaries.sh` to consume `--print-externals` and invoke `scripts/stage-android-deps.mjs --out "${RUNTIME_DIR}"` after bundling `server.mjs`.
+   - Dry-run verified into `/tmp/wa-agent-stage-verify` (cleaned up afterward): `server.mjs` = **1,021.8 KB**, staged closure = **263 pure-JS packages** (`3,737` files, **72.65 MB** uncompressed), **0 native `.node`/`.so` binaries**, nested version overrides preserved (e.g., `pino` `9.14.0` alongside `10.4.0`), `vite` excluded as dev-only dynamic import, all 11 other imported external packages resolved cleanly inside staged `node_modules/`.
+3. **ProGuard Rules Cleaned Up (`android/app/proguard-rules.pro`):**
+   - Removed stale `-keep class com.vortex.core.** { *; }` (0 matches in repository).
+   - Retained `com.caoccao.javet.**` keep/dontwarn rules and added targeted `-keepattributes JavascriptInterface` + `-keepclassmembers` rules for `wa.agent.cuya.MainActivity$RestrictedNativeBridge` and `@android.webkit.JavascriptInterface` methods (no overly broad global keep).
+
+### Android Static Audit & Verification
+- Identity/SDK/ABI: `applicationId = "wa.agent.cuya"`, `namespace = "wa.agent.cuya"`, `versionCode = 1`, `versionName = "1.0.0"`, `compileSdk = 36`, `targetSdk = 36`, `minSdk = 26`, `arm64-v8a` with `useLegacyPackaging = false` (16 KB page alignment).
+- Manifest/Lifecycle/Security: `allowBackup="false"`, `fullBackupContent="false"`, `network_security_config.xml` restricts cleartext strictly to `127.0.0.1`/`localhost`, `FOREGROUND_SERVICE_DATA_SYNC`, `onTimeout()` implemented, `BootReceiver` guarded by persisted `desiredState`, WebView locked to `http://127.0.0.1:4822`.
+- Checks: `bash -n scripts/fetch-android-binaries.sh` **PASS**, `unzip -t android/gradle/wrapper/gradle-wrapper.jar` **PASS**, `npm test` **162/162 PASS** (`duration_ms = 35641ms`), `tsc --noEmit` **PASS**, `vite build` **PASS**.
+- Data Safety: `data/vortex.sqlite`, `data/.master.key`, `creds.json`, account configs, and `readReceiptPolicy = NEVER` remained completely untouched.
+
+### Remaining External Blockers for Real APK Build
+- **APK Build Status: READY FOR EXTERNAL TOOLCHAIN BUILD / BLOCKED IN THIS CONTAINER**
+  - Missing in this container: JDK 17/21 (`java`/`javac`), Android SDK API 36 (`sdkmanager`/`build-tools;36.0.0`), Gradle CLI, and `adb`.
+  - Optional embedded native binaries (`libffmpeg.so`/`libffprobe.so` for `arm64-v8a`) require pinned `FFMPEG_ARM64_URL`/`FFMPEG_ARM64_SHA256` and `FFPROBE_ARM64_URL`/`FFPROBE_ARM64_SHA256` variables during staging if media transcoding is needed on device.
+  - Real-device verification of `javet-node-android:4.1.1` `node:sqlite` support remains **NOT VERIFIED** until an APK is compiled and tested on an `arm64-v8a` device.
+  - Minor note: `versionConflicts` in `runtime-deps-manifest.json` includes harmless `@types/node` and `undici-types` directories stripped of `.d.ts` files (transitive `dependencies` entries) and normal npm nested versions preserved safely.
+
+---
+
+## 8. Turn 8 Addendum — Final Android Build Readiness Audit (2026-12-25)
+
+### Critical Defect Caught & Fixed in This Audit
+- **`javet-node-android:4.1.1` → `4.1.4` (`android/app/build.gradle.kts`):**
+  - **Proof from Maven Central (`repo1.maven.org`):** `javet-node-android-4.1.1.pom` declares `<packaging>aar</packaging>`, yet `javet-node-android-4.1.1.aar` returns **`HTTP/2 404`** (only a 125.4 MB `.jar` exists). That would break Gradle artifact resolution during APK compilation. In addition, `4.1.1` predates Javet's 16 KB page alignment support (introduced in `4.1.4`).
+  - `javet-node-android-4.1.4.aar` returns **`HTTP/2 200`** (`126,493,759` bytes ≈ `120.6 MB` multi-ABI AAR) and includes 16 KB page alignment while remaining in the same `4.1.x` minor line (no Kotlin API change).
+- **`MainActivity.kt` (`packageName`):** Changed hardcoded `"wa.agent.cuya"` in `RestrictedNativeBridge.getNativeRuntimeStatus()` to Android `packageName` so debug builds report accurately.
+
+### Audit Findings & Notes
+- **Debug vs Release Package Identity:** `android/app/build.gradle.kts` retains `debug { applicationIdSuffix = ".debug" }` (`wa.agent.cuya.debug` vs release `wa.agent.cuya`) — standard for side-by-side installs. Keep documented; remove only if identical debug/release package IDs are explicitly desired.
+- **Gradle & Wrapper:** Gradle Wrapper `8.11.1` (`gradle-wrapper.jar` SHA-256 `2db75c40...88448046`, `distributionSha256Sum` `f397b287...e151c6`), AGP `8.9.1`, Kotlin `2.1.20` verified compatible and intact (`unzip -tq` OK).
+- **Dependency Staging & Build Contract:** `scripts/fetch-android-binaries.sh` → `scripts/stage-android-deps.mjs` outputs `server.mjs` (`1.0 MB`), `dist/` (`3.0 MB`), and `node_modules/` (**263 pure-JS packages**, **72.65 MB** uncompressed, **0** native `.node`/`.so` binaries, nested overrides preserved) into `android/app/src/main/assets/bot-runtime/` (exact path read by Gradle and `AssetExtractor.kt`). Clean Gradle builds only touch `android/app/build/` and never touch `data/`, `data/.master.key`, `creds.json`, or `noBackupFilesDir/data`.
+- **FFmpeg / FFprobe ARM64:** **NOT EMBEDDED / OPTIONAL.** `android/app/src/main/jniLibs/arm64-v8a/` does not currently exist; binaries are only staged when official pinned `FFMPEG_ARM64_URL` + `FFMPEG_ARM64_SHA256` and `FFPROBE_ARM64_URL` + `FFPROBE_ARM64_SHA256` are provided and pass SHA-256 verification.
+- **Estimated Final APK Size (`arm64-v8a`):** Roughly **80–110 MB** without FFmpeg/FFprobe (`javet-node-android:4.1.4` ARM64 slice + compressed `bot-runtime` `server.mjs`/`dist`/`node_modules`), or **110–150 MB** if optional ARM64 FFmpeg/FFprobe binaries are embedded. *(Estimate only — not a built APK measurement.)*
+- **Javet & Android Lifecycle Verification:** `node:sqlite` (`DatabaseSync`) availability inside `javet-node-android:4.1.4`, real 16 KB ELF alignment via APK Analyzer, cold-start `http://127.0.0.1:4822` timing before Node binds, `BotForegroundService` `onTimeout()` / reconnect / process recreation / STOP-START / force-stop behavior remain **`NOT VERIFIED`** without a real compiled APK on an ARM64 Android device.
+
+### External Requirements Checklist for Real APK Build
+1. **JDK:** JDK 17 or 21 (`JAVA_HOME` configured; Android Kotlin/Java target is 17; CI uses Temurin 21).
+2. **Android SDK / API:** Android SDK with `platforms;android-36` (`compileSdk = 36`, `targetSdk = 36`).
+3. **Build Tools:** `build-tools;36.0.0`.
+4. **Gradle Wrapper:** Already included and SHA-256 verified (`android/gradlew`, `gradle-wrapper.jar` `8.11.1`).
+5. **Runtime Staging Step:** Run `bash scripts/fetch-android-binaries.sh` before `./gradlew assembleDebug` (populates `assets/bot-runtime/server.mjs`, `dist/`, `node_modules/`).
+6. **Optional FFmpeg/FFprobe ARM64:** Pinned official URL + SHA-256 env vars (`FFMPEG_ARM64_URL`, `FFMPEG_ARM64_SHA256`, `FFPROBE_ARM64_URL`, `FFPROBE_ARM64_SHA256`).
+7. **Verification Device:** Physical ARM64 (`arm64-v8a`) Android device (Android 13–16; test 16 KB page-size device/emulator if available).
+
+### Final Separated Statuses & Verdict
+- **Build Preparation:** **PASS**
+- **APK Compilation:** **BLOCKED** *(no JDK / Android SDK / Gradle CLI in container)*
+- **Device Runtime Verification:** **NOT VERIFIED** *(requires real APK + ARM64 Android device)*
+- **Final Verdict:** **READY FOR EXTERNAL APK BUILD**
+
+
+
