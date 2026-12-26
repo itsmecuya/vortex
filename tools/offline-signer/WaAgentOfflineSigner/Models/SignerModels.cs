@@ -45,7 +45,7 @@ public sealed record FullVerificationResult(
     string Reason,
     bool ManifestValid,
     bool Sha256Match,
-    bool ChannelCountExactNine,
+    bool ChannelCountExactEight,
     bool CanonicalOrderMatch,
     bool PublicKeyValid,
     bool SignatureValid,

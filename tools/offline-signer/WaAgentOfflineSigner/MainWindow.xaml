@@ -1,0 +1,300 @@
+<Window x:Class="WaAgentOfflineSigner.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="WA AGENT — Offline Security Signer (Ed25519 / DPAPI)"
+        Width="1060"
+        Height="780"
+        MinWidth="900"
+        MinHeight="680"
+        WindowStartupLocation="CenterScreen"
+        Background="{StaticResource PorcelainBg}"
+        FontFamily="Segoe UI">
+
+    <Grid Margin="20">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="130" />
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <Border Grid.Row="0" Style="{StaticResource GlassCardStyle}" Margin="0,0,0,14" Padding="20,14">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel>
+                    <TextBlock Text="WA AGENT — Offline Security Signer"
+                               FontSize="20" FontWeight="Bold" Foreground="{StaticResource TextPrimary}" />
+                    <TextBlock Text="Ed25519 • Windows DPAPI CurrentUser • Exact 8 Official Channels • Private Key NEVER Leaves Vault"
+                               FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,3,0,0" />
+                </StackPanel>
+                <Border x:Name="StatusBadge" Grid.Column="1" CornerRadius="10" Padding="14,7"
+                        Background="{StaticResource WarningBg}" VerticalAlignment="Center">
+                    <TextBlock x:Name="StatusBadgeText"
+                               Text="CHANNEL_INTEGRITY_SHA256_ONLY"
+                               FontSize="11.5" FontWeight="Bold"
+                               Foreground="{StaticResource WarningText}" />
+                </Border>
+            </Grid>
+        </Border>
+
+        <!-- Main 2-column workspace -->
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Margin="0,0,0,14">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="1.05*" />
+                    <ColumnDefinition Width="14" />
+                    <ColumnDefinition Width="1*" />
+                </Grid.ColumnDefinitions>
+
+                <!-- Left column: Step 1 (Vault) & Step 2 (Manifest) -->
+                <StackPanel Grid.Column="0">
+                    <!-- Step 1: Offline DPAPI Vault -->
+                    <Border Style="{StaticResource GlassCardStyle}" Margin="0,0,0,14">
+                        <StackPanel>
+                            <TextBlock Text="1. Vault Kunci Offline (DPAPI CurrentUser)"
+                                       FontSize="14.5" FontWeight="Bold" Foreground="{StaticResource TextPrimary}" />
+                            <TextBlock Text="Pilih folder di luar repository/proyek (mis. D:\SecureKeys\WA-AGENT)."
+                                       FontSize="11.5" Foreground="{StaticResource TextMuted}" Margin="0,2,0,10" />
+
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="8" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="VaultDirTextBox" Grid.Column="0" Padding="10,7"
+                                         BorderBrush="{StaticResource GlassBorder}" FontSize="12"
+                                         VerticalContentAlignment="Center" />
+                                <Button Grid.Column="2" Content="Pilih Folder..."
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Click="BrowseVaultDir_Click" />
+                            </Grid>
+
+                            <WrapPanel Margin="0,0,0,10">
+                                <Button Content="Buat Vault Baru (Ed25519)"
+                                        Style="{StaticResource PrimaryButtonStyle}"
+                                        Margin="0,0,8,6"
+                                        Click="GenerateVault_Click" />
+                                <Button Content="Muat Vault yang Ada"
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Margin="0,0,8,6"
+                                        Click="LoadVault_Click" />
+                                <CheckBox x:Name="AllowOverwriteCheckBox"
+                                          Content="Izinkan timpa vault lama"
+                                          VerticalAlignment="Center"
+                                          FontSize="11.5"
+                                          Foreground="{StaticResource TextSecondary}"
+                                          Margin="4,0,0,6" />
+                            </WrapPanel>
+
+                            <TextBlock Text="Public Key SPKI (Base64 — aman ditempel ke anchor proyek):"
+                                       FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" />
+                            <Grid Margin="0,4,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="8" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="PublicKeyTextBox" Grid.Column="0" IsReadOnly="True"
+                                         FontFamily="Consolas" FontSize="11" Padding="8,6"
+                                         Background="{StaticResource GlassSurfaceAlt}"
+                                         BorderBrush="{StaticResource GlassBorder}" />
+                                <Button Grid.Column="2" Content="Salin"
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Padding="12,6"
+                                        Click="CopyPublicKey_Click" />
+                            </Grid>
+
+                            <TextBlock Text="Fingerprint Public Key (SHA-256):"
+                                       FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" />
+                            <Grid Margin="0,4,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="8" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="FingerprintTextBox" Grid.Column="0" IsReadOnly="True"
+                                         FontFamily="Consolas" FontSize="11" Padding="8,6"
+                                         Background="{StaticResource GlassSurfaceAlt}"
+                                         BorderBrush="{StaticResource GlassBorder}" />
+                                <Button Grid.Column="2" Content="Salin"
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Padding="12,6"
+                                        Click="CopyFingerprint_Click" />
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Step 2: Canonical 8-Channel Manifest -->
+                    <Border Style="{StaticResource GlassCardStyle}">
+                        <StackPanel>
+                            <TextBlock Text="2. Manifest 8 Channel Resmi"
+                                       FontSize="14.5" FontWeight="Bold" Foreground="{StaticResource TextPrimary}" />
+                            <TextBlock Text="Pilih file config\channels.manifest.json untuk kanonisasi ASCII dan cek SHA-256."
+                                       FontSize="11.5" Foreground="{StaticResource TextMuted}" Margin="0,2,0,10" />
+
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="8" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="ManifestPathTextBox" Grid.Column="0" Padding="10,7"
+                                         BorderBrush="{StaticResource GlassBorder}" FontSize="12"
+                                         VerticalContentAlignment="Center" />
+                                <Button Grid.Column="2" Content="Pilih Manifest..."
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Click="BrowseManifest_Click" />
+                            </Grid>
+
+                            <TextBlock x:Name="ManifestSummaryText"
+                                       Text="Belum ada manifest dimuat (wajib tepat 8 @newsletter JID kanonis)."
+                                       FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,8" />
+
+                            <ListBox x:Name="ChannelsListBox" Height="164"
+                                     FontFamily="Consolas" FontSize="11.5"
+                                     Background="{StaticResource GlassSurfaceAlt}"
+                                     BorderBrush="{StaticResource GlassBorder}"
+                                     Margin="0,0,0,10" />
+
+                            <TextBlock Text="Manifest SHA-256 (Hex):"
+                                       FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" />
+                            <Grid Margin="0,4,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="8" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="ManifestShaTextBox" Grid.Column="0" IsReadOnly="True"
+                                         FontFamily="Consolas" FontSize="11" Padding="8,6"
+                                         Background="{StaticResource GlassSurfaceAlt}"
+                                         BorderBrush="{StaticResource GlassBorder}" />
+                                <Button Grid.Column="2" Content="Salin"
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Padding="12,6"
+                                        Click="CopyManifestSha_Click" />
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- Right column: Step 3 (Sign & Export) & Step 4 (Verify) -->
+                <StackPanel Grid.Column="2">
+                    <!-- Step 3: Sign & Export Public-Only Bundle -->
+                    <Border Style="{StaticResource GlassCardStyle}" Margin="0,0,0,14">
+                        <StackPanel>
+                            <TextBlock Text="3. Tandatangani &amp; Ekspor Bundel Public-Only"
+                                       FontSize="14.5" FontWeight="Bold" Foreground="{StaticResource TextPrimary}" />
+                            <TextBlock Text="Menghasilkan channels.manifest.sig, .sha256, public key SPKI, fingerprint, dan verification-report.json. Private key TIDAK pernah diekspor."
+                                       TextWrapping="Wrap"
+                                       FontSize="11.5" Foreground="{StaticResource TextMuted}" Margin="0,2,0,10" />
+
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="8" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="ExportDirTextBox" Grid.Column="0" Padding="10,7"
+                                         BorderBrush="{StaticResource GlassBorder}" FontSize="12"
+                                         VerticalContentAlignment="Center" />
+                                <Button Grid.Column="2" Content="Pilih Output..."
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Click="BrowseExportDir_Click" />
+                            </Grid>
+
+                            <Button Content="Tandatangani Offline &amp; Ekspor Bundel"
+                                    Style="{StaticResource PrimaryButtonStyle}"
+                                    HorizontalAlignment="Left"
+                                    Margin="0,0,0,10"
+                                    Click="SignAndExport_Click" />
+
+                            <TextBlock Text="Signature Ed25519 (Base64, 64 byte):"
+                                       FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" />
+                            <TextBox x:Name="SignaturePreviewTextBox" IsReadOnly="True"
+                                     TextWrapping="Wrap" Height="56"
+                                     FontFamily="Consolas" FontSize="11" Padding="8,6"
+                                     Background="{StaticResource GlassSurfaceAlt}"
+                                     BorderBrush="{StaticResource GlassBorder}"
+                                     Margin="0,4,0,0" />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Step 4: Verify -->
+                    <Border Style="{StaticResource GlassCardStyle}" Margin="0,0,0,14">
+                        <StackPanel>
+                            <TextBlock Text="4. Verifikasi Fail-Closed"
+                                       FontSize="14.5" FontWeight="Bold" Foreground="{StaticResource TextPrimary}" />
+                            <TextBlock Text="Uji kecocokan manifest 8 channel, SHA-256, public key RFC 8410, dan signature file."
+                                       FontSize="11.5" Foreground="{StaticResource TextMuted}" Margin="0,2,0,10" />
+
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="8" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="SignatureFileTextBox" Grid.Column="0" Padding="10,7"
+                                         BorderBrush="{StaticResource GlassBorder}" FontSize="12"
+                                         VerticalContentAlignment="Center" />
+                                <Button Grid.Column="2" Content="Pilih .sig..."
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Click="BrowseSignature_Click" />
+                            </Grid>
+
+                            <Button Content="Jalankan Verifikasi Penuh"
+                                    Style="{StaticResource SecondaryButtonStyle}"
+                                    HorizontalAlignment="Left"
+                                    Margin="0,0,0,10"
+                                    Click="VerifyAll_Click" />
+
+                            <Border Background="{StaticResource GlassSurfaceAlt}"
+                                    BorderBrush="{StaticResource GlassBorder}"
+                                    BorderThickness="1" CornerRadius="10" Padding="12">
+                                <TextBlock x:Name="VerificationDetailText"
+                                           Text="Belum diverifikasi."
+                                           TextWrapping="Wrap"
+                                           FontFamily="Consolas" FontSize="11"
+                                           Foreground="{StaticResource TextSecondary}" />
+                            </Border>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Security Notice -->
+                    <Border Background="{StaticResource PrimaryTealTint}"
+                            BorderBrush="#99F6E4" BorderThickness="1"
+                            CornerRadius="14" Padding="14,12">
+                        <StackPanel>
+                            <TextBlock Text="Pengingat Keamanan" FontWeight="Bold" FontSize="12"
+                                       Foreground="{StaticResource PrimaryTeal}" />
+                            <TextBlock Text="• Jangan pernah menyalin file *.vault.dpapi ke Git, cloud drive, atau APK.&#x0a;• Setelah ekspor, tempel Public Key SPKI ke src/security/channelPublicKey.ts &amp; ChannelTrustAnchor.kt, lalu jalankan: node scripts/channel-signing.mjs check-anchors"
+                                       TextWrapping="Wrap" FontSize="11"
+                                       Foreground="{StaticResource TextPrimary}" Margin="0,4,0,0" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </Grid>
+        </ScrollViewer>
+
+        <!-- Activity Log -->
+        <Border Grid.Row="2" Style="{StaticResource GlassCardStyle}" Padding="14,10">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <TextBlock Grid.Row="0" Text="Log Aktivitas Lokal (tanpa private key / rahasia)"
+                           FontSize="11.5" FontWeight="Bold" Foreground="{StaticResource TextSecondary}"
+                           Margin="0,0,0,6" />
+                <TextBox x:Name="LogTextBox" Grid.Row="1" IsReadOnly="True"
+                         VerticalScrollBarVisibility="Auto" TextWrapping="Wrap"
+                         FontFamily="Consolas" FontSize="11"
+                         Background="{StaticResource GlassSurfaceAlt}"
+                         BorderBrush="{StaticResource GlassBorder}" Padding="8,6" />
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

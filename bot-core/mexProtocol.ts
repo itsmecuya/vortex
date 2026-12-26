@@ -17,7 +17,8 @@
  * - Deleted/missing channels return a 24-byte Argo response with `state.type = "NON_EXISTING"`.
  *
  * Guarantees:
- * - Strictly READ-ONLY: only allows `type="get"` with `NEWSLETTER_METADATA_QUERY_ID`.
+ * - Strictly READ-ONLY: only allows `type="get"` with `NEWSLETTER_METADATA_QUERY_ID` (`6563316087068696`)
+ *   and `NEWSLETTER_SUBSCRIBED_QUERY_ID` (`6388546374527196`).
  *   NEVER sends follow/join/unfollow/leave/create/delete/update mutations.
  * - Zero new dependencies (pure Node.js Buffer / stdlib).
  * - Never guesses binary status codes or viewer roles without full structural proof.

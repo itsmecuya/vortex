@@ -104,16 +104,21 @@ jobs:
         working-directory: android
         run: ./gradlew assembleDebug --no-daemon
 
-      - name: Validate Debug APK
+      - name: Validate Debug APK and generate SHA-256 checksum
         run: |
+          set -euo pipefail
           APK_PATH="$(find android/app/build/outputs/apk/debug -name '*.apk' | head -n 1)"
           node scripts/validate-apk.mjs "${APK_PATH}"
+          sha256sum "${APK_PATH}" > "${APK_PATH}.sha256"
+          cat "${APK_PATH}.sha256"
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: wa-agent-debug-arm64
-          path: android/app/build/outputs/apk/debug/*.apk
+          path: |
+            android/app/build/outputs/apk/debug/*.apk
+            android/app/build/outputs/apk/debug/*.apk.sha256
           if-no-files-found: error
 
       - name: Decode Release Keystore (optional)
@@ -135,6 +140,17 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew assembleRelease --no-daemon
 
+      - name: Validate Release APK and generate SHA-256 checksum
+        if: ${{ inputs.build_release == 'true' && env.HAS_KEYSTORE == 'true' }}
+        env:
+          HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        run: |
+          set -euo pipefail
+          APK_PATH="$(find android/app/build/outputs/apk/release -name '*.apk' | head -n 1)"
+          node scripts/validate-apk.mjs "${APK_PATH}"
+          sha256sum "${APK_PATH}" > "${APK_PATH}.sha256"
+          cat "${APK_PATH}.sha256"
+
       - name: Upload Release APK artifact (optional)
         if: ${{ inputs.build_release == 'true' && env.HAS_KEYSTORE == 'true' }}
         env:
@@ -142,5 +158,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: wa-agent-release-arm64
-          path: android/app/build/outputs/apk/release/*.apk
-          if-no-files-found: warn
+          path: |
+            android/app/build/outputs/apk/release/*.apk
+            android/app/build/outputs/apk/release/*.apk.sha256
+          if-no-files-found: error

@@ -619,4 +619,57 @@ test('BACKEND/ANDROID PARITY: Tink API 26+ Ed25519Verify, RFC 8410 SPKI validati
   }
 });
 
+test('RELEASE FINALIZATION: Offline Signer 8-channel alignment, PROJECT_CHECKPOINT.json integrity, and CI Debug+Release APK validation', () => {
+  const root = process.cwd();
 
+  // 1. Windows Offline Signer source completeness & 8-channel alignment (no stale ChannelCountExactNine)
+  const signerBase = path.resolve(root, 'tools/offline-signer/WaAgentOfflineSigner');
+  const requiredSignerFiles = [
+    'WaAgentOfflineSigner.csproj',
+    'App.xaml',
+    'MainWindow.xaml',
+    'MainWindow.xaml.cs',
+    'Models/SignerModels.cs',
+    'Services/PathSecurityGuard.cs',
+    'Services/CanonicalManifestService.cs',
+    'Services/Ed25519KeyVaultService.cs',
+    'Services/ManifestVerificationService.cs',
+  ];
+  for (const rel of requiredSignerFiles) {
+    assert.equal(fs.existsSync(path.join(signerBase, rel)), true, `Missing Offline Signer file: ${rel}`);
+  }
+  const signerModels = fs.readFileSync(path.join(signerBase, 'Models/SignerModels.cs'), 'utf8');
+  assert.doesNotMatch(signerModels, /ChannelCountExactNine/);
+  assert.match(signerModels, /ChannelCountExactEight/);
+  const signerCanon = fs.readFileSync(path.join(signerBase, 'Services/CanonicalManifestService.cs'), 'utf8');
+  assert.match(signerCanon, /ExpectedChannelCount\s*=\s*8/);
+  assert.match(signerCanon, new RegExp(REMOVED_NON_EXISTING_ID.replace('@', '@')));
+  const signerVault = fs.readFileSync(path.join(signerBase, 'Services/Ed25519KeyVaultService.cs'), 'utf8');
+  assert.match(signerVault, /DataProtectionScope\.CurrentUser/);
+  assert.match(signerVault, /ZeroMemory/);
+
+  // 2. Persistent checkpoint JSON validity, hash parity, and zero secrets
+  const checkpointRaw = fs.readFileSync(path.resolve(root, 'docs/PROJECT_CHECKPOINT.json'), 'utf8');
+  const checkpoint = JSON.parse(checkpointRaw) as Record<string, unknown>;
+  assert.equal(checkpoint.schemaVersion, 1);
+  assert.equal(checkpoint.projectVersion, '1.0.0');
+  assert.equal(checkpoint.applicationId, 'wa.agent.cuya');
+  assert.equal(checkpoint.currentManifestHash, EXPECTED_PINNED_SHA256);
+  assert.equal(checkpoint.officialChannelCount, 8);
+  assert.equal(checkpoint.integrityStatus, 'CHANNEL_INTEGRITY_SHA256_ONLY');
+  assert.equal(checkpoint.signingStatus, 'NOT_PROVISIONED');
+  assert.equal(checkpoint.androidBuildStatus, 'BLOCKED');
+  assert.equal(checkpoint.deviceValidationStatus, 'NOT_TESTED');
+  assert.equal(checkpoint.liveValidationStatus, 'NOT_TESTED');
+  const pemMarker = ['-----BEGIN ', 'PRIVATE KEY-----'].join('');
+  assert.equal(checkpointRaw.includes(pemMarker), false);
+
+  // 3. GitHub Actions workflow validates both Debug and Release APKs and writes SHA-256 checksums
+  const workflow = fs.readFileSync(path.resolve(root, '.github/workflows/build-apk.yml'), 'utf8');
+  assert.match(workflow, /permissions:\s*\n\s*contents:\s*read/);
+  const validateMatches = workflow.match(/node scripts\/validate-apk\.mjs "\$\{APK_PATH\}"/g) ?? [];
+  assert.equal(validateMatches.length, 2, 'Workflow must validate both Debug and Release APKs');
+  const shaMatches = workflow.match(/sha256sum "\$\{APK_PATH\}" > "\$\{APK_PATH\}\.sha256"/g) ?? [];
+  assert.equal(shaMatches.length, 2, 'Workflow must generate SHA-256 checksums for both Debug and Release APKs');
+  assert.match(workflow, /android\/app\/build\/outputs\/apk\/release\/\*\.apk\.sha256/);
+});
