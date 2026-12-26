@@ -1617,7 +1617,65 @@ export const vortexApi = {
         sourceStatus: string;
         sourceNote: string;
         manualUnfollowCaveat: string;
+        reconcileTriggers?: string[];
       };
+      integrity?: {
+        ok: boolean;
+        code: 'OK' | 'CHANNEL_INTEGRITY_INVALID';
+        reason: string;
+        failedPath: string | null;
+        sha256: string | null;
+        expectedSha256: string;
+        sha256Match: boolean;
+        signatureStatus: 'VERIFIED' | 'NOT_PROVISIONED' | 'INVALID';
+        ed25519Active: boolean;
+        sha256Active: boolean;
+        protectionLevel: 'ED25519_AND_SHA256_VERIFIED' | 'SHA256_PINNED_AWAITING_ED25519' | 'INVALID';
+        channelCount: number;
+        channels: string[];
+        checkedAt: number;
+        manifestPath: string;
+        signaturePath: string;
+      };
+      inFlight?: boolean;
+      connectionState?: string;
+      summary?: {
+        trigger: string;
+        startedAt: number;
+        finishedAt: number;
+        aborted: boolean;
+        counts: Record<string, number>;
+        items: Array<{
+          channelJid: string;
+          channelName: string;
+          status:
+            | 'FOLLOWED'
+            | 'ALREADY_FOLLOWED'
+            | 'UNFOLLOWED'
+            | 'FOLLOWING'
+            | 'FAILED'
+            | 'UNKNOWN'
+            | 'BLOCKED_INTEGRITY';
+          viewerRole: string | null;
+          attempts: number;
+          retryCount: number;
+          lastCheckedAt: number | null;
+          lastFollowAt: number | null;
+          lastResult: string | null;
+          lastError: string | null;
+          errorCategory: string | null;
+        }>;
+      } | null;
+      auditLog?: Array<{
+        at: number;
+        trigger: string;
+        channelJid: string;
+        status: string;
+        viewerRole: string | null;
+        attempts: number;
+        errorCategory: string | null;
+        message: string;
+      }>;
       channels: Array<{ id: string; name: string; jid: string; source: string }>;
       states: Array<{
         channelJid: string;
@@ -1628,6 +1686,51 @@ export const vortexApi = {
         lastError: string | null;
       }>;
     }>(`/api/accounts/${encodeURIComponent(accountId)}/channels`),
+
+  inspectAccountChannels: (accountId: string) =>
+    requestJson<{
+      accountId: string;
+      metadata: Array<{
+        jid: string;
+        channelName: string;
+        viewerRole: string | null;
+        status: 'subscribed' | 'not_subscribed' | 'unknown' | 'error';
+        error: string | null;
+      }>;
+      states: Array<{
+        channelJid: string;
+        channelName: string;
+        status: string;
+        attempts: number;
+        lastAttemptAt: number | null;
+        lastError: string | null;
+      }>;
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/channels/inspect`, {
+      method: 'POST',
+    }),
+
+  reconcileAccountChannels: (accountId: string) =>
+    requestJson<{
+      accountId: string;
+      summary: {
+        trigger: string;
+        startedAt: number;
+        finishedAt: number;
+        aborted: boolean;
+        counts: Record<string, number>;
+      } | null;
+      states: Array<{
+        channelJid: string;
+        channelName: string;
+        status: string;
+        attempts: number;
+        lastAttemptAt: number | null;
+        lastError: string | null;
+      }>;
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/channels/follow`, {
+      method: 'POST',
+      body: JSON.stringify({ confirm: true }),
+    }),
 
   listStories: (accountId: string) =>
     requestJson<{

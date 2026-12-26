@@ -1,0 +1,706 @@
+/**
+ * Reliable Auto Follow & Baileys Newsletter Protocol Adapter.
+ *
+ * Guarantees:
+ * - Fail-closed cryptographic manifest verification BEFORE every check/follow.
+ * - Safe parsing of Baileys newsletter responses (never assumes binary/Buffer is JSON).
+ * - Distinguishes confirmed NOT subscribed (GUEST / NON_SUBSCRIBER) from UNKNOWN.
+ *   Never treats UNKNOWN as UNFOLLOWED and never blindly follows when status fails.
+ * - Supports First Pairing & Reconnect automatic reconciliation with per-account lock
+ *   (anti-duplicate concurrent jobs), exponential backoff retry, timeout, and rate limiting.
+ * - Honest audit logs and exact status tracking per channel:
+ *   FOLLOWED | ALREADY_FOLLOWED | UNFOLLOWED | FOLLOWING | FAILED | UNKNOWN | BLOCKED_INTEGRITY
+ */
+import { sanitizeErrorMessage } from './logger.ts';
+import {
+  verifyChannelIntegrity,
+  type ChannelIntegrityResult,
+  type VerifyChannelIntegrityOptions,
+} from '../src/security/channelIntegrity.ts';
+
+export type ChannelFollowStatus =
+  | 'FOLLOWED'
+  | 'ALREADY_FOLLOWED'
+  | 'UNFOLLOWED'
+  | 'FOLLOWING'
+  | 'FAILED'
+  | 'UNKNOWN'
+  | 'BLOCKED_INTEGRITY';
+
+export type NewsletterErrorCategory =
+  | 'network'
+  | 'timeout'
+  | 'protocol'
+  | 'permission'
+  | 'not_found'
+  | 'rate_limited'
+  | 'account_state'
+  | 'unknown';
+
+export type AutoFollowTrigger = 'first_pairing' | 'reconnect' | 'manual_action';
+
+export interface BaileysNewsletterSocketLike {
+  newsletterMetadata?: (type: 'jid' | 'invite', key: string) => Promise<unknown>;
+  newsletterFollow?: (jid: string) => Promise<unknown>;
+}
+
+export interface ChannelAuditEntry {
+  at: number;
+  accountId: string;
+  trigger: AutoFollowTrigger;
+  channelJid: string;
+  status: ChannelFollowStatus;
+  viewerRole: string | null;
+  attempts: number;
+  errorCategory: NewsletterErrorCategory | null;
+  message: string;
+}
+
+export interface ChannelRunItemState {
+  channelJid: string;
+  channelName: string;
+  status: ChannelFollowStatus;
+  viewerRole: string | null;
+  attempts: number;
+  retryCount: number;
+  lastCheckedAt: number | null;
+  lastFollowAt: number | null;
+  lastResult: ChannelFollowStatus | null;
+  lastError: string | null;
+  errorCategory: NewsletterErrorCategory | null;
+}
+
+export interface ChannelReconcileSummary {
+  accountId: string;
+  trigger: AutoFollowTrigger;
+  integrity: ChannelIntegrityResult;
+  startedAt: number;
+  finishedAt: number;
+  aborted: boolean;
+  counts: Record<ChannelFollowStatus, number>;
+  items: ChannelRunItemState[];
+  auditEntries: ChannelAuditEntry[];
+}
+
+export interface RunChannelAutoFollowOptions {
+  accountId: string;
+  trigger: AutoFollowTrigger;
+  socket: BaileysNewsletterSocketLike | null;
+  isActive: () => boolean;
+  integrityOptions?: VerifyChannelIntegrityOptions;
+  /** Inter-channel rate-limit delay in milliseconds (default: 1500ms). */
+  delayMs?: number;
+  /** Per-RPC timeout in milliseconds (default: 15000ms). */
+  timeoutMs?: number;
+  /** Maximum retries for transient errors (default: 2). */
+  maxRetries?: number;
+  /** Base exponential backoff delay in milliseconds (default: 500ms). */
+  backoffBaseMs?: number;
+  /** Optional hook to persist legacy-compatible DB row state. */
+  onPersistState?: (entry: {
+    channelJid: string;
+    channelName: string;
+    status: 'followed' | 'pending' | 'failed' | 'unverified_source';
+    attempts: number;
+    lastAttemptAt: number;
+    lastError: string | null;
+  }) => void;
+  /** Optional hook to load previous channel names/attempt counts. */
+  previousStates?: Map<string, { channelName?: string; attempts?: number; status?: string }>;
+  /** Optional sleep override for fast deterministic unit tests. */
+  sleepFn?: (ms: number) => Promise<void>;
+  /** Optional logger callback. */
+  onLog?: (level: 'INFO' | 'WARN' | 'ERROR', message: string) => void;
+}
+
+const SUBSCRIBED_ROLES = new Set(['SUBSCRIBER', 'ADMIN', 'OWNER']);
+const UNSUBSCRIBED_ROLES = new Set(['GUEST', 'NON_SUBSCRIBER', 'NOT_SUBSCRIBED']);
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timeout after ${timeoutMs}ms during ${label}`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function classifyNewsletterError(err: unknown): {
+  category: NewsletterErrorCategory;
+  retryable: boolean;
+  message: string;
+} {
+  const message = sanitizeErrorMessage(err);
+  const lower = message.toLowerCase();
+  const statusCode = Number(
+    (err as { output?: { statusCode?: number }; statusCode?: number; code?: number } | null)?.output?.statusCode ??
+      (err as { statusCode?: number } | null)?.statusCode ??
+      0
+  );
+
+  if (lower.includes('timeout') || lower.includes('timed out') || statusCode === 408 || statusCode === 504) {
+    return { category: 'timeout', retryable: true, message };
+  }
+  if (
+    lower.includes('429') ||
+    lower.includes('rate limit') ||
+    lower.includes('rate-limit') ||
+    lower.includes('too many requests') ||
+    statusCode === 429
+  ) {
+    return { category: 'rate_limited', retryable: true, message };
+  }
+  if (
+    lower.includes('404') ||
+    lower.includes('not found') ||
+    lower.includes('not-found') ||
+    lower.includes('item-not-found') ||
+    lower.includes('does not exist') ||
+    lower.includes('newsletter not exist') ||
+    statusCode === 404
+  ) {
+    return { category: 'not_found', retryable: false, message };
+  }
+  if (
+    lower.includes('401') ||
+    lower.includes('403') ||
+    lower.includes('forbidden') ||
+    lower.includes('unauthorized') ||
+    lower.includes('permission') ||
+    lower.includes('not allowed') ||
+    statusCode === 401 ||
+    statusCode === 403
+  ) {
+    return { category: 'permission', retryable: false, message };
+  }
+  if (
+    lower.includes('logged out') ||
+    lower.includes('bad session') ||
+    lower.includes('not connected') ||
+    lower.includes('connection closed') ||
+    lower.includes('socket') ||
+    statusCode === 428
+  ) {
+    return { category: 'account_state', retryable: false, message };
+  }
+  if (
+    lower.includes('econnreset') ||
+    lower.includes('enotfound') ||
+    lower.includes('eai_again') ||
+    lower.includes('network') ||
+    lower.includes('unavailable') ||
+    statusCode === 502 ||
+    statusCode === 503
+  ) {
+    return { category: 'network', retryable: true, message };
+  }
+  if (
+    lower.includes('unexpected response') ||
+    lower.includes('graphql') ||
+    lower.includes('json') ||
+    lower.includes('malformed') ||
+    lower.includes('binary') ||
+    lower.includes('protocol') ||
+    statusCode === 400
+  ) {
+    return { category: 'protocol', retryable: false, message };
+  }
+  return { category: 'unknown', retryable: false, message };
+}
+
+/**
+ * Safely normalizes Baileys newsletter/w:mex responses without assuming binary payloads are JSON.
+ */
+export function parseNewsletterProtocolResponse(raw: unknown): {
+  ok: true;
+  data: Record<string, unknown> | null;
+} | {
+  ok: false;
+  category: NewsletterErrorCategory;
+  error: string;
+} {
+  if (raw === null || raw === undefined) {
+    return { ok: true, data: null };
+  }
+
+  let value: unknown = raw;
+
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
+    const buf = Buffer.from(value);
+    if (buf.length === 0) {
+      return { ok: false, category: 'protocol', error: 'Empty binary payload received from newsletter endpoint.' };
+    }
+    const text = buf.toString('utf8').trim();
+    if (!text.startsWith('{') && !text.startsWith('[')) {
+      return {
+        ok: false,
+        category: 'protocol',
+        error: `Non-JSON binary response received (${buf.length} bytes). Refusing unsafe JSON assumption.`,
+      };
+    }
+    try {
+      value = JSON.parse(text);
+    } catch {
+      return { ok: false, category: 'protocol', error: 'Malformed JSON inside binary newsletter response.' };
+    }
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return { ok: false, category: 'protocol', error: 'Empty string response from newsletter endpoint.' };
+    }
+    try {
+      value = JSON.parse(trimmed);
+    } catch {
+      return { ok: false, category: 'protocol', error: 'Non-JSON string response from newsletter endpoint.' };
+    }
+  }
+
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { ok: false, category: 'protocol', error: 'Unexpected non-object newsletter response format.' };
+  }
+
+  const obj = value as Record<string, unknown>;
+
+  // Binary IQ error node shape: { tag: 'iq', attrs: { type: 'error', ... }, content: [...] }
+  if (obj.tag === 'iq' && obj.attrs && typeof obj.attrs === 'object') {
+    const attrs = obj.attrs as Record<string, unknown>;
+    if (attrs.type === 'error') {
+      return { ok: false, category: 'protocol', error: 'WhatsApp IQ returned type=error for newsletter query.' };
+    }
+  }
+
+  if (Array.isArray(obj.errors) && obj.errors.length > 0) {
+    const first = obj.errors[0] as { message?: unknown; extensions?: { error_code?: unknown } } | undefined;
+    const msg = String(first?.message || `GraphQL error ${first?.extensions?.error_code ?? ''}`).trim();
+    const classified = classifyNewsletterError({
+      message: msg,
+      statusCode: Number(first?.extensions?.error_code ?? 0),
+    });
+    return { ok: false, category: classified.category, error: msg };
+  }
+
+  if (typeof obj.error === 'string' && obj.error.trim()) {
+    const classified = classifyNewsletterError(obj.error);
+    return { ok: false, category: classified.category, error: obj.error.trim() };
+  }
+  if (obj.error && typeof obj.error === 'object' && typeof (obj.error as { message?: unknown }).message === 'string') {
+    const msg = String((obj.error as { message: string }).message).trim();
+    const classified = classifyNewsletterError(msg);
+    return { ok: false, category: classified.category, error: msg };
+  }
+
+  return { ok: true, data: obj };
+}
+
+export function extractSubscriptionStateFromMetadata(raw: unknown): {
+  subscription: 'SUBSCRIBED' | 'UNSUBSCRIBED' | 'UNKNOWN';
+  viewerRole: string | null;
+  channelName: string | null;
+  error: string | null;
+  errorCategory: NewsletterErrorCategory | null;
+} {
+  const parsed = parseNewsletterProtocolResponse(raw);
+  if (!parsed.ok) {
+    return {
+      subscription: 'UNKNOWN',
+      viewerRole: null,
+      channelName: null,
+      error: parsed.error,
+      errorCategory: parsed.category,
+    };
+  }
+  if (!parsed.data) {
+    return {
+      subscription: 'UNKNOWN',
+      viewerRole: null,
+      channelName: null,
+      error: 'Metadata response was empty; subscription status is UNKNOWN.',
+      errorCategory: 'protocol',
+    };
+  }
+
+  const threadMeta = parsed.data.thread_metadata as { name?: { text?: unknown } | null } | undefined;
+  const fetchedName = typeof threadMeta?.name?.text === 'string' ? threadMeta.name.text.trim() : null;
+  const viewerMeta = parsed.data.viewer_metadata as { role?: unknown } | undefined;
+  const rawRole = typeof viewerMeta?.role === 'string' ? viewerMeta.role.trim().toUpperCase() : '';
+
+  if (SUBSCRIBED_ROLES.has(rawRole)) {
+    return {
+      subscription: 'SUBSCRIBED',
+      viewerRole: rawRole,
+      channelName: fetchedName || null,
+      error: null,
+      errorCategory: null,
+    };
+  }
+  if (UNSUBSCRIBED_ROLES.has(rawRole)) {
+    return {
+      subscription: 'UNSUBSCRIBED',
+      viewerRole: rawRole,
+      channelName: fetchedName || null,
+      error: null,
+      errorCategory: null,
+    };
+  }
+
+  return {
+    subscription: 'UNKNOWN',
+    viewerRole: rawRole || null,
+    channelName: fetchedName || null,
+    error: rawRole
+      ? `Unrecognized viewer_metadata.role "${rawRole}"; refusing to assume unfollowed.`
+      : 'viewer_metadata.role missing from response; subscription status is UNKNOWN.',
+    errorCategory: 'protocol',
+  };
+}
+
+function emptyCounts(): Record<ChannelFollowStatus, number> {
+  return {
+    FOLLOWED: 0,
+    ALREADY_FOLLOWED: 0,
+    UNFOLLOWED: 0,
+    FOLLOWING: 0,
+    FAILED: 0,
+    UNKNOWN: 0,
+    BLOCKED_INTEGRITY: 0,
+  };
+}
+
+function toLegacyDbStatus(status: ChannelFollowStatus): 'followed' | 'pending' | 'failed' {
+  if (status === 'FOLLOWED' || status === 'ALREADY_FOLLOWED') return 'followed';
+  if (status === 'FAILED' || status === 'BLOCKED_INTEGRITY') return 'failed';
+  return 'pending';
+}
+
+export async function runOfficialChannelAutoFollow(
+  opts: RunChannelAutoFollowOptions
+): Promise<ChannelReconcileSummary> {
+  const startedAt = Date.now();
+  const sleep = opts.sleepFn ?? defaultSleep;
+  const delayMs = Math.max(0, Math.floor(opts.delayMs ?? 1500));
+  const timeoutMs = Math.max(100, Math.floor(opts.timeoutMs ?? 15_000));
+  const maxRetries = Math.max(0, Math.min(5, Math.floor(opts.maxRetries ?? 2)));
+  const backoffBaseMs = Math.max(10, Math.floor(opts.backoffBaseMs ?? 500));
+
+  const integrity = verifyChannelIntegrity(opts.integrityOptions);
+  const counts = emptyCounts();
+  const items: ChannelRunItemState[] = [];
+  const auditEntries: ChannelAuditEntry[] = [];
+
+  // FAIL-CLOSED: Integrity must pass BEFORE any metadata inspection or follow operation!
+  if (!integrity.ok) {
+    const blockedMsg = `${integrity.code}: ${integrity.reason}`;
+    opts.onLog?.('ERROR', `Auto Follow blocked for ${opts.accountId} (${blockedMsg})`);
+    const prevKeys = opts.previousStates ? [...opts.previousStates.keys()] : [];
+    const displayJids = prevKeys.length > 0 ? prevKeys : ['integrity-manifest'];
+    for (const jid of displayJids) {
+      const state: ChannelRunItemState = {
+        channelJid: jid,
+        channelName: opts.previousStates?.get(jid)?.channelName ?? jid,
+        status: 'BLOCKED_INTEGRITY',
+        viewerRole: null,
+        attempts: opts.previousStates?.get(jid)?.attempts ?? 0,
+        retryCount: 0,
+        lastCheckedAt: startedAt,
+        lastFollowAt: null,
+        lastResult: 'BLOCKED_INTEGRITY',
+        lastError: blockedMsg,
+        errorCategory: 'protocol',
+      };
+      items.push(state);
+      counts.BLOCKED_INTEGRITY += 1;
+      auditEntries.push({
+        at: startedAt,
+        accountId: opts.accountId,
+        trigger: opts.trigger,
+        channelJid: jid,
+        status: 'BLOCKED_INTEGRITY',
+        viewerRole: null,
+        attempts: state.attempts,
+        errorCategory: 'protocol',
+        message: blockedMsg,
+      });
+    }
+    return {
+      accountId: opts.accountId,
+      trigger: opts.trigger,
+      integrity,
+      startedAt,
+      finishedAt: Date.now(),
+      aborted: true,
+      counts,
+      items,
+      auditEntries,
+    };
+  }
+
+  let aborted = false;
+  const channels = integrity.channels;
+
+  for (let i = 0; i < channels.length; i += 1) {
+    if (!opts.socket || !opts.isActive()) {
+      aborted = true;
+      break;
+    }
+
+    const jid = channels[i];
+    const prev = opts.previousStates?.get(jid);
+    let channelName = prev?.channelName || `WA AGENT Official Channel #${i + 1}`;
+    let attempts = prev?.attempts ?? 0;
+    let retryCount = 0;
+    const checkedAt = Date.now();
+
+    const record = (
+      status: ChannelFollowStatus,
+      viewerRole: string | null,
+      lastFollowAt: number | null,
+      lastError: string | null,
+      errorCategory: NewsletterErrorCategory | null,
+      logMessage: string
+    ) => {
+      counts[status] += 1;
+      const item: ChannelRunItemState = {
+        channelJid: jid,
+        channelName,
+        status,
+        viewerRole,
+        attempts,
+        retryCount,
+        lastCheckedAt: checkedAt,
+        lastFollowAt,
+        lastResult: status,
+        lastError,
+        errorCategory,
+      };
+      items.push(item);
+      auditEntries.push({
+        at: Date.now(),
+        accountId: opts.accountId,
+        trigger: opts.trigger,
+        channelJid: jid,
+        status,
+        viewerRole,
+        attempts,
+        errorCategory,
+        message: logMessage,
+      });
+      opts.onPersistState?.({
+        channelJid: jid,
+        channelName,
+        status: toLegacyDbStatus(status),
+        attempts,
+        lastAttemptAt: Date.now(),
+        lastError,
+      });
+    };
+
+    // Step 1: Read subscription status honestly via newsletterMetadata (NEVER assume NOT FOLLOWED!)
+    if (typeof opts.socket.newsletterMetadata !== 'function') {
+      record(
+        'UNKNOWN',
+        null,
+        null,
+        'newsletterMetadata API unavailable in current Baileys socket; refusing blind follow.',
+        'protocol',
+        'Metadata API unavailable — marked UNKNOWN, follow skipped.'
+      );
+      continue;
+    }
+
+    let metaState: ReturnType<typeof extractSubscriptionStateFromMetadata> | null = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      if (!opts.isActive()) {
+        aborted = true;
+        break;
+      }
+      try {
+        const rawMeta = await withTimeout(
+          opts.socket.newsletterMetadata('jid', jid),
+          timeoutMs,
+          `newsletterMetadata(${jid})`
+        );
+        metaState = extractSubscriptionStateFromMetadata(rawMeta);
+        if (metaState.channelName) channelName = metaState.channelName;
+        // Do not retry non-error UNKNOWN roles or permanent errors
+        if (metaState.subscription !== 'UNKNOWN') break;
+        if (metaState.errorCategory === 'not_found' || metaState.errorCategory === 'permission' || metaState.errorCategory === 'protocol') {
+          break;
+        }
+        if (attempt < maxRetries && (metaState.errorCategory === 'network' || metaState.errorCategory === 'timeout' || metaState.errorCategory === 'rate_limited')) {
+          retryCount += 1;
+          await sleep(backoffBaseMs * Math.pow(2, attempt));
+          continue;
+        }
+        break;
+      } catch (err) {
+        const classified = classifyNewsletterError(err);
+        metaState = {
+          subscription: 'UNKNOWN',
+          viewerRole: null,
+          channelName: null,
+          error: classified.message,
+          errorCategory: classified.category,
+        };
+        if (classified.retryable && attempt < maxRetries && opts.isActive()) {
+          retryCount += 1;
+          await sleep(backoffBaseMs * Math.pow(2, attempt));
+          continue;
+        }
+        break;
+      }
+    }
+
+    if (aborted) break;
+
+    if (!metaState || metaState.subscription === 'UNKNOWN') {
+      // Permanent 404/not_found is FAILED; transient/unverified status stays UNKNOWN (never blindly follow!)
+      if (metaState?.errorCategory === 'not_found') {
+        attempts += 1;
+        record('FAILED', null, null, metaState.error, 'not_found', `Channel not found: ${metaState.error}`);
+      } else {
+        record(
+          'UNKNOWN',
+          metaState?.viewerRole ?? null,
+          null,
+          metaState?.error ?? 'Subscription state could not be verified.',
+          metaState?.errorCategory ?? 'unknown',
+          `Subscription check UNKNOWN — skipped follow (${metaState?.error ?? 'no role'}).`
+        );
+      }
+      continue;
+    }
+
+    if (metaState.subscription === 'SUBSCRIBED') {
+      record(
+        'ALREADY_FOLLOWED',
+        metaState.viewerRole,
+        null,
+        null,
+        null,
+        `Verified already subscribed (${metaState.viewerRole}); skipped follow.`
+      );
+      continue;
+    }
+
+    // Step 2: Confirmed UNSUBSCRIBED (e.g., GUEST) — perform follow with retry & timeout
+    if (!opts.isActive()) {
+      aborted = true;
+      break;
+    }
+    if (typeof opts.socket.newsletterFollow !== 'function') {
+      attempts += 1;
+      record(
+        'FAILED',
+        metaState.viewerRole,
+        null,
+        'newsletterFollow API unavailable in current Baileys socket.',
+        'protocol',
+        'newsletterFollow API unavailable.'
+      );
+      continue;
+    }
+
+    let followOk = false;
+    let lastFollowError: string | null = null;
+    let lastFollowCategory: NewsletterErrorCategory | null = null;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      if (!opts.isActive()) {
+        aborted = true;
+        break;
+      }
+      attempts += 1;
+      try {
+        const rawFollow = await withTimeout(
+          opts.socket.newsletterFollow(jid),
+          timeoutMs,
+          `newsletterFollow(${jid})`
+        );
+        const parsedFollow = parseNewsletterProtocolResponse(rawFollow);
+        if (!parsedFollow.ok) {
+          lastFollowError = parsedFollow.error;
+          lastFollowCategory = parsedFollow.category;
+          const retryable =
+            parsedFollow.category === 'network' ||
+            parsedFollow.category === 'timeout' ||
+            parsedFollow.category === 'rate_limited';
+          if (retryable && attempt < maxRetries && opts.isActive()) {
+            retryCount += 1;
+            await sleep(backoffBaseMs * Math.pow(2, attempt));
+            continue;
+          }
+          break;
+        }
+        // If WhatsApp explicitly returned a viewer_metadata.role that is still GUEST/unsubscribed, do not fake success.
+        const postRoleRaw = (parsedFollow.data?.viewer_metadata as { role?: unknown } | undefined)?.role;
+        const postRole = typeof postRoleRaw === 'string' ? postRoleRaw.trim().toUpperCase() : '';
+        if (postRole && UNSUBSCRIBED_ROLES.has(postRole)) {
+          lastFollowError = `WhatsApp returned viewer_metadata.role="${postRole}" after follow request.`;
+          lastFollowCategory = 'protocol';
+          break;
+        }
+        followOk = true;
+        lastFollowError = null;
+        lastFollowCategory = null;
+        break;
+      } catch (err) {
+        const classified = classifyNewsletterError(err);
+        lastFollowError = classified.message;
+        lastFollowCategory = classified.category;
+        if (classified.retryable && attempt < maxRetries && opts.isActive()) {
+          retryCount += 1;
+          await sleep(backoffBaseMs * Math.pow(2, attempt));
+          continue;
+        }
+        break;
+      }
+    }
+
+    if (aborted) break;
+
+    if (!followOk) {
+      record(
+        'FAILED',
+        metaState.viewerRole,
+        null,
+        lastFollowError ?? 'Channel follow failed.',
+        lastFollowCategory ?? 'unknown',
+        `Follow failed (${lastFollowCategory ?? 'unknown'}): ${lastFollowError ?? 'unknown error'}`
+      );
+    } else {
+      record(
+        'FOLLOWED',
+        'SUBSCRIBER',
+        Date.now(),
+        null,
+        null,
+        `Channel followed via newsletterFollow (${opts.trigger}).`
+      );
+    }
+
+    if (i < channels.length - 1 && delayMs > 0 && opts.isActive()) {
+      await sleep(delayMs);
+    }
+  }
+
+  return {
+    accountId: opts.accountId,
+    trigger: opts.trigger,
+    integrity,
+    startedAt,
+    finishedAt: Date.now(),
+    aborted,
+    counts,
+    items,
+    auditEntries,
+  };
+}

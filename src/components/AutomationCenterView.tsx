@@ -80,6 +80,7 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
   const [filterKinds, setFilterKinds] = useState('IMAGE,VIDEO');
   const [filterAction, setFilterAction] = useState<'allow' | 'block'>('allow');
   const [filterExt, setFilterExt] = useState('');
+  const [channelBusy, setChannelBusy] = useState<'inspect' | 'reconcile' | null>(null);
 
   useEffect(() => {
     if (account) {
@@ -962,73 +963,223 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
         </div>
       )}
 
-      {tab === 'channels' && (
-        <GlassCard className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Lock className="h-4 w-4 text-[var(--md-primary)]" />
-              <h3 className="text-sm font-bold text-[var(--md-on-surface)]">
-                Auto Follow WhatsApp Channels ({channelsData?.policy.verifiedChannelCount ?? 0} / {channelsData?.policy.expectedChannelCount ?? 9})
-              </h3>
+      {tab === 'channels' && (() => {
+        const integrity = channelsData?.integrity;
+        const integrityOk = integrity ? integrity.ok : true;
+        const connState = channelsData?.connectionState ?? account.runtime.state;
+        const isConnected = connState === 'CONNECTED';
+        const runItems = new Map(
+          (channelsData?.summary?.items ?? []).map((item) => [item.channelJid, item])
+        );
+        const statusTone = (status: string): 'success' | 'warning' | 'error' | 'neutral' => {
+          if (status === 'FOLLOWED' || status === 'ALREADY_FOLLOWED' || status === 'followed') return 'success';
+          if (status === 'FAILED' || status === 'BLOCKED_INTEGRITY' || status === 'failed') return 'error';
+          if (status === 'UNFOLLOWED' || status === 'UNKNOWN' || status === 'FOLLOWING') return 'warning';
+          return 'neutral';
+        };
+        const formatTs = (ts: number | null | undefined) =>
+          ts ? new Date(ts).toLocaleString(isId ? 'id-ID' : 'en-US') : '—';
+
+        const handleInspect = async () => {
+          if (!account || !isConnected || !integrityOk) return;
+          setChannelBusy('inspect');
+          setFeedback(null);
+          try {
+            const res = await vortexApi.inspectAccountChannels(account.id);
+            const subCount = res.metadata.filter((m) => m.status === 'subscribed').length;
+            const unkCount = res.metadata.filter((m) => m.status === 'unknown' || m.status === 'error').length;
+            setFeedback({
+              kind: unkCount > 0 ? 'err' : 'ok',
+              text: isId
+                ? `Inspeksi selesai: ${subCount}/${res.metadata.length} diikuti, ${unkCount} tidak terbaca/error.`
+                : `Inspection complete: ${subCount}/${res.metadata.length} subscribed, ${unkCount} unknown/error.`,
+            });
+            await loadAll();
+          } catch (err) {
+            setFeedback({ kind: 'err', text: err instanceof Error ? err.message : 'Inspect failed.' });
+          } finally {
+            setChannelBusy(null);
+          }
+        };
+
+        const handleReconcile = async () => {
+          if (!account || !isConnected || !integrityOk) return;
+          setChannelBusy('reconcile');
+          setFeedback(null);
+          try {
+            const res = await vortexApi.reconcileAccountChannels(account.id);
+            const c = res.summary?.counts ?? {};
+            setFeedback({
+              kind: (c.FAILED ?? 0) > 0 || (c.BLOCKED_INTEGRITY ?? 0) > 0 ? 'err' : 'ok',
+              text: isId
+                ? `Rekonsiliasi selesai: FOLLOWED ${c.FOLLOWED ?? 0}, ALREADY_FOLLOWED ${c.ALREADY_FOLLOWED ?? 0}, UNKNOWN ${c.UNKNOWN ?? 0}, FAILED ${c.FAILED ?? 0}.`
+                : `Reconciliation complete: FOLLOWED ${c.FOLLOWED ?? 0}, ALREADY_FOLLOWED ${c.ALREADY_FOLLOWED ?? 0}, UNKNOWN ${c.UNKNOWN ?? 0}, FAILED ${c.FAILED ?? 0}.`,
+            });
+            await loadAll();
+          } catch (err) {
+            setFeedback({ kind: 'err', text: err instanceof Error ? err.message : 'Reconcile failed.' });
+          } finally {
+            setChannelBusy(null);
+          }
+        };
+
+        return (
+          <GlassCard className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Lock className="h-4 w-4 text-[var(--md-primary)]" />
+                <h3 className="text-sm font-bold text-[var(--md-on-surface)]">
+                  Auto Follow Official Channels ({channelsData?.policy.verifiedChannelCount ?? 0} / {channelsData?.policy.expectedChannelCount ?? 9})
+                </h3>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <StatusPill tone={isConnected ? 'success' : 'neutral'}>{connState}</StatusPill>
+                <StatusPill
+                  tone={
+                    !integrityOk
+                      ? 'error'
+                      : integrity?.ed25519Active
+                        ? 'success'
+                        : 'warning'
+                  }
+                >
+                  {!integrityOk
+                    ? 'CHANNEL_INTEGRITY_INVALID'
+                    : integrity?.ed25519Active
+                      ? 'SHA-256 + Ed25519'
+                      : 'SHA-256 (Ed25519 awaiting key)'}
+                </StatusPill>
+              </div>
             </div>
-            <StatusPill tone={channelsData?.policy.sourceStatus === 'verified' ? 'success' : 'warning'}>
-              {channelsData?.policy.sourceStatus === 'verified' ? 'Verified' : 'Awaiting Source JIDs'}
-            </StatusPill>
-          </div>
-          <p className="text-xs text-[var(--md-on-surface-variant)] leading-relaxed">
-            {channelsData?.policy.sourceNote}
-          </p>
-          <p className="text-xs text-[var(--md-on-surface-muted)] leading-relaxed">
-            {channelsData?.policy.manualUnfollowCaveat}
-          </p>
-          <div className="inline-flex items-center gap-2 text-xs text-[var(--md-on-surface-muted)]">
-            <CheckCircle2 className="h-3.5 w-3.5 text-[var(--md-primary)]" />
-            {isId
-              ? 'Daftar 9 saluran terkunci terverifikasi. Follow otomatis saat koneksi/reconnect dinonaktifkan; newsletterFollow hanya dijalankan atas konfirmasi eksplisit pengguna.'
-              : 'The 9 verified channels catalog is locked. Automatic follow on connect/reconnect is disabled; newsletterFollow requires explicit user confirmation.'}
-          </div>
-          {channelsData && channelsData.channels.length > 0 && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-2 border-t border-[var(--md-outline-variant)]">
-              {channelsData.channels.map((ch) => {
-                const st = channelsData.states?.find((s) => s.channelJid === ch.jid);
-                return (
-                  <div
-                    key={ch.jid}
-                    className="flex flex-col gap-1 rounded-xl px-3 py-2 bg-[var(--md-surface-container-low)] border border-[var(--lg-glass-border)]"
-                  >
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold text-[var(--md-on-surface)] truncate">
-                          {st?.channelName || ch.name}
+
+            {!integrityOk && (
+              <div className="rounded-xl px-3.5 py-2.5 bg-[var(--lg-error-bg)] border border-[var(--lg-error-border)] text-xs text-[var(--lg-error-text)]">
+                <strong>CHANNEL_INTEGRITY_INVALID:</strong> {integrity?.reason}{' '}
+                {isId
+                  ? 'Otomasi dan Auto Follow diblokir (fail-closed). Sesi WhatsApp, database, dan arsip tetap aman.'
+                  : 'Automation and Auto Follow are blocked (fail-closed). WhatsApp session, database, and archives remain intact.'}
+              </div>
+            )}
+
+            <div className="space-y-1">
+              <p className="text-xs text-[var(--md-on-surface-variant)] leading-relaxed">
+                {channelsData?.policy.sourceNote}
+              </p>
+              <p className="text-xs text-[var(--md-on-surface-muted)] leading-relaxed">
+                {channelsData?.policy.manualUnfollowCaveat}
+              </p>
+              {integrity?.sha256 && (
+                <div className="text-[11px] font-mono text-[var(--md-on-surface-muted)] break-all">
+                  Manifest SHA-256: {integrity.sha256}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--md-outline-variant)]">
+              <div className="inline-flex items-center gap-2 text-xs text-[var(--md-on-surface-muted)]">
+                <CheckCircle2 className="h-3.5 w-3.5 text-[var(--md-primary)]" />
+                {channelsData?.inFlight
+                  ? (isId ? 'Rekonsiliasi sedang berjalan...' : 'Reconciliation in progress...')
+                  : (isId
+                    ? 'Pemicu aktif: pairing pertama, setiap reconnect, dan rekonsiliasi manual.'
+                    : 'Active triggers: first pairing, every reconnect, and manual reconciliation.')}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <GlassButton
+                  size="sm"
+                  disabled={!isConnected || !integrityOk || channelBusy !== null || Boolean(channelsData?.inFlight)}
+                  onClick={() => void handleInspect()}
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${channelBusy === 'inspect' ? 'animate-spin' : ''}`} />
+                  {isId ? 'Cek Status' : 'Inspect Status'}
+                </GlassButton>
+                <GlassButton
+                  size="sm"
+                  variant="primary"
+                  disabled={!isConnected || !integrityOk || channelBusy !== null || Boolean(channelsData?.inFlight)}
+                  onClick={() => void handleReconcile()}
+                >
+                  <Radio className={`h-3.5 w-3.5 ${channelBusy === 'reconcile' ? 'animate-spin' : ''}`} />
+                  {isId ? 'Rekonsiliasi 9 Saluran' : 'Reconcile 9 Channels'}
+                </GlassButton>
+              </div>
+            </div>
+
+            {channelsData?.summary && (
+              <div className="flex flex-wrap gap-2 text-[11px] text-[var(--md-on-surface-variant)]">
+                <span>Trigger: <strong>{channelsData.summary.trigger}</strong></span>
+                <span>FOLLOWED: <strong>{channelsData.summary.counts.FOLLOWED ?? 0}</strong></span>
+                <span>ALREADY_FOLLOWED: <strong>{channelsData.summary.counts.ALREADY_FOLLOWED ?? 0}</strong></span>
+                <span>UNKNOWN: <strong>{channelsData.summary.counts.UNKNOWN ?? 0}</strong></span>
+                <span>FAILED: <strong>{channelsData.summary.counts.FAILED ?? 0}</strong></span>
+                <span>BLOCKED_INTEGRITY: <strong>{channelsData.summary.counts.BLOCKED_INTEGRITY ?? 0}</strong></span>
+              </div>
+            )}
+
+            {channelsData && channelsData.channels.length > 0 && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-2 border-t border-[var(--md-outline-variant)]">
+                {channelsData.channels.map((ch) => {
+                  const st = channelsData.states?.find((s) => s.channelJid === ch.jid);
+                  const run = runItems.get(ch.jid);
+                  const displayStatus = run?.status ?? st?.status ?? 'UNKNOWN';
+                  const lastErr = run?.lastError ?? st?.lastError ?? null;
+                  return (
+                    <div
+                      key={ch.jid}
+                      className="flex flex-col gap-1 rounded-xl px-3 py-2.5 bg-[var(--md-surface-container-low)] border border-[var(--lg-glass-border)]"
+                    >
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-[var(--md-on-surface)] truncate">
+                            {run?.channelName || st?.channelName || ch.name}
+                          </div>
+                          <div className="text-[11px] font-mono text-[var(--md-on-surface-muted)] truncate">
+                            {ch.jid}
+                          </div>
                         </div>
-                        <div className="text-[11px] font-mono text-[var(--md-on-surface-muted)] truncate">
-                          {ch.jid}
-                        </div>
+                        <StatusPill tone={statusTone(displayStatus)}>
+                          {displayStatus}
+                        </StatusPill>
                       </div>
-                      <StatusPill
-                        tone={
-                          st?.status === 'followed'
-                            ? 'success'
-                            : st?.status === 'failed'
-                              ? 'error'
-                              : 'neutral'
-                        }
-                      >
-                        {st?.status ?? 'pending'}
-                      </StatusPill>
+                      <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-[var(--md-on-surface-muted)]">
+                        <span>{isId ? 'Cek:' : 'Checked:'} {formatTs(run?.lastCheckedAt ?? st?.lastAttemptAt)}</span>
+                        <span>{isId ? 'Follow:' : 'Followed:'} {formatTs(run?.lastFollowAt)}</span>
+                        <span>{isId ? 'Retry:' : 'Retries:'} {run?.retryCount ?? 0}</span>
+                        {run?.viewerRole && <span>Role: {run.viewerRole}</span>}
+                      </div>
+                      {lastErr && (
+                        <div className="text-[10px] font-mono text-[var(--lg-error-text)] truncate" title={lastErr}>
+                          {lastErr}
+                        </div>
+                      )}
                     </div>
-                    {st?.lastError && (
-                      <div className="text-[10px] font-mono text-[var(--lg-error-text)] truncate" title={st.lastError}>
-                        {st.lastError}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </GlassCard>
-      )}
+                  );
+                })}
+              </div>
+            )}
+
+            {channelsData?.auditLog && channelsData.auditLog.length > 0 && (
+              <div className="pt-2 border-t border-[var(--md-outline-variant)] space-y-1.5">
+                <div className="text-xs font-semibold text-[var(--md-on-surface)]">
+                  {isId ? 'Audit Log Terbaru' : 'Recent Audit Log'}
+                </div>
+                <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
+                  {[...channelsData.auditLog].reverse().slice(0, 15).map((entry, idx) => (
+                    <div
+                      key={`${entry.at}-${entry.channelJid}-${idx}`}
+                      className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono px-2 py-1 rounded-lg bg-[var(--md-surface-container-low)] text-[var(--md-on-surface-variant)]"
+                    >
+                      <span className="truncate">{entry.channelJid} · {entry.trigger}</span>
+                      <span className="truncate">{entry.status}{entry.errorCategory ? ` (${entry.errorCategory})` : ''}</span>
+                      <span>{formatTs(entry.at)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </GlassCard>
+        );
+      })()}
     </div>
   );
 };

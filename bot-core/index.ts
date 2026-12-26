@@ -17,6 +17,8 @@ export * from './plugins/index.ts';
 export * from './parityCatalog.ts';
 export * from './dependencyHealth.ts';
 export * from './channelsConfig.ts';
+export * from './channelAutoFollow.ts';
+export * from '../src/security/channelIntegrity.ts';
 export * from './automationEngine.ts';
 export * from './avatarDiskCache.ts';
 export * from './aiProvider.ts';

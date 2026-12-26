@@ -1,0 +1,107 @@
+# WA AGENT — Official Channel Cryptographic Security Architecture
+
+This document defines the real file locations, cryptographic algorithm roles, verification flow, provisioning status, and update procedures protecting the **9 official WhatsApp channels** in **WA AGENT** (`wa.agent.cuya`).
+
+## 1. Exact File Inventory
+
+| Component | Actual Path | Purpose |
+| --- | --- | --- |
+| Canonical Channel Manifest | `config/channels.manifest.json` | Canonical UTF-8 JSON containing the 9 sorted `@newsletter` JIDs and metadata (`schemaVersion`, `product`, `packageId`, `algorithm`, `digestAlgorithm`). |
+| SHA-256 Digest File | `config/channels.manifest.sha256` | Reproducible hexadecimal SHA-256 digest of the canonical manifest bytes (`f5ca897ce567217b1a2d073d6b71ff2b8b79a8c0d39f7862a76a410dec36aef0`). |
+| Digital Signature File | `config/channels.manifest.sig` | Base64-encoded 64-byte **Ed25519** digital signature over the canonical manifest bytes (currently placeholder `UNSIGNED_AWAITING_TRUSTED_SIGNING_KEY` until offline key provisioning is completed). |
+| Backend Public Key & Pin Anchor | `src/security/channelPublicKey.ts` | Independent trust anchor storing `PINNED_MANIFEST_SHA256`, `EXPECTED_MANIFEST_CHANNEL_COUNT = 9`, and `CHANNEL_MANIFEST_PUBLIC_KEY_SPKI_B64` (currently `null` until offline key generation). |
+| Android Native Trust Anchor | `android/app/src/main/java/wa/agent/cuya/security/ChannelTrustAnchor.kt` | Mirrors the pinned SHA-256 digest and Ed25519 SPKI public key (`PUBLIC_KEY_SPKI_BASE64`, currently `""`) for native Kotlin verification via `SHA-256` and `Ed25519`. |
+| Runtime Integrity Verifier | `src/security/channelIntegrity.ts` | Fail-closed verifier enforcing schema validation, exact 9 unique `@newsletter` JIDs, canonical UTF-8 serialization, constant-time SHA-256 matching, and Ed25519 verification via `crypto.verify(null, ...)`. |
+| Offline Signing CLI Tool | `scripts/channel-signing.mjs` | Operator utility supporting `digest`, `keygen --out-dir`, `sign --private-key`, and `verify --public-key`. Refuses to create or read private keys inside the repository tree. |
+| Channel Catalog & Policy | `bot-core/channelsConfig.ts` | Exposes the 9 verified `@newsletter` JIDs and live policy metadata including `verifyChannelIntegrity()`. |
+| Auto Follow & Protocol Adapter | `bot-core/channelAutoFollow.ts` | Isolated Baileys `newsletterMetadata` / `newsletterFollow` adapter enforcing fail-closed integrity verification, safe non-JSON/binary parsing, `UNKNOWN` protection, retry/backoff, timeouts, rate limiting, and audit logging. |
+| Private Signing Key | **External offline storage only** | Must **never** exist in the repository, APK, database, frontend bundle, environment variables of the app, or logs. |
+
+## 2. Roles of Each Cryptographic Primitive
+
+- **SHA-256 (Cryptographic Hash / Digest):**
+  Computes a fixed 256-bit fingerprint over the canonical UTF-8 bytes of `config/channels.manifest.json`. Detects accidental corruption or unauthorized modification when compared against `PINNED_MANIFEST_SHA256`. A hash alone does **not** prove authorship if an attacker can replace both the manifest and the pin inside source code.
+- **Ed25519 (Asymmetric Digital Signature):**
+  Proves authenticity and integrity using an asymmetric key pair. Only the holder of the **offline private key** can produce a valid 64-byte signature over the canonical manifest bytes; anyone holding the embedded **public key** (`src/security/channelPublicKey.ts` and `ChannelTrustAnchor.kt`) can verify it.
+- **Base64 (Encoding Only):**
+  Used solely to serialize binary DER SPKI public keys and raw 64-byte Ed25519 signatures as printable ASCII text. Base64 provides **zero** secrecy, hashing, or cryptographic security.
+- **Public Key vs Private Key:**
+  - The **public key** is safe to commit inside `src/security/channelPublicKey.ts` and `ChannelTrustAnchor.kt` because it can only verify signatures.
+  - The **private key** signs manifest updates offline and must remain strictly outside the repository, CI logs, APK, and database.
+
+## 3. Verification & Auto Follow Flow
+
+```text
+  config/channels.manifest.json
+        │
+        ▼ (canonical UTF-8 JSON, sorted keys, sorted 9 unique @newsletter JIDs)
+  src/security/channelIntegrity.ts
+        ├──► 1. Check schemaVersion, product, packageId, algorithm, exact 9 IDs
+        ├──► 2. Recompute SHA-256 ──► compare timing-safe with src/security/channelPublicKey.ts
+        └──► 3. Check config/channels.manifest.sig + Ed25519 public key
+                  ├── Valid signature & key ──► ED25519_AND_SHA256_VERIFIED (ok: true)
+                  ├── Both unprovisioned (strict off) ──► SHA256_PINNED_AWAITING_ED25519 (ok: true, ed25519Active: false)
+                  └── Any mismatch / partial / tamper ──► CHANNEL_INTEGRITY_INVALID (ok: false)
+                                                               │
+                                                               ▼
+                                          FAIL-CLOSED: Block runtime start(),
+                                          startup notifications, inspect, follow,
+                                          and Auto Follow. Preserve WA session,
+                                          SQLite DB, media, and archives intact.
+
+  When ok === true AND WhatsApp connection === READY (first_pairing or reconnect):
+        │
+        ▼ (per-account execution lock prevents duplicate concurrent runs)
+  bot-core/channelAutoFollow.ts
+        ├──► newsletterMetadata('jid', jid) with timeout + retry/backoff
+        │       ├── SUBSCRIBER / ADMIN / OWNER ──► ALREADY_FOLLOWED (skip follow)
+        │       ├── GUEST / NON_SUBSCRIBER ──────► newsletterFollow(jid)
+        │       │       ├── OK & role not GUEST ─► FOLLOWED
+        │       │       └── Error / GUEST role ──► FAILED
+        │       ├── 404 / not-found ─────────────► FAILED (no blind follow)
+        │       └── Missing role / non-JSON / err► UNKNOWN (never blindly follow!)
+        └──► Persist legacy-compatible state + rich 7-status summary & audit log
+```
+
+## 4. Current Honest Provisioning Status
+
+- **Canonical 9-channel manifest & SHA-256 pinning:** **Active** (`f5ca897ce567217b1a2d073d6b71ff2b8b79a8c0d39f7862a76a410dec36aef0`).
+- **Ed25519 offline signing key & signature:** **Not yet provisioned.**
+  - `src/security/channelPublicKey.ts` has `CHANNEL_MANIFEST_PUBLIC_KEY_SPKI_B64 = null`.
+  - `android/app/src/main/java/wa/agent/cuya/security/ChannelTrustAnchor.kt` has `PUBLIC_KEY_SPKI_BASE64 = ""`.
+  - `config/channels.manifest.sig` contains `UNSIGNED_AWAITING_TRUSTED_SIGNING_KEY`.
+  - No fake signature or private key has been fabricated or placed inside the repository.
+  - Passing `{ requireSignature: true }` to `verifyChannelIntegrity()` fails closed until real offline provisioning is completed.
+
+## 5. Offline Key Provisioning & Channel ID Update Procedure
+
+Run these commands locally **outside** the repository tree for the private key directory (for example, `~/secure-wa-agent-keys` on your workstation):
+
+1. **Generate an offline Ed25519 key pair** (refuses directories inside the repo):
+   ```bash
+   node scripts/channel-signing.mjs keygen --out-dir ~/secure-wa-agent-keys
+   ```
+2. **Anchor the public key** printed by step 1 into:
+   - `src/security/channelPublicKey.ts` (`CHANNEL_MANIFEST_PUBLIC_KEY_SPKI_B64`)
+   - `android/app/src/main/java/wa/agent/cuya/security/ChannelTrustAnchor.kt` (`PUBLIC_KEY_SPKI_BASE64`)
+3. **When updating any of the 9 official channel IDs:**
+   - Update `config/channels.manifest.json` (sorted canonical JSON with exact 9 `@newsletter` JIDs) and `bot-core/channelsConfig.ts`.
+   - Recompute the SHA-256 digest:
+     ```bash
+     node scripts/channel-signing.mjs digest
+     ```
+   - Update `config/channels.manifest.sha256`, `PINNED_MANIFEST_SHA256` in `src/security/channelPublicKey.ts`, and `PINNED_MANIFEST_SHA256` in `ChannelTrustAnchor.kt`.
+4. **Sign the canonical manifest offline:**
+   ```bash
+   node scripts/channel-signing.mjs sign --private-key ~/secure-wa-agent-keys/channel-manifest-private.pem
+   ```
+5. **Verify the signature locally:**
+   ```bash
+   node scripts/channel-signing.mjs verify --public-key ~/secure-wa-agent-keys/channel-manifest-public.spki.b64
+   ```
+6. Run the full test suite before building a signed release APK.
+
+## 6. Trust Boundaries & Limitations
+
+- Source-level SHA-256 and Ed25519 verification protect against corrupted manifests, tampered configuration files, accidental ID edits, and unauthorized replacements of `config/channels.manifest.json`.
+- If an attacker obtains full write access to modify **both** the compiled application binary and its embedded public key anchor, source-level checks alone cannot defeat them. Release-grade tamper resistance requires **Android APK signing (v2/v3 keystore)** and trusted distribution channels in addition to Ed25519 manifest signing.

@@ -3681,7 +3681,27 @@ export async function createApp(options?: {
         res.status(404).json({ error: 'Media item not found.' });
         return;
       }
-      res.setHeader('Content-Type', resolved.media.mimeType);
+      const rawMime = (resolved.media.mimeType || 'application/octet-stream').trim().toLowerCase();
+      const baseMime = rawMime.split(';')[0]?.trim() || 'application/octet-stream';
+      const isActiveWebContent =
+        baseMime === 'text/html' ||
+        baseMime === 'application/xhtml+xml' ||
+        baseMime === 'image/svg+xml' ||
+        baseMime === 'text/javascript' ||
+        baseMime === 'application/javascript' ||
+        baseMime === 'text/xml' ||
+        baseMime === 'application/xml';
+      const safeDownloadName =
+        String(resolved.media.fileName || 'media.bin')
+          .replace(/[^\x20-\x7E]/g, '_')
+          .replace(/["\\;\r\n]/g, '_')
+          .trim() || 'media.bin';
+      res.setHeader('Content-Type', isActiveWebContent ? 'application/octet-stream' : resolved.media.mimeType);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader(
+        'Content-Disposition',
+        `${isActiveWebContent ? 'attachment' : 'inline'}; filename="${safeDownloadName}"`
+      );
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.sendFile(resolved.absPath);
     } catch {
@@ -3914,8 +3934,10 @@ export async function createApp(options?: {
   // --- WA AGENT v1.0.0 Extended Operational Endpoints ---
 
   api.get('/channels/policy', (_req: Request, res: Response) => {
+    const policy = getChannelFollowPolicy();
     res.json({
-      policy: getChannelFollowPolicy(),
+      policy,
+      integrity: policy.integrity,
       channels: VERIFIED_CUYARA_CHANNELS,
     });
   });
@@ -3927,41 +3949,35 @@ export async function createApp(options?: {
         res.status(404).json({ error: 'Account not found.' });
         return;
       }
+      const policy = getChannelFollowPolicy();
+      const rt = manager.getRuntime(accountId);
+      const statusSnap = rt?.getOfficialChannelStatusSnapshot() ?? null;
+      const integrity = statusSnap?.integrity ?? policy.integrity;
       res.json({
-        policy: getChannelFollowPolicy(),
+        policy: { ...policy, integrity },
+        integrity,
+        inFlight: statusSnap?.inFlight ?? false,
+        connectionState: statusSnap?.connectionState ?? 'STOPPED',
+        summary: statusSnap?.summary ?? null,
+        auditLog: statusSnap?.auditLog ?? [],
         channels: VERIFIED_CUYARA_CHANNELS,
-        states: manager.db.listChannelFollowStates(accountId),
+        states: statusSnap?.states ?? manager.db.listChannelFollowStates(accountId),
       });
     } catch (err) {
       res.status(400).json({ error: sanitizeErrorMessage(err) });
     }
   });
 
-  // Read-only channel metadata inspection (never invokes newsletterFollow)
+  // Read-only channel metadata inspection (never invokes newsletterFollow; fail-closed on invalid manifest)
   api.post('/accounts/:id/channels/inspect', async (req: Request, res: Response) => {
     try {
       const accountId = sanitizeAccountId(String(req.params.id));
-      const rt = manager.getRuntime(accountId);
-      if (!rt) {
-        res.status(404).json({ error: 'Account not found.' });
-        return;
-      }
-      const metadata = await rt.inspectOfficialChannelsMetadata();
-      res.json({ accountId, metadata, states: rt.getOfficialChannelSubscriptionStates() });
-    } catch (err) {
-      res.status(400).json({ error: sanitizeErrorMessage(err) });
-    }
-  });
-
-  // Explicit user-triggered follow endpoint (strictly requires { confirm: true })
-  api.post('/accounts/:id/channels/follow', async (req: Request, res: Response) => {
-    try {
-      const accountId = sanitizeAccountId(String(req.params.id));
-      const confirmSchema = z.object({ confirm: z.literal(true) }).strict();
-      const parsed = confirmSchema.safeParse(req.body);
-      if (!parsed.success) {
-        res.status(400).json({
-          error: 'Explicit user confirmation ({ "confirm": true }) is required to execute newsletterFollow.',
+      const policy = getChannelFollowPolicy();
+      if (!policy.integrity.ok) {
+        res.status(409).json({
+          error: `${policy.integrity.code}: ${policy.integrity.reason}`,
+          code: 'CHANNEL_INTEGRITY_INVALID',
+          integrity: policy.integrity,
         });
         return;
       }
@@ -3970,18 +3986,74 @@ export async function createApp(options?: {
         res.status(404).json({ error: 'Account not found.' });
         return;
       }
-      const snap = rt.getSnapshot();
-      if (snap.state !== 'CONNECTED') {
-        res.status(409).json({ error: 'Account must be CONNECTED before executing channel follow.' });
-        return;
-      }
-      await rt.followOfficialChannels({ explicitUserConfirmation: true });
+      const metadata = await rt.inspectOfficialChannelsMetadata();
+      const statusSnap = rt.getOfficialChannelStatusSnapshot();
       res.json({
         accountId,
-        states: rt.getOfficialChannelSubscriptionStates(),
+        metadata,
+        integrity: statusSnap.integrity,
+        states: statusSnap.states,
+        auditLog: statusSnap.auditLog,
       });
     } catch (err) {
-      res.status(400).json({ error: sanitizeErrorMessage(err) });
+      const msg = sanitizeErrorMessage(err);
+      if (msg.includes('CHANNEL_INTEGRITY_INVALID')) {
+        res.status(409).json({ error: msg, code: 'CHANNEL_INTEGRITY_INVALID' });
+        return;
+      }
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  // Manual reconciliation trigger (fail-closed on invalid manifest; rejects explicit { confirm: false })
+  api.post('/accounts/:id/channels/follow', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const policy = getChannelFollowPolicy();
+      if (!policy.integrity.ok) {
+        res.status(409).json({
+          error: `${policy.integrity.code}: ${policy.integrity.reason}`,
+          code: 'CHANNEL_INTEGRITY_INVALID',
+          integrity: policy.integrity,
+        });
+        return;
+      }
+      if (req.body && typeof req.body === 'object' && 'confirm' in req.body) {
+        const confirmSchema = z.object({ confirm: z.boolean() }).strict();
+        const parsed = confirmSchema.safeParse(req.body);
+        if (!parsed.success || parsed.data.confirm !== true) {
+          res.status(400).json({
+            error: 'Invalid confirmation payload; pass { "confirm": true } or an empty body to reconcile.',
+          });
+          return;
+        }
+      }
+      const rt = manager.getRuntime(accountId);
+      if (!rt) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const snap = rt.getSnapshot();
+      if (snap.state !== 'CONNECTED') {
+        res.status(409).json({ error: 'Account must be CONNECTED before executing channel reconciliation.' });
+        return;
+      }
+      const summary = await rt.reconcileOfficialChannelFollows({ trigger: 'manual_action' });
+      const statusSnap = rt.getOfficialChannelStatusSnapshot();
+      res.json({
+        accountId,
+        integrity: statusSnap.integrity,
+        summary,
+        auditLog: statusSnap.auditLog,
+        states: statusSnap.states,
+      });
+    } catch (err) {
+      const msg = sanitizeErrorMessage(err);
+      if (msg.includes('CHANNEL_INTEGRITY_INVALID')) {
+        res.status(409).json({ error: msg, code: 'CHANNEL_INTEGRITY_INVALID' });
+        return;
+      }
+      res.status(400).json({ error: msg });
     }
   });
 

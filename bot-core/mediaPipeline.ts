@@ -18,7 +18,7 @@ import { classifyYtDlpError } from './plugins/ytdlpHelper.ts';
 import { sanitizeErrorMessage } from './logger.ts';
 
 export type ResolvedMediaType = 'IMAGE' | 'VIDEO' | 'AUDIO' | 'GIF' | 'CAROUSEL' | 'UNKNOWN';
-export type MediaPlatform = 'tiktok' | 'instagram' | 'youtube' | 'other';
+export type MediaPlatform = 'tiktok' | 'instagram' | 'youtube' | 'facebook' | 'twitter' | 'other';
 
 export interface MediaSourceClassification {
   platform: MediaPlatform;
@@ -221,6 +221,34 @@ export function resolveMediaSourceType(rawUrl: string): MediaSourceClassificatio
       isInstagramPost: false,
       isInstagramReel: false,
       isYouTube: true,
+    };
+  }
+
+  if (/(^|\.)(facebook\.com|fb\.watch|fb\.gg|fb\.com)$/i.test(host)) {
+    return {
+      platform: 'facebook',
+      type: /\/(photo|photos)\b/i.test(pathname) ? 'IMAGE' : /\/(watch|reel|reels|videos)\b/i.test(pathname) || host === 'fb.watch' ? 'VIDEO' : 'UNKNOWN',
+      imgIndex: null,
+      invalidImgIndex: false,
+      isShortTikTok: false,
+      isTikTokPhoto: false,
+      isInstagramPost: false,
+      isInstagramReel: false,
+      isYouTube: false,
+    };
+  }
+
+  if (/(^|\.)(twitter\.com|x\.com|fxtwitter\.com|vxtwitter\.com)$/i.test(host)) {
+    return {
+      platform: 'twitter',
+      type: 'UNKNOWN',
+      imgIndex: null,
+      invalidImgIndex: false,
+      isShortTikTok: false,
+      isTikTokPhoto: false,
+      isInstagramPost: false,
+      isInstagramReel: false,
+      isYouTube: false,
     };
   }
 

@@ -1,10 +1,12 @@
 import type { ChannelFollowConfig } from './types.ts';
+import { verifyChannelIntegrity } from '../src/security/channelIntegrity.ts';
 
 /**
  * Official WhatsApp Channel Auto-Follow catalog.
  *
  * Verified verbatim from itsmecuya/CUYARA-Core (main/server/newsletterAutoFollow.ts, lines 12-22)
  * and cross-checked identical in itsmecuya/WA-AGENT (main/server/newsletterAutoFollow.ts).
+ * Canonical signed manifest lives at config/channels.manifest.json.
  */
 export const EXPECTED_OFFICIAL_CHANNEL_COUNT = 9;
 
@@ -49,26 +51,30 @@ export const VERIFIED_CUYARA_CHANNELS: readonly ChannelFollowConfig[] = Object.f
 );
 
 export function getChannelFollowPolicy() {
+  const integrity = verifyChannelIntegrity();
   return {
     lockedEnabled: true,
     uiToggleAllowed: false,
-    automaticOnConnect: false,
-    explicitConfirmationRequired: true,
+    automaticOnConnect: true,
+    explicitConfirmationRequired: false,
     expectedChannelCount: EXPECTED_OFFICIAL_CHANNEL_COUNT,
     verifiedChannelCount: VERIFIED_CUYARA_CHANNELS.length,
     sourceRepo: 'https://github.com/itsmecuya/CUYARA-Core/blob/main/server/newsletterAutoFollow.ts',
-    sourceStatus:
-      VERIFIED_CUYARA_CHANNELS.length === EXPECTED_OFFICIAL_CHANNEL_COUNT
+    sourceStatus: !integrity.ok
+      ? 'integrity_invalid'
+      : VERIFIED_CUYARA_CHANNELS.length === EXPECTED_OFFICIAL_CHANNEL_COUNT
         ? 'verified'
         : VERIFIED_CUYARA_CHANNELS.length > 0
           ? 'partial'
           : 'awaiting_source_jids',
-    sourceNote:
-      VERIFIED_CUYARA_CHANNELS.length === EXPECTED_OFFICIAL_CHANNEL_COUNT
-        ? `${VERIFIED_CUYARA_CHANNELS.length} dari ${EXPECTED_OFFICIAL_CHANNEL_COUNT} JID @newsletter resmi WA AGENT terverifikasi. Follow otomatis saat koneksi/reconnect dinonaktifkan demi keamanan; inspeksi metadata bersifat read-only dan follow memerlukan aksi serta konfirmasi eksplisit pengguna.`
-        : `${VERIFIED_CUYARA_CHANNELS.length} dari ${EXPECTED_OFFICIAL_CHANNEL_COUNT} saluran terverifikasi.`,
+    sourceNote: !integrity.ok
+      ? `CHANNEL_INTEGRITY_INVALID: ${integrity.reason} Auto Follow dan otomasi diblokir (fail-closed) tanpa menghapus sesi atau arsip.`
+      : integrity.ed25519Active
+        ? `${VERIFIED_CUYARA_CHANNELS.length} dari ${EXPECTED_OFFICIAL_CHANNEL_COUNT} JID @newsletter resmi terverifikasi dengan SHA-256 + tanda tangan digital Ed25519.`
+        : `${VERIFIED_CUYARA_CHANNELS.length} dari ${EXPECTED_OFFICIAL_CHANNEL_COUNT} JID @newsletter resmi terverifikasi dengan SHA-256 canonical manifest. Tanda tangan Ed25519 belum diprovisioning (menunggu signing key offline).`,
     manualUnfollowCaveat:
-      'Operasi newsletterFollow tidak pernah dijalankan otomatis saat startup, pairing awal, reconnect, atau recovery. Pembacaan status dan metadata dipisahkan dari aksi follow, dan setiap aksi follow memerlukan konfirmasi eksplisit.',
-    reconcileTriggers: ['explicit_user_action'],
+      'Auto Follow dijalankan otomatis setelah pairing pertama & setiap reconnect saat koneksi READY serta integritas manifest lolos. Jika pengguna melakukan unfollow manual, status diperiksa ulang via newsletterMetadata dan diikuti kembali secara aman; jika status tidak terbaca (UNKNOWN), sistem tidak melakukan follow membabi buta.',
+    reconcileTriggers: ['first_pairing', 'reconnect', 'manual_action'] as const,
+    integrity,
   };
 }

@@ -5,11 +5,14 @@ import {
   Check,
   CheckCheck,
   Database,
+  Download,
+  ExternalLink,
   Eye,
   FileText,
   Inbox,
   Loader2,
   Lock,
+  RotateCw,
   Search,
   Send,
   ShieldAlert,
@@ -18,7 +21,6 @@ import {
 } from 'lucide-react';
 import type { ExperienceMode, Language } from '../core/designTokens';
 import {
-  fetchApiBlob,
   vortexApi,
   type AccountWithRuntimeDto,
   type ConversationCountsDto,
@@ -33,66 +35,277 @@ const CHAT_PAGE_SIZE = 40;
 const MSG_PAGE_SIZE = 50;
 const MSG_INITIAL_WINDOW = 160;
 const BOTTOM_THRESHOLD_PX = 96;
+const LONG_MSG_CHAR_LIMIT = 800;
+const LONG_MSG_LINE_LIMIT = 14;
+const SAFE_URL_RE = /(https?:\/\/[^\s<>()]+[^\s<>().,!?;:'"])/gi;
+
+function formatMediaSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function classifyRenderableMedia(
+  kind: StoredMessageDto['kind'],
+  mimeType: string
+): 'image' | 'video' | 'audio' | 'pdf' | 'document' {
+  const mime = (mimeType || '').split(';')[0]?.trim().toLowerCase() ?? '';
+  // Guard active web types so SVG/HTML never render inline as images
+  if (mime === 'image/svg+xml' || mime === 'text/html' || mime === 'application/xhtml+xml') {
+    return 'document';
+  }
+  if (mime.startsWith('image/')) return 'image';
+  if (mime.startsWith('video/')) return 'video';
+  if (mime.startsWith('audio/')) return 'audio';
+  if (mime === 'application/pdf') return 'pdf';
+  if (kind === 'IMAGE' || kind === 'STICKER') return 'image';
+  if (kind === 'VIDEO' || kind === 'GIF') return 'video';
+  if (kind === 'AUDIO' || kind === 'VOICE_NOTE') return 'audio';
+  return 'document';
+}
 
 const StoredMediaPreview: React.FC<{
   url: string;
   kind: StoredMessageDto['kind'];
+  mimeType: string;
+  sizeBytes: number;
   fileName: string;
   isId: boolean;
-}> = ({ url, kind, fileName, isId }) => {
-  const [objectUrl, setObjectUrl] = useState<string | null>(null);
+}> = ({ url, kind, mimeType, sizeBytes, fileName, isId }) => {
+  const [attempt, setAttempt] = useState(0);
+  const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
+  const renderKind = classifyRenderableMedia(kind, mimeType);
+  const streamUrl = attempt > 0 ? `${url}?retry=${attempt}` : url;
+  const sizeLabel = formatMediaSize(sizeBytes);
+  const metaParts = [mimeType.split(';')[0]?.trim(), sizeLabel].filter(Boolean).join(' · ');
 
   useEffect(() => {
-    let active = true;
-    let created: string | null = null;
-    setObjectUrl(null);
     setFailed(false);
-    fetchApiBlob(url)
-      .then((blob) => {
-        if (!active) return;
-        created = URL.createObjectURL(blob);
-        setObjectUrl(created);
-      })
-      .catch(() => {
-        if (active) setFailed(true);
-      });
-    return () => {
-      active = false;
-      if (created) URL.revokeObjectURL(created);
-    };
-  }, [url]);
+    setLoading(renderKind === 'image' || renderKind === 'video' || renderKind === 'audio');
+  }, [streamUrl, renderKind]);
+
+  const handleRetry = () => {
+    setFailed(false);
+    setAttempt((n) => n + 1);
+  };
 
   if (failed) {
     return (
-      <span className="inline-flex items-center gap-1.5 text-xs opacity-75">
-        <FileText className="h-3.5 w-3.5" />
-        <span>{fileName}</span>
-      </span>
+      <div className="rounded-xl bg-black/5 border border-current/15 px-3 py-2 text-xs space-y-1.5">
+        <div className="flex items-center gap-1.5 font-medium">
+          <FileText className="h-3.5 w-3.5 shrink-0" />
+          <span className="truncate">{fileName}</span>
+        </div>
+        <p className="text-[11px] opacity-75">
+          {isId ? 'Gagal memuat pratinjau media.' : 'Failed to load media preview.'}
+          {metaParts ? ` (${metaParts})` : ''}
+        </p>
+        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+          <button
+            type="button"
+            onClick={handleRetry}
+            className="inline-flex items-center gap-1 text-[11px] font-semibold underline cursor-pointer"
+          >
+            <RotateCw className="h-3 w-3" />
+            <span>{isId ? 'Coba lagi' : 'Retry'}</span>
+          </button>
+          <a
+            href={url}
+            download={fileName}
+            className="inline-flex items-center gap-1 text-[11px] font-semibold underline"
+          >
+            <Download className="h-3 w-3" />
+            <span>{isId ? 'Unduh' : 'Download'}</span>
+          </a>
+        </div>
+      </div>
     );
   }
-  if (!objectUrl) {
+
+  if (renderKind === 'image') {
     return (
-      <span className="inline-flex items-center gap-1.5 text-[11px] opacity-65">
-        <Loader2 className="h-3 w-3 animate-spin" />
-        <span>{isId ? 'Memuat media…' : 'Loading media…'}</span>
-      </span>
+      <div className="space-y-1">
+        {loading && (
+          <span className="inline-flex items-center gap-1.5 text-[11px] opacity-65">
+            <Loader2 className="h-3 w-3 animate-spin" />
+            <span>{isId ? 'Memuat gambar…' : 'Loading image…'}</span>
+          </span>
+        )}
+        <img
+          src={streamUrl}
+          alt={fileName}
+          loading="lazy"
+          onLoad={() => setLoading(false)}
+          onError={() => {
+            setLoading(false);
+            setFailed(true);
+          }}
+          className={`max-h-72 rounded-xl object-contain bg-black/5 ${loading ? 'hidden' : 'block'}`}
+        />
+        {!loading && metaParts && (
+          <div className="flex items-center justify-between gap-2 text-[10px] opacity-70">
+            <span className="truncate">{metaParts}</span>
+            <a href={url} download={fileName} className="inline-flex items-center gap-1 underline shrink-0">
+              <Download className="h-2.5 w-2.5" />
+              <span>{isId ? 'Simpan' : 'Save'}</span>
+            </a>
+          </div>
+        )}
+      </div>
     );
   }
-  if (kind === 'IMAGE' || kind === 'STICKER') {
-    return <img src={objectUrl} alt={fileName} loading="lazy" className="max-h-64 rounded-xl object-contain bg-black/5" />;
+
+  if (renderKind === 'video') {
+    return (
+      <div className="space-y-1">
+        <video
+          src={streamUrl}
+          controls
+          preload="metadata"
+          playsInline
+          onLoadedMetadata={() => setLoading(false)}
+          onCanPlay={() => setLoading(false)}
+          onError={() => {
+            setLoading(false);
+            setFailed(true);
+          }}
+          className="max-h-72 max-w-full rounded-xl bg-black/10"
+        />
+        <div className="flex items-center justify-between gap-2 text-[10px] opacity-75">
+          <span className="truncate">
+            {loading ? (isId ? 'Menyiapkan video… ' : 'Buffering video… ') : ''}
+            {metaParts || fileName}
+          </span>
+          <a href={url} download={fileName} className="inline-flex items-center gap-1 underline shrink-0">
+            <Download className="h-2.5 w-2.5" />
+            <span>{isId ? 'Unduh' : 'Download'}</span>
+          </a>
+        </div>
+      </div>
+    );
   }
-  if (kind === 'VIDEO' || kind === 'GIF') {
-    return <video src={objectUrl} controls preload="metadata" className="max-h-64 rounded-xl" />;
+
+  if (renderKind === 'audio') {
+    return (
+      <div className="space-y-1 min-w-[220px]">
+        <audio
+          src={streamUrl}
+          controls
+          preload="metadata"
+          onLoadedMetadata={() => setLoading(false)}
+          onCanPlay={() => setLoading(false)}
+          onError={() => {
+            setLoading(false);
+            setFailed(true);
+          }}
+          className="max-w-full h-9"
+        />
+        <div className="flex items-center justify-between gap-2 text-[10px] opacity-75">
+          <span className="truncate">
+            {kind === 'VOICE_NOTE' ? (isId ? 'Pesan suara · ' : 'Voice note · ') : ''}
+            {metaParts || fileName}
+          </span>
+          <a href={url} download={fileName} className="inline-flex items-center gap-1 underline shrink-0">
+            <Download className="h-2.5 w-2.5" />
+            <span>{isId ? 'Unduh' : 'Download'}</span>
+          </a>
+        </div>
+      </div>
+    );
   }
-  if (kind === 'AUDIO' || kind === 'VOICE_NOTE') {
-    return <audio src={objectUrl} controls className="max-w-full" />;
-  }
+
   return (
-    <a href={objectUrl} download={fileName} className="inline-flex items-center gap-1.5 text-xs underline">
-      <FileText className="h-3.5 w-3.5" />
-      <span>{fileName}</span>
-    </a>
+    <div className="rounded-xl bg-black/5 border border-current/15 px-3 py-2 text-xs space-y-1">
+      <div className="flex items-center gap-2 min-w-0">
+        <FileText className="h-4 w-4 shrink-0" />
+        <div className="min-w-0 flex-1">
+          <p className="font-medium truncate">{fileName}</p>
+          {metaParts && <p className="text-[10px] opacity-75 truncate">{metaParts}</p>}
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-3 pt-0.5 text-[11px] font-semibold">
+        {renderKind === 'pdf' && (
+          <a
+            href={url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 underline"
+          >
+            <ExternalLink className="h-3 w-3" />
+            <span>{isId ? 'Buka PDF' : 'Open PDF'}</span>
+          </a>
+        )}
+        <a href={url} download={fileName} className="inline-flex items-center gap-1 underline">
+          <Download className="h-3 w-3" />
+          <span>{isId ? 'Unduh' : 'Download'}</span>
+        </a>
+      </div>
+    </div>
+  );
+};
+
+function renderSafeLinkedText(text: string): React.ReactNode[] {
+  const parts = text.split(SAFE_URL_RE);
+  return parts.map((part, idx) => {
+    if (/^https?:\/\//i.test(part)) {
+      try {
+        const parsed = new URL(part);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          return (
+            <a
+              key={`${idx}-${part.slice(0, 12)}`}
+              href={parsed.toString()}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline break-all opacity-95 hover:opacity-100"
+            >
+              {part}
+            </a>
+          );
+        }
+      } catch {
+        return <React.Fragment key={idx}>{part}</React.Fragment>;
+      }
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
+const MessageTextBlock: React.FC<{ text: string; isId: boolean }> = ({ text, isId }) => {
+  const [expanded, setExpanded] = useState(false);
+  const lines = text.split('\n');
+  const codePoints = Array.from(text);
+  const isLong = codePoints.length > LONG_MSG_CHAR_LIMIT || lines.length > LONG_MSG_LINE_LIMIT;
+  const previewLines = lines.slice(0, LONG_MSG_LINE_LIMIT).join('\n');
+  const previewCodePoints = Array.from(previewLines);
+  const displayText =
+    isLong && !expanded
+      ? `${previewCodePoints.slice(0, LONG_MSG_CHAR_LIMIT).join('')}…`
+      : text;
+
+  return (
+    <div className="space-y-1">
+      <p className="whitespace-pre-wrap [overflow-wrap:anywhere] break-words leading-relaxed">
+        {renderSafeLinkedText(displayText)}
+      </p>
+      {isLong && (
+        <button
+          type="button"
+          onClick={() => setExpanded((prev) => !prev)}
+          className="text-[11px] font-semibold underline opacity-85 hover:opacity-100 cursor-pointer"
+        >
+          {expanded
+            ? isId
+              ? 'Ringkas pesan'
+              : 'Show less'
+            : isId
+              ? `Baca selengkapnya (${codePoints.length.toLocaleString('id-ID')} karakter)`
+              : `Read full message (${codePoints.length.toLocaleString('en-US')} chars)`}
+        </button>
+      )}
+    </div>
   );
 };
 
@@ -209,7 +422,6 @@ export function StudioInboxView({
   const [receiptStatus, setReceiptStatus] = useState<StudioReadReceiptStatusDto | null>(null);
   const [composer, setComposer] = useState('');
   const [sending, setSending] = useState(false);
-  const [markingRead, setMarkingRead] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -464,31 +676,6 @@ export function StudioInboxView({
       setError(err instanceof Error ? err.message : isId ? 'Gagal mengirim pesan.' : 'Send failed.');
     } finally {
       setSending(false);
-    }
-  };
-
-  const handleMarkRead = async () => {
-    if (!activeAccount || !activeChatId || markingRead) return;
-    setMarkingRead(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await vortexApi.markReadOnWhatsApp(activeAccount.id, activeChatId);
-      setNotice(
-        res.sentCount > 0
-          ? isId
-            ? `${res.sentCount} tanda terima baca dikirim ke WhatsApp.`
-            : `Sent ${res.sentCount} read receipt(s) to WhatsApp.`
-          : isId
-            ? 'Tidak ada pesan menunggu tanda terima baca.'
-            : 'No messages pending read receipt.'
-      );
-      await loadLatestMessages(activeChatId, false);
-      await loadChats({ append: false });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : isId ? 'Gagal mengirim tanda terima baca.' : 'Could not send read receipts.');
-    } finally {
-      setMarkingRead(false);
     }
   };
 
@@ -848,20 +1035,17 @@ export function StudioInboxView({
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    disabled
-                    onClick={handleMarkRead}
+                  <span
                     title={
                       isId
-                        ? 'Dinonaktifkan — WA AGENT mengunci kebijakan tanda terima baca ke NEVER'
-                        : 'Disabled — WA AGENT strictly locks readReceiptPolicy to NEVER'
+                        ? 'Terkunci — WA AGENT mengunci kebijakan tanda terima baca ke NEVER'
+                        : 'Locked — WA AGENT strictly locks readReceiptPolicy to NEVER'
                     }
-                    className="h-8 px-3 rounded-xl bg-[var(--md-secondary-container)] text-[var(--md-primary)] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 cursor-not-allowed whitespace-nowrap"
+                    className="h-8 px-3 rounded-xl bg-[var(--md-secondary-container)] text-[var(--md-primary)] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap select-none"
                   >
                     <CheckCheck className="h-3.5 w-3.5" />
                     <span className="hidden sm:inline">{isId ? 'Read Receipt: NEVER' : 'Receipts: NEVER'}</span>
-                  </button>
+                  </span>
 
                   {confirmDelete ? (
                     <div className="flex items-center gap-1">
@@ -1008,12 +1192,23 @@ export function StudioInboxView({
                               <StoredMediaPreview
                                 url={`/api/accounts/${encodeURIComponent(activeAccount.id)}/media/${encodeURIComponent(m.media.id)}`}
                                 kind={m.kind}
+                                mimeType={m.media.mimeType}
+                                sizeBytes={m.media.sizeBytes}
                                 fileName={m.media.fileName}
                                 isId={isId}
                               />
                             )}
 
-                            {m.text && <p className="whitespace-pre-wrap break-words leading-relaxed">{m.text}</p>}
+                            {m.media && !m.media.available && (
+                              <div className="rounded-xl bg-black/5 border border-current/15 px-3 py-2 text-[11px] opacity-80 flex items-center gap-2">
+                                <FileText className="h-3.5 w-3.5 shrink-0" />
+                                <span className="truncate">
+                                  {m.media.fileName} · {isId ? 'Berkas media tidak tersedia di penyimpanan lokal' : 'Media file unavailable in local storage'}
+                                </span>
+                              </div>
+                            )}
+
+                            {m.text && <MessageTextBlock text={m.text} isId={isId} />}
 
                             {m.editedFromText && (
                               <p className="text-[10px] opacity-75 italic">

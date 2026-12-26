@@ -6,17 +6,36 @@
  * Usage:
  *   node scripts/validate-apk.mjs path/to/app-debug.apk
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import JSZip from 'jszip';
 
 const SECRET_REGEXES = [
-  { name: 'Google API key', re: /AIza[0-9A-Za-z_-]{20,}/ },
-  { name: 'OpenAI/generic sk- key', re: /sk-[A-Za-z0-9_-]{16,}/ },
-  { name: 'GitHub PAT', re: /ghp_[A-Za-z0-9]{20,}/ },
-  { name: 'GitHub fine-grained PAT', re: /github_pat_[A-Za-z0-9_]{20,}/ },
-  { name: 'Legacy WA AGENT session token', re: /VORTEX:~[A-Za-z0-9+/=_-]{16,}/ },
+  { name: 'Google API key', re: /AIza[0-9A-Za-z_-]{20,}/g },
+  { name: 'OpenAI/generic sk- key', re: /sk-[A-Za-z0-9_-]{16,}/g },
+  { name: 'GitHub PAT', re: /ghp_[A-Za-z0-9]{20,}/g },
+  { name: 'GitHub fine-grained PAT', re: /github_pat_[A-Za-z0-9_]{20,}/g },
+  { name: 'Legacy WA AGENT session token', re: /VORTEX:~[A-Za-z0-9+/=_-]{16,}/g },
 ];
+
+/**
+ * Narrow, hash-pinned false-positive allowance for upstream WhatsApp Web binary
+ * token dictionary (protococktail -> @whiskeysockets/baileys).
+ * Verified at doubleByteTokens[2][62] between "ptt_oot_playback" and "w":
+ * removing it corrupts WhatsApp Web wire-codec token indices.
+ * All other matches—even inside these same two files—still FAIL the scan.
+ */
+const PINNED_UPSTREAM_PROTOCOL_TOKENS = new Map([
+  [
+    'assets/bot-runtime/node_modules/protococktail/data/binary.js',
+    new Set(['7ab242f431236c83b2aeabba8d1ea0bb79619191ea1abacb68fdad4cf6a2c99f']),
+  ],
+  [
+    'assets/bot-runtime/node_modules/protococktail/data/binary.json',
+    new Set(['7ab242f431236c83b2aeabba8d1ea0bb79619191ea1abacb68fdad4cf6a2c99f']),
+  ],
+]);
 
 export async function validateApkFile(apkPath) {
   const abs = path.resolve(apkPath);
@@ -30,6 +49,7 @@ export async function validateApkFile(apkPath) {
 
   const errors = [];
   const warnings = [];
+  const allowedProtocolTokenHits = [];
 
   if (!names.includes('AndroidManifest.xml')) {
     errors.push('Missing AndroidManifest.xml');
@@ -50,11 +70,26 @@ export async function validateApkFile(apkPath) {
     const entry = zip.files[name];
     if (entry.dir) continue;
     const text = await entry.async('string');
+    const pinnedSet = PINNED_UPSTREAM_PROTOCOL_TOKENS.get(name);
     for (const { name: label, re } of SECRET_REGEXES) {
-      if (re.test(text)) {
+      re.lastIndex = 0;
+      let match;
+      while ((match = re.exec(text)) !== null) {
+        const digest = crypto.createHash('sha256').update(match[0]).digest('hex');
+        if (pinnedSet && pinnedSet.has(digest)) {
+          allowedProtocolTokenHits.push(`${name} (sha256:${digest.slice(0, 12)})`);
+          continue;
+        }
         errors.push(`Potential leaked secret (${label}) detected inside ${name}`);
+        break;
       }
     }
+  }
+
+  if (allowedProtocolTokenHits.length > 0) {
+    warnings.push(
+      `Skipped pinned upstream WhatsApp Web binary dictionary token(s): ${allowedProtocolTokenHits.join(', ')}`
+    );
   }
 
   return {

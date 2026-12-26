@@ -65,7 +65,14 @@ test('Priority 1: reconcileOfficialChannelFollows checks metadata, skips subscri
     const logger = new RedactedLogger();
     const plugins = new PluginEngine(logger);
     const media = new MediaEngine();
-    const runtime = new WhatsAppAccountRuntime({ accountId: 'ch_acc', db, logger, plugins, media });
+    const runtime = new WhatsAppAccountRuntime({
+      accountId: 'ch_acc',
+      db,
+      logger,
+      plugins,
+      media,
+      channelAutoFollowTiming: { delayMs: 0, maxRetries: 0, sleepFn: async () => undefined },
+    });
 
     // Pre-mark channel #3 as followed locally to simulate a later manual unfollow on WhatsApp
     db.upsertChannelFollowState({
@@ -110,8 +117,8 @@ test('Priority 1: reconcileOfficialChannelFollows checks metadata, skips subscri
     };
 
     attachMockConnectedSocket(runtime, mockSock);
-    // Safety gate: calling without explicitUserConfirmation MUST perform zero newsletterFollow calls
-    await runtime.reconcileOfficialChannelFollows({ delayMs: 0 });
+    // Explicit false guard MUST perform zero newsletterFollow calls
+    await runtime.reconcileOfficialChannelFollows({ explicitUserConfirmation: false, delayMs: 0 });
     assert.equal(followCalls.length, 0);
 
     // Read-only metadata inspection MUST perform zero newsletterFollow calls
@@ -119,8 +126,8 @@ test('Priority 1: reconcileOfficialChannelFollows checks metadata, skips subscri
     assert.equal(inspected.length, 9);
     assert.equal(followCalls.length, 0);
 
-    // Explicit confirmed execution follows eligible channels safely
-    await runtime.followOfficialChannels({ explicitUserConfirmation: true, delayMs: 0 });
+    // Automatic reconciliation follows eligible channels safely (without re-following SUBSCRIBER or UNKNOWN)
+    await runtime.reconcileOfficialChannelFollows({ trigger: 'reconnect', delayMs: 0, maxRetries: 0 });
 
     const states = new Map(db.listChannelFollowStates('ch_acc').map((s) => [s.channelJid, s]));
     assert.equal(states.size, 9);
@@ -158,7 +165,7 @@ test('Priority 1: reconcileOfficialChannelFollows checks metadata, skips subscri
       },
     };
     attachMockConnectedSocket(runtime, disconnectSock);
-    await runtime.reconcileOfficialChannelFollows({ explicitUserConfirmation: true, delayMs: 0 });
+    await runtime.reconcileOfficialChannelFollows({ trigger: 'reconnect', delayMs: 0, maxRetries: 0 });
     assert.ok(partialCalls.length <= 2, `Expected abort on disconnect, got ${partialCalls.length} calls`);
   } finally {
     db.close();

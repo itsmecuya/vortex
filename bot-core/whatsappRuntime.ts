@@ -69,6 +69,18 @@ import {
 } from './automationEngine.ts';
 import { VERIFIED_CUYARA_CHANNELS } from './channelsConfig.ts';
 import {
+  extractSubscriptionStateFromMetadata,
+  runOfficialChannelAutoFollow,
+  type AutoFollowTrigger,
+  type ChannelAuditEntry,
+  type ChannelReconcileSummary,
+} from './channelAutoFollow.ts';
+import {
+  verifyChannelIntegrity,
+  type ChannelIntegrityResult,
+  type VerifyChannelIntegrityOptions,
+} from '../src/security/channelIntegrity.ts';
+import {
   buildCompactMediaCaption,
   canFitAlertInMediaCaption,
   formatAlertIdentity,
@@ -589,7 +601,19 @@ export class WhatsAppAccountRuntime {
   private readonly businessHoursLastFired = new Map<string, number>();
   private readonly avatarInFlight = new Map<string, Promise<{ url: string | null; status: AvatarStatus }>>();
   private startupNotifiedInSession = false;
-  private channelFollowInFlight: Promise<void> | null = null;
+  private channelFollowInFlight: Promise<ChannelReconcileSummary | null> | null = null;
+  private lastChannelIntegrity: ChannelIntegrityResult | null = null;
+  private channelRunSummary: ChannelReconcileSummary | null = null;
+  private channelAuditLog: ChannelAuditEntry[] = [];
+  private hasOpenedInProcess = false;
+  private readonly channelIntegrityOptions?: VerifyChannelIntegrityOptions;
+  private readonly channelAutoFollowTiming?: {
+    delayMs?: number;
+    timeoutMs?: number;
+    maxRetries?: number;
+    backoffBaseMs?: number;
+    sleepFn?: (ms: number) => Promise<void>;
+  };
   private readonly mediaDownloader?: (waMsg: WAMessage) => Promise<Buffer>;
   private readonly ai?: AiEcosystemService;
 
@@ -604,6 +628,14 @@ export class WhatsAppAccountRuntime {
     ai?: AiEcosystemService;
     events?: WhatsAppRuntimeEvents;
     mediaDownloader?: (waMsg: WAMessage) => Promise<Buffer>;
+    channelIntegrityOptions?: VerifyChannelIntegrityOptions;
+    channelAutoFollowTiming?: {
+      delayMs?: number;
+      timeoutMs?: number;
+      maxRetries?: number;
+      backoffBaseMs?: number;
+      sleepFn?: (ms: number) => Promise<void>;
+    };
   }) {
     this.accountId = deps.accountId;
     this.db = deps.db;
@@ -613,6 +645,8 @@ export class WhatsAppAccountRuntime {
     this.ai = deps.ai;
     this.events = deps.events ?? {};
     this.mediaDownloader = deps.mediaDownloader;
+    this.channelIntegrityOptions = deps.channelIntegrityOptions;
+    this.channelAutoFollowTiming = deps.channelAutoFollowTiming;
     const accountDir = resolveSafeSubpath(this.db.dataDir, 'accounts', this.accountId);
     this.msgCache = new AccountMessageCache(accountDir);
     this.voCache = new ViewOnceCache(accountDir);
@@ -1475,6 +1509,30 @@ export class WhatsAppAccountRuntime {
   }
 
   async start(opts?: { resetCrashLock?: boolean; persistDesired?: boolean; reason?: 'auto_resume' }): Promise<void> {
+    // Fail-closed cryptographic verification of the official 9-channel manifest BEFORE opening any socket.
+    // Sessions, database, media, and archives are preserved untouched in diagnostic mode if integrity fails.
+    const integrity = verifyChannelIntegrity(this.channelIntegrityOptions);
+    this.lastChannelIntegrity = integrity;
+    if (!integrity.ok) {
+      const msg = `${integrity.code}: ${integrity.reason}`;
+      this.logger.error('WhatsAppRuntime', `Runtime start blocked (${msg})`, this.accountId);
+      this.appendChannelAudit([
+        {
+          at: Date.now(),
+          accountId: this.accountId,
+          trigger: 'manual_action',
+          channelJid: 'integrity-manifest',
+          status: 'BLOCKED_INTEGRITY',
+          viewerRole: null,
+          attempts: 0,
+          errorCategory: 'protocol',
+          message: msg,
+        },
+      ]);
+      this.setState('RECOVERY_REQUIRED', msg);
+      return;
+    }
+
     if (opts?.persistDesired !== false) {
       this.desiredState = 'RUNNING';
       this.persistRuntimeMeta({ desiredState: 'RUNNING' });
@@ -1979,6 +2037,33 @@ export class WhatsAppAccountRuntime {
         await this.syncReadReceiptsPrivacy('none').catch(() => undefined);
       }
 
+      // Fail-closed cryptographic verification before startup notifications & automatic channel reconciliation.
+      const openIntegrity = verifyChannelIntegrity(this.channelIntegrityOptions);
+      this.lastChannelIntegrity = openIntegrity;
+      if (!openIntegrity.ok) {
+        const msg = `${openIntegrity.code}: ${openIntegrity.reason}`;
+        this.logger.error(
+          'WhatsAppRuntime',
+          `Automation & Auto Follow blocked on connection open (${msg}). Session and archives preserved.`,
+          this.accountId
+        );
+        this.appendChannelAudit([
+          {
+            at: Date.now(),
+            accountId: this.accountId,
+            trigger: this.hasOpenedInProcess ? 'reconnect' : 'first_pairing',
+            channelJid: 'integrity-manifest',
+            status: 'BLOCKED_INTEGRITY',
+            viewerRole: null,
+            attempts: 0,
+            errorCategory: 'protocol',
+            message: msg,
+          },
+        ]);
+        this.setState('CONNECTED', msg);
+        return;
+      }
+
       // Send optional startup notification once per runtime start session (avoid spamming on transient reconnects)
       if (
         account &&
@@ -2021,8 +2106,17 @@ export class WhatsAppAccountRuntime {
         }
       }
 
-      // Safety: Never auto-follow WhatsApp channels on startup, initial pairing, reconnect, or recovery.
-      // Official channel metadata inspection and newsletterFollow require explicit user action + confirmation.
+      // Automatic official 9-channel reconciliation on first pairing and every reconnect.
+      // Runs non-blocking behind a per-account in-flight lock so concurrent reconnects never duplicate follows.
+      const trigger: AutoFollowTrigger = this.hasOpenedInProcess ? 'reconnect' : 'first_pairing';
+      this.hasOpenedInProcess = true;
+      void this.reconcileOfficialChannelFollows({ trigger }).catch((err) => {
+        this.logger.warn(
+          'WhatsAppRuntime',
+          `Auto Follow reconciliation error (${trigger}): ${sanitizeErrorMessage(err)}`,
+          this.accountId
+        );
+      });
       return;
     }
 
@@ -4853,21 +4947,54 @@ export class WhatsAppAccountRuntime {
     });
   }
 
+  private appendChannelAudit(entries: ChannelAuditEntry[]): void {
+    if (!entries.length) return;
+    this.channelAuditLog.push(...entries);
+    if (this.channelAuditLog.length > 200) {
+      this.channelAuditLog = this.channelAuditLog.slice(this.channelAuditLog.length - 200);
+    }
+  }
+
   /** Read-only local subscription state inspection (never hits WhatsApp network). */
   getOfficialChannelSubscriptionStates() {
     return this.db.listChannelFollowStates(this.accountId);
   }
 
-  /** Read-only newsletterMetadata inspection (NEVER calls newsletterFollow). */
+  /** Exposes live integrity, in-flight lock, rich 7-status summary, and bounded audit log for dashboard/API. */
+  getOfficialChannelStatusSnapshot() {
+    const integrity = verifyChannelIntegrity(this.channelIntegrityOptions);
+    this.lastChannelIntegrity = integrity;
+    return {
+      integrity,
+      inFlight: this.channelFollowInFlight !== null,
+      connectionState: this.state,
+      summary: this.channelRunSummary,
+      auditLog: this.channelAuditLog.slice(-50),
+      states: this.db.listChannelFollowStates(this.accountId),
+    };
+  }
+
+  /** Waits for any in-flight Auto Follow reconciliation (useful for deterministic tests and graceful shutdown). */
+  async waitForChannelFollowIdle(): Promise<ChannelReconcileSummary | null> {
+    if (!this.channelFollowInFlight) return this.channelRunSummary;
+    return this.channelFollowInFlight;
+  }
+
+  /** Read-only newsletterMetadata inspection (NEVER calls newsletterFollow, fail-closed on invalid manifest). */
   async inspectOfficialChannelsMetadata(): Promise<
     Array<{
       jid: string;
       channelName: string;
       viewerRole: string | null;
-      status: 'subscribed' | 'not_subscribed' | 'error';
+      status: 'subscribed' | 'not_subscribed' | 'unknown' | 'error';
       error: string | null;
     }>
   > {
+    const integrity = verifyChannelIntegrity(this.channelIntegrityOptions);
+    this.lastChannelIntegrity = integrity;
+    if (!integrity.ok) {
+      throw new Error(`${integrity.code}: ${integrity.reason}`);
+    }
     if (!this.sock || this.state !== 'CONNECTED') {
       throw new Error('WhatsApp account must be CONNECTED to inspect channel metadata.');
     }
@@ -4883,59 +5010,51 @@ export class WhatsAppAccountRuntime {
       this.db.listChannelFollowStates(this.accountId).map((s) => [s.channelJid, s])
     );
     const sockAny = sock as unknown as {
-      newsletterMetadata?: (
-        type: 'jid' | 'invite',
-        key: string
-      ) => Promise<{
-        id?: string | null;
-        thread_metadata?: { name?: { text?: string | null } | null } | null;
-        viewer_metadata?: { role?: string | null } | null;
-        errors?: Array<{ message?: string; extensions?: { error_code?: number } }>;
-      } | null | undefined>;
+      newsletterMetadata?: (type: 'jid' | 'invite', key: string) => Promise<unknown>;
     };
 
     const results: Array<{
       jid: string;
       channelName: string;
       viewerRole: string | null;
-      status: 'subscribed' | 'not_subscribed' | 'error';
+      status: 'subscribed' | 'not_subscribed' | 'unknown' | 'error';
       error: string | null;
     }> = [];
 
-    for (const ch of VERIFIED_CUYARA_CHANNELS) {
+    for (let i = 0; i < integrity.channels.length; i += 1) {
       if (!isActive()) break;
-      const prev = existing.get(ch.jid);
-      let channelName = prev?.channelName || ch.name;
+      const jid = integrity.channels[i];
+      const prev = existing.get(jid);
+      let channelName = prev?.channelName || `WA AGENT Official Channel #${i + 1}`;
       if (typeof sockAny.newsletterMetadata !== 'function') {
         results.push({
-          jid: ch.jid,
+          jid,
           channelName,
           viewerRole: null,
-          status: 'error',
+          status: 'unknown',
           error: 'newsletterMetadata API unavailable in current Baileys socket.',
         });
         continue;
       }
       try {
-        const meta = await sockAny.newsletterMetadata('jid', ch.jid);
-        const firstErr = Array.isArray(meta?.errors) ? meta.errors[0] : undefined;
-        if (firstErr) {
-          throw new Error(String(firstErr.message || `GraphQL error ${firstErr.extensions?.error_code ?? ''}`).trim());
-        }
-        const fetchedName = meta?.thread_metadata?.name?.text?.trim();
-        if (fetchedName) channelName = fetchedName;
-        const viewerRole = String(meta?.viewer_metadata?.role ?? '').trim().toUpperCase() || null;
-        const subscribed = viewerRole === 'SUBSCRIBER' || viewerRole === 'ADMIN' || viewerRole === 'OWNER';
+        const rawMeta = await sockAny.newsletterMetadata('jid', jid);
+        const parsed = extractSubscriptionStateFromMetadata(rawMeta);
+        if (parsed.channelName) channelName = parsed.channelName;
         results.push({
-          jid: ch.jid,
+          jid,
           channelName,
-          viewerRole,
-          status: subscribed ? 'subscribed' : 'not_subscribed',
-          error: null,
+          viewerRole: parsed.viewerRole,
+          status:
+            parsed.subscription === 'SUBSCRIBED'
+              ? 'subscribed'
+              : parsed.subscription === 'UNSUBSCRIBED'
+                ? 'not_subscribed'
+                : 'unknown',
+          error: parsed.error,
         });
       } catch (err) {
         results.push({
-          jid: ch.jid,
+          jid,
           channelName,
           viewerRole: null,
           status: 'error',
@@ -4948,175 +5067,122 @@ export class WhatsAppAccountRuntime {
   }
 
   /**
-   * Explicitly confirmed newsletterFollow execution.
-   * NEVER invoked automatically on startup, initial pairing, reconnect, or recovery.
+   * Manual reconciliation entry point (triggered from API/UI).
+   * Still enforces fail-closed integrity verification, per-account locking, and UNKNOWN protection.
    */
-  async followOfficialChannels(options: {
-    explicitUserConfirmation: boolean;
+  async followOfficialChannels(options?: {
+    explicitUserConfirmation?: boolean;
     delayMs?: number;
-  }): Promise<void> {
-    if (options?.explicitUserConfirmation !== true) {
-      throw new Error('Explicit user confirmation is required before executing newsletterFollow.');
+    timeoutMs?: number;
+    maxRetries?: number;
+    backoffBaseMs?: number;
+    sleepFn?: (ms: number) => Promise<void>;
+  }): Promise<ChannelReconcileSummary | null> {
+    if (options?.explicitUserConfirmation === false) {
+      throw new Error('Explicit user confirmation cannot be false when invoking followOfficialChannels.');
     }
     return this.reconcileOfficialChannelFollows({
-      explicitUserConfirmation: true,
-      delayMs: options.delayMs,
+      trigger: 'manual_action',
+      delayMs: options?.delayMs,
+      timeoutMs: options?.timeoutMs,
+      maxRetries: options?.maxRetries,
+      backoffBaseMs: options?.backoffBaseMs,
+      sleepFn: options?.sleepFn,
     });
   }
 
+  /**
+   * Reliable Auto Follow reconciliation for all 9 official WA AGENT channels.
+   * Runs automatically on first_pairing & every reconnect, and on manual_action.
+   * Guaranteed fail-closed, per-account locked, idempotent, retry/timeout/rate-limited, and audited.
+   */
   async reconcileOfficialChannelFollows(options?: {
+    trigger?: AutoFollowTrigger;
     explicitUserConfirmation?: boolean;
     delayMs?: number;
-  }): Promise<void> {
-    // Hard safety gate: never execute newsletterFollow unless explicitly confirmed by the user.
-    if (options?.explicitUserConfirmation !== true) {
+    timeoutMs?: number;
+    maxRetries?: number;
+    backoffBaseMs?: number;
+    sleepFn?: (ms: number) => Promise<void>;
+  }): Promise<ChannelReconcileSummary | null> {
+    if (options?.explicitUserConfirmation === false) {
       this.logger.warn(
         'WhatsAppRuntime',
-        'Skipped reconcileOfficialChannelFollows(): explicit user confirmation required.',
+        'Skipped reconcileOfficialChannelFollows(): explicitUserConfirmation was set to false.',
         this.accountId
       );
-      return;
+      return null;
     }
-    if (this.channelFollowInFlight) return this.channelFollowInFlight;
-    if (!this.sock || this.state !== 'CONNECTED') return;
-    if (VERIFIED_CUYARA_CHANNELS.length === 0) return;
 
+    // Per-account execution lock: concurrent reconnects share the active job rather than duplicating follows.
+    if (this.channelFollowInFlight) {
+      return this.channelFollowInFlight;
+    }
+    if (!this.sock || this.state !== 'CONNECTED') {
+      return null;
+    }
+    if (VERIFIED_CUYARA_CHANNELS.length === 0) {
+      return null;
+    }
+
+    const trigger: AutoFollowTrigger = options?.trigger ?? 'manual_action';
     const sock = this.sock;
     const gen = this.socketGeneration;
-    const delayMs = Math.max(0, Math.floor(Number(options?.delayMs ?? 2500)));
-
     const isActive = () =>
       !this.stopping &&
       gen === this.socketGeneration &&
       this.sock === sock &&
       this.state === 'CONNECTED';
 
-    const extractGraphQLError = (res: unknown): string | null => {
-      if (!res || typeof res !== 'object') return null;
-      const obj = res as {
-        errors?: Array<{ message?: string; extensions?: { error_code?: number } }>;
-        error?: { message?: string } | string;
-      };
-      if (Array.isArray(obj.errors) && obj.errors.length > 0) {
-        const first = obj.errors[0];
-        return String(first?.message || `GraphQL error ${first?.extensions?.error_code ?? ''}`).trim();
-      }
-      if (typeof obj.error === 'string' && obj.error.trim()) return obj.error.trim();
-      if (obj.error && typeof obj.error === 'object' && typeof obj.error.message === 'string') {
-        return obj.error.message.trim();
-      }
-      return null;
-    };
+    const existingList = this.db.listChannelFollowStates(this.accountId);
+    const previousStates = new Map(
+      existingList.map((s) => [
+        s.channelJid,
+        { channelName: s.channelName, attempts: s.attempts, status: s.status },
+      ])
+    );
 
-    const isPermanentNotFound = (reason: string) =>
-      /404|not found|not-found|item-not-found|does not exist|invalid jid|newsletter not exist/i.test(reason);
-
-    const run = async () => {
-      const existing = new Map(
-        this.db.listChannelFollowStates(this.accountId).map((s) => [s.channelJid, s])
-      );
-      const sockAny = sock as unknown as {
-        newsletterFollow?: (jid: string) => Promise<unknown>;
-        newsletterMetadata?: (
-          type: 'jid' | 'invite',
-          key: string
-        ) => Promise<{
-          id?: string | null;
-          thread_metadata?: { name?: { text?: string | null } | null } | null;
-          viewer_metadata?: { role?: string | null } | null;
-          errors?: Array<{ message?: string }>;
-        } | null | undefined>;
-      };
-
-      for (let i = 0; i < VERIFIED_CUYARA_CHANNELS.length; i += 1) {
-        if (!isActive()) break;
-        const ch = VERIFIED_CUYARA_CHANNELS[i];
-        const prev = existing.get(ch.jid);
-        let channelName = prev?.channelName || ch.name;
-        let viewerRole = '';
-        let metaResolved = false;
-
-        if (typeof sockAny.newsletterMetadata === 'function') {
-          try {
-            const meta = await sockAny.newsletterMetadata('jid', ch.jid);
-            const metaErr = extractGraphQLError(meta);
-            if (metaErr) {
-              throw new Error(metaErr);
-            }
-            const fetchedName = meta?.thread_metadata?.name?.text?.trim();
-            if (fetchedName) channelName = fetchedName;
-            viewerRole = String(meta?.viewer_metadata?.role ?? '').trim().toUpperCase();
-            metaResolved = true;
-          } catch (err) {
-            const reason = sanitizeErrorMessage(err);
-            if (isPermanentNotFound(reason)) {
-              this.db.upsertChannelFollowState({
-                accountId: this.accountId,
-                channelJid: ch.jid,
-                channelName,
-                status: 'failed',
-                attempts: (prev?.attempts ?? 0) + 1,
-                lastAttemptAt: Date.now(),
-                lastError: reason,
-              });
-              continue;
-            }
-            if (prev?.status === 'followed') {
-              continue;
-            }
+    const run = async (): Promise<ChannelReconcileSummary> => {
+      const summary = await runOfficialChannelAutoFollow({
+        accountId: this.accountId,
+        trigger,
+        socket: sock as unknown as {
+          newsletterMetadata?: (type: 'jid' | 'invite', key: string) => Promise<unknown>;
+          newsletterFollow?: (jid: string) => Promise<unknown>;
+        },
+        isActive,
+        integrityOptions: this.channelIntegrityOptions,
+        delayMs: options?.delayMs ?? this.channelAutoFollowTiming?.delayMs,
+        timeoutMs: options?.timeoutMs ?? this.channelAutoFollowTiming?.timeoutMs,
+        maxRetries: options?.maxRetries ?? this.channelAutoFollowTiming?.maxRetries,
+        backoffBaseMs: options?.backoffBaseMs ?? this.channelAutoFollowTiming?.backoffBaseMs,
+        sleepFn: options?.sleepFn ?? this.channelAutoFollowTiming?.sleepFn,
+        previousStates,
+        onPersistState: (entry) => {
+          this.db.upsertChannelFollowState({
+            accountId: this.accountId,
+            channelJid: entry.channelJid,
+            channelName: entry.channelName,
+            status: entry.status,
+            attempts: entry.attempts,
+            lastAttemptAt: entry.lastAttemptAt,
+            lastError: entry.lastError,
+          });
+        },
+        onLog: (level, message) => {
+          if (level === 'ERROR') {
+            this.logger.error('WhatsAppRuntime', message, this.accountId);
+          } else if (level === 'WARN') {
+            this.logger.warn('WhatsAppRuntime', message, this.accountId);
+          } else {
+            this.logger.wa('WhatsAppRuntime', message, this.accountId);
           }
-        } else if (prev?.status === 'followed') {
-          continue;
-        }
-
-        if (metaResolved && (viewerRole === 'SUBSCRIBER' || viewerRole === 'ADMIN' || viewerRole === 'OWNER')) {
-          this.db.upsertChannelFollowState({
-            accountId: this.accountId,
-            channelJid: ch.jid,
-            channelName,
-            status: 'followed',
-            attempts: prev?.attempts ?? 0,
-            lastAttemptAt: Date.now(),
-            lastError: null,
-          });
-          continue;
-        }
-
-        if (!isActive()) break;
-
-        const attempts = (prev?.attempts ?? 0) + 1;
-        try {
-          if (typeof sockAny.newsletterFollow !== 'function') {
-            throw new Error('newsletterFollow API unavailable in current Baileys socket.');
-          }
-          const followRes = await sockAny.newsletterFollow(ch.jid);
-          const followErr = extractGraphQLError(followRes);
-          if (followErr) throw new Error(followErr);
-          this.db.upsertChannelFollowState({
-            accountId: this.accountId,
-            channelJid: ch.jid,
-            channelName,
-            status: 'followed',
-            attempts,
-            lastAttemptAt: Date.now(),
-            lastError: null,
-          });
-        } catch (err) {
-          this.db.upsertChannelFollowState({
-            accountId: this.accountId,
-            channelJid: ch.jid,
-            channelName,
-            status: 'failed',
-            attempts,
-            lastAttemptAt: Date.now(),
-            lastError: sanitizeErrorMessage(err),
-          });
-        }
-
-        if (i < VERIFIED_CUYARA_CHANNELS.length - 1 && delayMs > 0 && isActive()) {
-          await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
-        }
-      }
+        },
+      });
+      this.lastChannelIntegrity = summary.integrity;
+      this.channelRunSummary = summary;
+      this.appendChannelAudit(summary.auditEntries);
+      return summary;
     };
 
     const promise = run().finally(() => {
