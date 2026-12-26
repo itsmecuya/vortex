@@ -124,6 +124,128 @@ export interface AccountConfigDto {
   updateNotify?: boolean;
   saveEmojis: string[];
   maxMediaCacheMb: number;
+  forwardingRouting?: Partial<Record<ForwardingFeatureKey, FeatureForwardingRuleDto>>;
+}
+
+export type ForwardingFeatureKey =
+  | 'anti_delete'
+  | 'anti_edit'
+  | 'status_download'
+  | 'auto_forward'
+  | 'view_once';
+
+export type ForwardingTargetMethod = 'self' | 'contact' | 'phone' | 'group';
+
+export type ForwardingHistoryStatus =
+  | 'SUCCESS'
+  | 'PROCESSING'
+  | 'FAILED'
+  | 'BLOCKED_CONFIG'
+  | 'SENT'
+  | 'SKIPPED_DUPLICATE';
+
+export interface ForwardingTargetDto {
+  type: ForwardingTargetMethod;
+  value: string;
+  label: string;
+  phone?: string;
+  participantCount?: number | null;
+  verified?: boolean;
+}
+
+export interface FeatureForwardingRuleDto {
+  enabled: boolean;
+  mode: 'primary' | 'custom';
+  targets: ForwardingTargetDto[];
+}
+
+export interface ForwardingFeatureStatusDto {
+  feature: ForwardingFeatureKey;
+  enabled: boolean;
+  mode: 'primary' | 'custom';
+  targets: ForwardingTargetDto[];
+  status: 'READY' | 'DISABLED' | 'BLOCKED_CONFIG';
+  resolvedDestinations: Array<{
+    jid: string;
+    label: string;
+    type: ForwardingTargetMethod;
+    phone?: string;
+  }>;
+  blockedReason: string | null;
+}
+
+export interface ForwardingOverviewDto {
+  accountId: string;
+  connected: boolean;
+  self: {
+    jid: string | null;
+    phone: string | null;
+    name: string | null;
+  };
+  primary: {
+    method: ForwardingTargetMethod;
+    mode: 'OWNER_DM' | 'SELF_CHAT' | 'CUSTOM_JID';
+    value: string;
+    label: string;
+    status: 'READY' | 'BLOCKED_CONFIG';
+    error: string | null;
+    normalizedPhone: string | null;
+  };
+  features: ForwardingFeatureStatusDto[];
+  summary: {
+    total: number;
+    success: number;
+    processing: number;
+    failed: number;
+    blockedConfig: number;
+  };
+  readReceiptPolicy: ReadReceiptPolicy;
+}
+
+export interface ForwardingGroupDirectoryItemDto {
+  accountId: string;
+  groupJid: string;
+  displayName: string;
+  messageCount: number;
+  lastMessageAt: number;
+  participantCount?: number | null;
+  avatarUrl: string | null;
+  avatarStatus: AvatarStatusDto;
+}
+
+export interface ForwardingGroupDirectoryDto {
+  connected: boolean;
+  source: 'live' | 'cache';
+  groups: ForwardingGroupDirectoryItemDto[];
+  total: number;
+  error: string | null;
+}
+
+export interface PhoneVerifyResultDto {
+  valid: boolean;
+  normalizedPhone: string | null;
+  jid: string | null;
+  displayName: string | null;
+  existsOnWhatsApp: boolean | null;
+  source: 'live' | 'contacts' | 'format_only';
+  error: string | null;
+}
+
+export interface ForwardingHistoryRecordDto {
+  id: string;
+  accountId: string;
+  sourceChatId: string;
+  sourceMessageId: string;
+  senderJid: string;
+  destinationJid: string;
+  kind: string;
+  status: ForwardingHistoryStatus;
+  error: string | null;
+  feature?: ForwardingFeatureKey | null;
+  sourceType?: 'private' | 'group' | 'status' | null;
+  destinationLabel?: string | null;
+  waMessageId?: string | null;
+  createdAt: number;
 }
 
 export interface AutomationRuleDto {
@@ -213,6 +335,18 @@ export interface NotificationReadinessDto {
     reason: string | null;
   };
   viewOnce: {
+    enabled: boolean;
+    status: 'READY' | 'DISABLED' | 'BLOCKED_CONFIG';
+    destinationJid: string | null;
+    reason: string | null;
+  };
+  autoDownloadStatus?: {
+    enabled: boolean;
+    status: 'READY' | 'DISABLED' | 'BLOCKED_CONFIG';
+    destinationJid: string | null;
+    reason: string | null;
+  };
+  autoForward?: {
     enabled: boolean;
     status: 'READY' | 'DISABLED' | 'BLOCKED_CONFIG';
     destinationJid: string | null;
@@ -1358,6 +1492,61 @@ export const vortexApi = {
         createdAt: number;
       }>;
     }>(`/api/accounts/${encodeURIComponent(accountId)}/auto-forward-logs?limit=${limit}`),
+
+  getForwardingOverview: (accountId: string) =>
+    requestJson<ForwardingOverviewDto>(`/api/accounts/${encodeURIComponent(accountId)}/forwarding`),
+
+  saveForwardingPrimary: (
+    accountId: string,
+    body: { method: ForwardingTargetMethod; value?: string; label?: string; phone?: string }
+  ) =>
+    requestJson<ForwardingOverviewDto>(`/api/accounts/${encodeURIComponent(accountId)}/forwarding/primary`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+
+  saveForwardingFeatureRule: (
+    accountId: string,
+    feature: ForwardingFeatureKey,
+    body: FeatureForwardingRuleDto
+  ) =>
+    requestJson<ForwardingOverviewDto>(
+      `/api/accounts/${encodeURIComponent(accountId)}/forwarding/features/${encodeURIComponent(feature)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(body),
+      }
+    ),
+
+  listForwardingGroups: (accountId: string, opts?: { search?: string; refresh?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (opts?.search) qs.set('search', opts.search);
+    if (opts?.refresh) qs.set('refresh', '1');
+    const q = qs.toString();
+    return requestJson<ForwardingGroupDirectoryDto>(
+      `/api/accounts/${encodeURIComponent(accountId)}/forwarding/groups${q ? `?${q}` : ''}`
+    );
+  },
+
+  verifyForwardingPhone: (accountId: string, phone: string) =>
+    requestJson<PhoneVerifyResultDto>(`/api/accounts/${encodeURIComponent(accountId)}/forwarding/verify-phone`, {
+      method: 'POST',
+      body: JSON.stringify({ phone }),
+    }),
+
+  listForwardingHistory: (
+    accountId: string,
+    opts?: { feature?: ForwardingFeatureKey | ''; status?: ForwardingHistoryStatus | ''; limit?: number }
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts?.feature) qs.set('feature', opts.feature);
+    if (opts?.status) qs.set('status', opts.status);
+    if (opts?.limit) qs.set('limit', String(opts.limit));
+    const q = qs.toString();
+    return requestJson<{ logs: ForwardingHistoryRecordDto[] }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/forwarding/history${q ? `?${q}` : ''}`
+    );
+  },
 
   listRecoveredMessages: (accountId: string, limit = 100) =>
     requestJson<{

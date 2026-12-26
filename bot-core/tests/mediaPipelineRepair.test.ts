@@ -7,6 +7,7 @@ import {
   classifyPublicFetchError,
   createAccountMediaTempDir,
   deliverInstagramCarouselItems,
+  deliverLocalPhotoItems,
   detectMediaSignature,
   ensurePlayableWhatsAppMp4,
   fetchValidatedImage,
@@ -18,9 +19,11 @@ import {
   parseYtDlpInstagramJson,
   pickBestInstagramThumbnailUrl,
   resolveCanonicalRedirectUrl,
+  resolveGalleryDlInvocation,
   resolveInstagramMediaItems,
   resolveMediaSourceType,
   resolveTikTokPhotoCarousel,
+  resolveTikTokPhotosViaGalleryDl,
   sendCarouselGradually,
 } from '../mediaPipeline.ts';
 import { MediaEngine } from '../mediaEngine.ts';
@@ -1102,6 +1105,181 @@ test('Instagram carousel .dl regression: ?img_index=3&avpt=... sends ALL 7 slide
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('TikTok photo/slideshow repair: passive /video/ imagePost fallback, SlardarWAF shell, optional gallery-dl adapter, corrupt file rejection, and ack-verified delivery', async () => {
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+  const jpgBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01]);
+
+  // 1. SlardarWAF shell on TikTok is UNAVAILABLE (not false BOT_VERIFICATION)
+  const wafRes = parseTikTokPhotoHtml('<html><script>{"slardarClient":"SlardarWAF"}</script></html>');
+  assert.equal(wafRes.ok, false);
+  assert.equal(wafRes.errorCode, 'UNAVAILABLE');
+  assert.match(wafRes.errorMessage ?? '', /SlardarWAF/i);
+
+  // 2. Passive /video/<id> fallback succeeds ONLY when equivalent /video/ exposes genuine imagePost
+  const fetchedUrls: string[] = [];
+  const equivOk = await resolveTikTokPhotoCarousel(
+    'https://www.tiktok.com/@giiftcs/photo/7686384270721502484',
+    async (url) => {
+      fetchedUrls.push(url);
+      if (url.includes('/photo/')) {
+        return new Response('<html><title>TikTok - Make Your Day</title></html>', { status: 200 });
+      }
+      return new Response(
+        `<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">${JSON.stringify({
+          __DEFAULT_SCOPE__: {
+            'webapp.video-detail': {
+              itemInfo: {
+                itemStruct: {
+                  imagePost: {
+                    images: [
+                      { imageURL: { urlList: ['https://p16-sign.tiktokcdn.com/s1.jpg'] } },
+                      { imageURL: { urlList: ['https://p16-sign.tiktokcdn.com/s2.jpg'] } },
+                      { imageURL: { urlList: ['https://p16-sign.tiktokcdn.com/s3.jpg'] } },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+        })}</script>`,
+        { status: 200 }
+      );
+    }
+  );
+  assert.equal(fetchedUrls.length, 2);
+  assert.ok(fetchedUrls[1].includes('/video/7686384270721502484'));
+  assert.equal(equivOk.ok, true);
+  assert.equal(equivOk.type, 'CAROUSEL');
+  assert.equal(equivOk.items.length, 3);
+
+  // 3. Equivalent /video/ without imagePost (SlardarWAF) stays UNAVAILABLE honestly
+  const equivFail = await resolveTikTokPhotoCarousel(
+    'https://www.tiktok.com/@giiftcs/photo/7686384270721502484',
+    async (url) =>
+      new Response(
+        url.includes('/photo/')
+          ? '<html><title>TikTok - Make Your Day</title></html>'
+          : '<html><script>{"slardarClient":"SlardarWAF"}</script></html>',
+        { status: 200 }
+      )
+  );
+  assert.equal(equivFail.ok, false);
+  assert.equal(equivFail.errorCode, 'UNAVAILABLE');
+  assert.match(equivFail.errorMessage ?? '', /\/video\//i);
+
+  // 4. gallery-dl unavailable -> honest UNAVAILABLE, available=false (no crash, no hard dependency)
+  const missingGdl = resolveGalleryDlInvocation({ overridePath: '/nonexistent/path/gallery-dl', binDir: '/nonexistent/bin' });
+  const unavailRes = await resolveTikTokPhotosViaGalleryDl(
+    'https://www.tiktok.com/@giiftcs/photo/7686384270721502484',
+    '/tmp/never-used',
+    { invocation: missingGdl }
+  );
+  assert.equal(unavailRes.ok, false);
+  assert.equal(unavailRes.available, false);
+  assert.equal(unavailRes.errorCode, 'UNAVAILABLE');
+
+  // 5. gallery-dl available & succeeds: verifies audio=false, slide ordering, skips .mp3/.json, rejects corrupt HTML-as-.jpg
+  const tmpDir = createAccountMediaTempDir('test-tt-gdl', 'unit');
+  try {
+    let capturedArgs: string[] = [];
+    const okRes = await resolveTikTokPhotosViaGalleryDl(
+      'https://www.tiktok.com/@giiftcs/photo/7686384270721502484',
+      tmpDir,
+      {
+        invocation: { ok: true, command: '/mock/gallery-dl', prefixArgs: [] },
+        runCommand: async (_cmd, args) => {
+          capturedArgs = args;
+          fs.writeFileSync(path.join(tmpDir, '0003_7686384270721502484.png'), pngBytes);
+          fs.writeFileSync(path.join(tmpDir, '0001_7686384270721502484.jpg'), jpgBytes);
+          fs.writeFileSync(path.join(tmpDir, '0002_7686384270721502484.jpg'), Buffer.from('<html>corrupt</html>'));
+          fs.writeFileSync(path.join(tmpDir, '0004_7686384270721502484.mp3'), Buffer.from('ID3fakeaudio'));
+          fs.writeFileSync(path.join(tmpDir, '0005_meta.json'), Buffer.from('{}'));
+          return { stdout: '', stderr: '' };
+        },
+      }
+    );
+    assert.ok(capturedArgs.includes('extractor.tiktok.audio=false'), 'Companion audio must be disabled for photo mode');
+    assert.ok(!capturedArgs.some((a) => /cookie|proxy/i.test(a)), 'Must never pass cookie or proxy flags');
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.items.length, 2, 'Only the 2 valid image files should pass magic-byte validation');
+    assert.deepEqual(okRes.rejectedFiles, ['0002_7686384270721502484.jpg']);
+    assert.deepEqual(
+      okRes.items.map((i) => ({ index: i.index, ext: i.ext, mimeType: i.mimeType })),
+      [
+        { index: 1, ext: 'jpg', mimeType: 'image/jpeg' },
+        { index: 2, ext: 'png', mimeType: 'image/png' },
+      ]
+    );
+
+    // 6. Local photo delivery: partial failure (slide 1 unconfirmed ack) still delivers slide 2
+    const partial = await deliverLocalPhotoItems(okRes.items, {
+      delayMs: 0,
+      sendMedia: async (payload) =>
+        payload.fileName === 'slide-1.jpg'
+          ? { messageId: null, confirmed: false, error: 'Missing ack' }
+          : { messageId: 'ack-tt-2', confirmed: true },
+    });
+    assert.equal(partial.total, 2);
+    assert.equal(partial.sent, 1);
+    assert.equal(partial.acknowledged, 1);
+    assert.equal(partial.failed, 1);
+
+    // 7. All failed -> zero fake success
+    const allFail = await deliverLocalPhotoItems(okRes.items, {
+      delayMs: 0,
+      sendMedia: async () => ({ messageId: null, confirmed: false, error: 'Socket closed' }),
+    });
+    assert.equal(allFail.sent, 0);
+    assert.equal(allFail.acknowledged, 0);
+    assert.equal(allFail.failed, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    assert.equal(fs.existsSync(tmpDir), false);
+  }
+
+  // 8. gallery-dl exit 0 with ZERO valid files -> UNAVAILABLE (never fake success!)
+  const emptyDir = createAccountMediaTempDir('test-tt-gdl-empty', 'unit');
+  try {
+    const emptyRes = await resolveTikTokPhotosViaGalleryDl(
+      'https://www.tiktok.com/@giiftcs/photo/7686384270721502484',
+      emptyDir,
+      {
+        invocation: { ok: true, command: '/mock/gallery-dl', prefixArgs: [] },
+        runCommand: async () => ({ stdout: '', stderr: '' }),
+      }
+    );
+    assert.equal(emptyRes.ok, false);
+    assert.equal(emptyRes.available, true);
+    assert.equal(emptyRes.errorCode, 'UNAVAILABLE');
+  } finally {
+    fs.rmSync(emptyDir, { recursive: true, force: true });
+  }
+
+  // 9. gallery-dl error classification (login / 429 / CAPTCHA / private / timeout)
+  const cases: Array<[string, string]> = [
+    ['AuthorizationError: HTTP redirect to login page', 'LOGIN_REQUIRED'],
+    ['HTTP Error 429: Too Many Requests', 'RATE_LIMITED'],
+    ['TikTok captcha challenge detected', 'BOT_VERIFICATION'],
+    ['Post is private (statusCode=10204)', 'PRIVATE_VIDEO'],
+    ['Read timed out after 15s', 'NETWORK_ERROR'],
+  ];
+  for (const [stderr, expected] of cases) {
+    const r = await resolveTikTokPhotosViaGalleryDl(
+      'https://www.tiktok.com/@giiftcs/photo/7686384270721502484',
+      '/tmp/unused',
+      {
+        invocation: { ok: true, command: '/mock/gallery-dl', prefixArgs: [] },
+        runCommand: async () => {
+          throw Object.assign(new Error(stderr), { stderr });
+        },
+      }
+    );
+    assert.equal(r.ok, false);
+    assert.equal(r.errorCode, expected, `Expected ${expected} for "${stderr}", got ${r.errorCode}`);
+  }
+});
+
 
 
 

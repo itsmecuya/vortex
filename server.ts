@@ -14,6 +14,7 @@ import {
   canonicalizePhoneDigits,
   checkOfficialUpdates,
   DEFAULT_ACCOUNT_CONFIG,
+  FORWARDING_FEATURE_KEYS,
   getAvatarDiskUsage,
   getChannelFollowPolicy,
   MultiAccountManager,
@@ -26,6 +27,9 @@ import {
   type AccessListFeature,
   type AccessListType,
   type AiFeatureKey,
+  type ForwardingFeatureKey,
+  type ForwardingHistoryStatus,
+  type ForwardingTarget,
   type LogLevel,
   type MessageKind,
   type PluginCommandContext,
@@ -34,7 +38,11 @@ import {
 import { ANDROID_BUNDLE_META } from './src/core/androidBundle.ts';
 import {
   evaluateNotificationReadiness,
+  getEffectiveFeatureForwardingRule,
+  isPlaceholderOwnerNumber,
+  normalizeBareJid,
   resolveAutoForwardDestinations,
+  resolveFeatureDestinations,
   resolveOwnerDestination,
   resolveViewOnceDestination,
   shouldAutoForwardMessage,
@@ -136,6 +144,100 @@ const accountConfigPatchSchema = z
     updateNotify: z.boolean().optional(),
     saveEmojis: z.array(z.string().max(8)).max(10).optional(),
     maxMediaCacheMb: z.number().int().min(20).max(50000).optional(),
+    forwardingRouting: z
+      .object({
+        anti_delete: z
+          .object({
+            enabled: z.boolean(),
+            mode: z.enum(['primary', 'custom']),
+            targets: z
+              .array(
+                z.object({
+                  type: z.enum(['self', 'contact', 'phone', 'group']),
+                  value: z.string().max(120),
+                  label: z.string().max(120),
+                  phone: z.string().max(32).optional(),
+                  participantCount: z.number().int().min(0).nullable().optional(),
+                  verified: z.boolean().optional(),
+                })
+              )
+              .max(30),
+          })
+          .optional(),
+        anti_edit: z
+          .object({
+            enabled: z.boolean(),
+            mode: z.enum(['primary', 'custom']),
+            targets: z
+              .array(
+                z.object({
+                  type: z.enum(['self', 'contact', 'phone', 'group']),
+                  value: z.string().max(120),
+                  label: z.string().max(120),
+                  phone: z.string().max(32).optional(),
+                  participantCount: z.number().int().min(0).nullable().optional(),
+                  verified: z.boolean().optional(),
+                })
+              )
+              .max(30),
+          })
+          .optional(),
+        status_download: z
+          .object({
+            enabled: z.boolean(),
+            mode: z.enum(['primary', 'custom']),
+            targets: z
+              .array(
+                z.object({
+                  type: z.enum(['self', 'contact', 'phone', 'group']),
+                  value: z.string().max(120),
+                  label: z.string().max(120),
+                  phone: z.string().max(32).optional(),
+                  participantCount: z.number().int().min(0).nullable().optional(),
+                  verified: z.boolean().optional(),
+                })
+              )
+              .max(30),
+          })
+          .optional(),
+        auto_forward: z
+          .object({
+            enabled: z.boolean(),
+            mode: z.enum(['primary', 'custom']),
+            targets: z
+              .array(
+                z.object({
+                  type: z.enum(['self', 'contact', 'phone', 'group']),
+                  value: z.string().max(120),
+                  label: z.string().max(120),
+                  phone: z.string().max(32).optional(),
+                  participantCount: z.number().int().min(0).nullable().optional(),
+                  verified: z.boolean().optional(),
+                })
+              )
+              .max(30),
+          })
+          .optional(),
+        view_once: z
+          .object({
+            enabled: z.boolean(),
+            mode: z.enum(['primary', 'custom']),
+            targets: z
+              .array(
+                z.object({
+                  type: z.enum(['self', 'contact', 'phone', 'group']),
+                  value: z.string().max(120),
+                  label: z.string().max(120),
+                  phone: z.string().max(32).optional(),
+                  participantCount: z.number().int().min(0).nullable().optional(),
+                  verified: z.boolean().optional(),
+                })
+              )
+              .max(30),
+          })
+          .optional(),
+      })
+      .optional(),
   })
   .strict();
 
@@ -1559,6 +1661,446 @@ export async function createApp(options?: {
         account: updated,
         readiness,
       });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  // --- Pusat Penerusan (Centralized Forwarding Destination Manager) ---
+
+  const forwardingTargetSchema = z.object({
+    type: z.enum(['self', 'contact', 'phone', 'group']),
+    value: z.string().max(120),
+    label: z.string().max(120),
+    phone: z.string().max(32).optional(),
+    participantCount: z.number().int().min(0).nullable().optional(),
+    verified: z.boolean().optional(),
+  });
+
+  const validateAndNormalizeForwardingTargets = (
+    rawTargets: ForwardingTarget[]
+  ): { ok: true; targets: ForwardingTarget[] } | { ok: false; error: string } => {
+    const out: ForwardingTarget[] = [];
+    const seen = new Set<string>();
+    for (const item of rawTargets) {
+      if (item.type === 'self') {
+        if (seen.has('self')) continue;
+        seen.add('self');
+        out.push({
+          type: 'self',
+          value: 'SELF_CHAT',
+          label: item.label.trim() || 'Chat Pribadi Sendiri',
+          verified: true,
+        });
+        continue;
+      }
+      if (item.type === 'group') {
+        const bare = normalizeBareJid(item.value);
+        if (!bare || !bare.endsWith('@g.us')) {
+          return { ok: false, error: 'Grup WhatsApp yang dipilih tidak valid.' };
+        }
+        if (seen.has(bare)) continue;
+        seen.add(bare);
+        out.push({
+          type: 'group',
+          value: bare,
+          label: item.label.trim() || 'Grup WhatsApp',
+          participantCount: item.participantCount ?? null,
+        });
+        continue;
+      }
+      // contact or phone
+      const rawVal = item.value.includes('@') ? item.value : `${canonicalizePhoneDigits(item.value)}@s.whatsapp.net`;
+      const bare = normalizeBareJid(rawVal);
+      const digits = canonicalizePhoneDigits(bare ?? item.value);
+      if (!bare || !bare.endsWith('@s.whatsapp.net') || !digits || digits.length < 7 || digits.length > 16 || /^(\d)\1+$/.test(digits)) {
+        return { ok: false, error: 'Nomor WhatsApp tujuan tidak valid (gunakan format internasional).' };
+      }
+      if (isPlaceholderOwnerNumber(digits)) {
+        return { ok: false, error: 'Nomor placeholder tidak diizinkan sebagai tujuan penerusan.' };
+      }
+      if (seen.has(bare)) continue;
+      seen.add(bare);
+      out.push({
+        type: item.type,
+        value: bare,
+        label: item.label.trim() || digits,
+        phone: digits,
+        verified: item.verified,
+      });
+    }
+    return { ok: true, targets: out };
+  };
+
+  const buildForwardingOverview = (accountId: string) => {
+    const account = manager.db.getAccount(accountId);
+    if (!account) return null;
+    const rt = manager.getRuntime(accountId);
+    const snap = rt?.getSnapshot();
+    const rawConnectedJid = snap?.connectedJid ?? null;
+    const connectedBare = normalizeBareJid(rawConnectedJid);
+    const connected = snap?.state === 'CONNECTED' && Boolean(connectedBare);
+    const selfPhone = connectedBare
+      ? canonicalizePhoneDigits(connectedBare)
+      : account.phoneNumber
+        ? canonicalizePhoneDigits(account.phoneNumber)
+        : null;
+    const selfDbInfo = connectedBare
+      ? manager.db.resolveContactDisplayForAlert(accountId, connectedBare)
+      : null;
+    const cfgOwnerName =
+      account.config.ownerName && account.config.ownerName.trim() !== 'Owner'
+        ? account.config.ownerName.trim()
+        : null;
+    const selfName = selfDbInfo?.name?.trim() || cfgOwnerName || (account.label !== 'Primary' ? account.label : null);
+
+    const primaryRes = resolveOwnerDestination(account.config, connectedBare);
+    let primaryMethod: 'self' | 'contact' | 'phone' | 'group' = 'self';
+    let primaryLabel = 'Belum dikonfigurasi';
+    let primaryValue = '';
+    if (primaryRes.mode === 'SELF_CHAT') {
+      primaryMethod = 'self';
+      primaryValue = 'SELF_CHAT';
+      primaryLabel = selfPhone
+        ? selfName
+          ? `Chat Pribadi Sendiri · ${selfPhone} · ${selfName}`
+          : `Chat Pribadi Sendiri · ${selfPhone}`
+        : 'Chat Pribadi Sendiri (menunggu akun terhubung)';
+    } else if (primaryRes.mode === 'CUSTOM_JID') {
+      const bare = normalizeBareJid(account.config.ownerCustomJid ?? account.config.viewOnceCustomJid ?? '');
+      primaryValue = bare ?? '';
+      if (bare && bare.endsWith('@g.us')) {
+        primaryMethod = 'group';
+        const gName = manager.db.getConversationDisplayName(accountId, bare);
+        primaryLabel = gName ? `Grup · ${gName}` : 'Grup WhatsApp';
+      } else {
+        primaryMethod = 'contact';
+        const info = bare ? manager.db.resolveContactDisplayForAlert(accountId, bare) : { phone: null, name: null };
+        primaryLabel = info.name
+          ? `${info.name} · ${info.phone ?? canonicalizePhoneDigits(bare ?? '')}`
+          : info.phone ?? canonicalizePhoneDigits(bare ?? '') ?? 'Kontak Khusus';
+      }
+    } else {
+      primaryMethod = 'phone';
+      primaryValue = canonicalizePhoneDigits(account.config.ownerNumber ?? '') || '';
+      if (primaryValue) {
+        const info = manager.db.resolveContactDisplayForAlert(accountId, `${primaryValue}@s.whatsapp.net`);
+        primaryLabel = info.name ? `${info.name} · ${primaryValue}` : primaryValue;
+      }
+    }
+
+    const features = FORWARDING_FEATURE_KEYS.map((feature) => {
+      const rule = getEffectiveFeatureForwardingRule(account.config, feature);
+      const resolution = resolveFeatureDestinations(account.config, feature, connectedBare, {
+        connectedName: selfName,
+      });
+      return {
+        feature,
+        enabled: rule.enabled,
+        mode: rule.mode,
+        targets: rule.targets,
+        status: resolution.status,
+        resolvedDestinations: resolution.destinations,
+        blockedReason: resolution.blockedReason,
+      };
+    });
+
+    const recent = manager.db.listAutoForwardLogs(accountId, 500);
+    const summary = {
+      total: recent.length,
+      success: recent.filter((r) => r.status === 'SUCCESS' || r.status === 'SENT').length,
+      processing: recent.filter((r) => r.status === 'PROCESSING').length,
+      failed: recent.filter((r) => r.status === 'FAILED').length,
+      blockedConfig: recent.filter((r) => r.status === 'BLOCKED_CONFIG').length,
+    };
+
+    return {
+      accountId,
+      connected,
+      self: {
+        jid: connectedBare,
+        phone: selfPhone,
+        name: selfName,
+      },
+      primary: {
+        method: primaryMethod,
+        mode: primaryRes.mode,
+        value: primaryValue,
+        label: primaryLabel,
+        status: primaryRes.status,
+        error: primaryRes.error,
+        normalizedPhone: primaryRes.normalizedPhone,
+      },
+      features,
+      summary,
+      readReceiptPolicy: account.config.readReceiptPolicy,
+    };
+  };
+
+  api.get('/accounts/:id/forwarding', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const overview = buildForwardingOverview(accountId);
+      if (!overview) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      res.json(overview);
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.put('/accounts/:id/forwarding/primary', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const account = manager.db.getAccount(accountId);
+      if (!account) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const body = z
+        .object({
+          method: z.enum(['self', 'contact', 'phone', 'group']),
+          value: z.string().max(120).optional(),
+          label: z.string().max(120).optional(),
+          phone: z.string().max(32).optional(),
+        })
+        .parse(req.body ?? {});
+
+      if (body.method === 'self') {
+        manager.updateAccount(accountId, {
+          config: {
+            ownerDestinationMode: 'SELF_CHAT',
+            viewOnceDestinationMode: 'SELF_CHAT',
+          },
+        });
+      } else if (body.method === 'phone') {
+        const digits = canonicalizePhoneDigits(body.phone ?? body.value ?? '');
+        if (!digits || digits.length < 7 || digits.length > 16 || /^(\d)\1+$/.test(digits)) {
+          res.status(400).json({ error: 'Format nomor internasional tidak valid (contoh: 6281234567890).' });
+          return;
+        }
+        if (isPlaceholderOwnerNumber(digits)) {
+          res.status(400).json({ error: 'Nomor placeholder tidak diizinkan sebagai tujuan utama.' });
+          return;
+        }
+        manager.updateAccount(accountId, {
+          config: {
+            ownerNumber: digits,
+            ownerDestinationMode: 'OWNER_DM',
+            viewOnceDestinationMode: 'OWNER_DM',
+          },
+        });
+      } else if (body.method === 'contact') {
+        const rawVal = (body.value ?? '').trim();
+        const bare = normalizeBareJid(rawVal.includes('@') ? rawVal : `${canonicalizePhoneDigits(rawVal)}@s.whatsapp.net`);
+        const digits = canonicalizePhoneDigits(bare ?? rawVal);
+        if (!bare || !bare.endsWith('@s.whatsapp.net') || !digits || isPlaceholderOwnerNumber(digits)) {
+          res.status(400).json({ error: 'Kontak tujuan tidak valid.' });
+          return;
+        }
+        manager.updateAccount(accountId, {
+          config: {
+            ownerCustomJid: bare,
+            ownerDestinationMode: 'CUSTOM_JID',
+            viewOnceCustomJid: bare,
+            viewOnceDestinationMode: 'CUSTOM_JID',
+          },
+        });
+      } else if (body.method === 'group') {
+        const bare = normalizeBareJid(body.value ?? '');
+        if (!bare || !bare.endsWith('@g.us')) {
+          res.status(400).json({ error: 'Grup WhatsApp tujuan tidak valid.' });
+          return;
+        }
+        manager.updateAccount(accountId, {
+          config: {
+            ownerCustomJid: bare,
+            ownerDestinationMode: 'CUSTOM_JID',
+            viewOnceCustomJid: bare,
+            viewOnceDestinationMode: 'CUSTOM_JID',
+          },
+        });
+      }
+
+      res.json(buildForwardingOverview(accountId));
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.put('/accounts/:id/forwarding/features/:feature', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      const account = manager.db.getAccount(accountId);
+      if (!account) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const featureParam = String(req.params.feature) as ForwardingFeatureKey;
+      if (!FORWARDING_FEATURE_KEYS.includes(featureParam)) {
+        res.status(400).json({ error: 'Fitur penerusan tidak dikenali.' });
+        return;
+      }
+
+      const body = z
+        .object({
+          enabled: z.boolean(),
+          mode: z.enum(['primary', 'custom']),
+          targets: z.array(forwardingTargetSchema).max(30).default([]),
+        })
+        .parse(req.body ?? {});
+
+      let cleanTargets: ForwardingTarget[] = [];
+      if (body.mode === 'custom') {
+        const validated = validateAndNormalizeForwardingTargets(body.targets);
+        if (!validated.ok) {
+          res.status(400).json({ error: validated.error });
+          return;
+        }
+        if (body.enabled && validated.targets.length === 0) {
+          res.status(400).json({ error: 'Pilih minimal satu tujuan khusus atau gunakan Tujuan Utama.' });
+          return;
+        }
+        cleanTargets = validated.targets;
+      }
+
+      const nextRouting = {
+        ...(account.config.forwardingRouting ?? {}),
+        [featureParam]: {
+          enabled: body.enabled,
+          mode: body.mode,
+          targets: cleanTargets,
+        },
+      };
+
+      const flagPatch: Partial<typeof account.config> = { forwardingRouting: nextRouting };
+      if (featureParam === 'anti_delete') {
+        flagPatch.antiDeleteMode = body.enabled
+          ? account.config.antiDeleteMode === 'chat'
+            ? 'chat'
+            : 'private'
+          : 'off';
+      } else if (featureParam === 'anti_edit') {
+        flagPatch.antiEditEnabled = body.enabled;
+      } else if (featureParam === 'status_download') {
+        flagPatch.autoDownloadStatus = body.enabled;
+      } else if (featureParam === 'auto_forward') {
+        flagPatch.autoForwardEnabled = body.enabled;
+      } else if (featureParam === 'view_once') {
+        flagPatch.autoSaveViewOnce = body.enabled;
+      }
+
+      manager.updateAccount(accountId, { config: flagPatch });
+      res.json(buildForwardingOverview(accountId));
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/forwarding/groups', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+      const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const rt = manager.getRuntime(accountId);
+      if (rt) {
+        const result = await rt.fetchLiveGroupsDirectory({ search, refresh });
+        res.json(result);
+        return;
+      }
+      const cached = manager.db.listGroups(accountId, { search, limit: 250, offset: 0 });
+      res.json({
+        connected: false,
+        source: 'cache',
+        groups: cached.items,
+        total: cached.total,
+        error: 'Akun WhatsApp belum aktif. Menampilkan cache grup tersimpan.',
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.post('/accounts/:id/forwarding/verify-phone', async (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const body = z.object({ phone: z.string().max(40) }).parse(req.body ?? {});
+      const rt = manager.getRuntime(accountId);
+      if (rt) {
+        const verified = await rt.verifyForwardingPhone(body.phone);
+        res.json(verified);
+        return;
+      }
+      const digits = canonicalizePhoneDigits(body.phone);
+      if (!digits || digits.length < 7 || digits.length > 16 || /^(\d)\1+$/.test(digits)) {
+        res.json({
+          valid: false,
+          normalizedPhone: digits || null,
+          jid: null,
+          displayName: null,
+          existsOnWhatsApp: null,
+          source: 'format_only',
+          error: 'Format nomor internasional tidak valid (contoh: 6281234567890).',
+        });
+        return;
+      }
+      if (isPlaceholderOwnerNumber(digits)) {
+        res.json({
+          valid: false,
+          normalizedPhone: digits,
+          jid: null,
+          displayName: null,
+          existsOnWhatsApp: null,
+          source: 'format_only',
+          error: 'Nomor placeholder tidak diizinkan sebagai tujuan penerusan.',
+        });
+        return;
+      }
+      const jid = `${digits}@s.whatsapp.net`;
+      const local = manager.db.resolveContactDisplayForAlert(accountId, jid);
+      res.json({
+        valid: true,
+        normalizedPhone: digits,
+        jid,
+        displayName: local.name || null,
+        existsOnWhatsApp: null,
+        source: local.name ? 'contacts' : 'format_only',
+        error: null,
+      });
+    } catch (err) {
+      res.status(400).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  api.get('/accounts/:id/forwarding/history', (req: Request, res: Response) => {
+    try {
+      const accountId = sanitizeAccountId(String(req.params.id));
+      if (!manager.db.getAccount(accountId)) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const limit = Math.min(300, Math.max(1, Number(req.query.limit || 100)));
+      const rawFeature = typeof req.query.feature === 'string' ? req.query.feature.trim() : '';
+      const rawStatus = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+      const feature = FORWARDING_FEATURE_KEYS.includes(rawFeature as ForwardingFeatureKey)
+        ? (rawFeature as ForwardingFeatureKey)
+        : undefined;
+      const allowedStatuses = new Set(['SUCCESS', 'PROCESSING', 'FAILED', 'BLOCKED_CONFIG', 'SENT', 'SKIPPED_DUPLICATE']);
+      const status = allowedStatuses.has(rawStatus)
+        ? (rawStatus as ForwardingHistoryStatus)
+        : undefined;
+      const logs = manager.db.listAutoForwardLogs(accountId, limit, { feature, status });
+      res.json({ logs });
     } catch (err) {
       res.status(400).json({ error: sanitizeErrorMessage(err) });
     }

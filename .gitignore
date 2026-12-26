@@ -29,3 +29,8 @@ cookies*.txt
 tmp/
 temp/
 
+# Optional local Linux x86_64 gallery-dl fallback (never commit or bundle into Android APK)
+.gallery-dl-py/
+bin/gallery-dl
+
+

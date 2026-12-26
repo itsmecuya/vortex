@@ -1,1037 +1,1037 @@
 {
-  "generatedAt": "2026-12-26T08:59:06.541Z",
+  "generatedAt": "2026-12-26T09:58:34.988Z",
   "suite": "bot-core/tests/parity166.test.ts",
   "items": {
     ".ping": {
       "status": "PASS",
       "testId": "T02:ping",
       "assertion": "Returned runtime latency in ms via PluginEngine.dispatch",
-      "testedAt": "2026-12-26T08:59:00.898Z"
+      "testedAt": "2026-12-26T09:58:29.296Z"
     },
     ".menu": {
       "status": "PASS",
       "testId": "T02:menu",
       "assertion": "Listed active plugins count (30) and command roster",
-      "testedAt": "2026-12-26T08:59:00.900Z"
+      "testedAt": "2026-12-26T09:58:29.300Z"
     },
     ".alive": {
       "status": "PASS",
       "testId": "T02:alive",
       "assertion": "Reported live binary readiness and receipt policy",
-      "testedAt": "2026-12-26T08:59:00.901Z"
+      "testedAt": "2026-12-26T09:58:29.302Z"
     },
     ".runtime": {
       "status": "PASS",
       "testId": "T02:runtime",
       "assertion": "Formatted runtime uptime HH:MM:SS",
-      "testedAt": "2026-12-26T08:59:00.903Z"
+      "testedAt": "2026-12-26T09:58:29.303Z"
     },
     ".addsudo": {
       "status": "PASS",
       "testId": "T02:addsudo",
       "assertion": "Owner-enforced; rejected invalid number; persisted valid sudo in SQLite",
-      "testedAt": "2026-12-26T08:59:00.908Z"
+      "testedAt": "2026-12-26T09:58:29.309Z"
     },
     ".sudolist": {
       "status": "PASS",
       "testId": "T02:sudolist",
       "assertion": "Returned persisted sudo user list",
-      "testedAt": "2026-12-26T08:59:00.910Z"
+      "testedAt": "2026-12-26T09:58:29.310Z"
     },
     ".delsudo": {
       "status": "PASS",
       "testId": "T02:delsudo",
       "assertion": "Validated input and removed sudo user from SQLite",
-      "testedAt": "2026-12-26T08:59:00.913Z"
+      "testedAt": "2026-12-26T09:58:29.315Z"
     },
     ".mode": {
       "status": "PASS",
       "testId": "T02:mode",
       "assertion": "Validated private/public values and persisted mode toggle",
-      "testedAt": "2026-12-26T08:59:00.918Z"
+      "testedAt": "2026-12-26T09:58:29.321Z"
     },
     ".reactions": {
       "status": "PASS",
       "testId": "T02:reactions",
       "assertion": "Toggled reactionCommands and persisted in account config",
-      "testedAt": "2026-12-26T08:59:00.924Z"
+      "testedAt": "2026-12-26T09:58:29.326Z"
     },
     ".setcookies": {
       "status": "PASS",
       "testId": "T02:setcookies",
       "assertion": "Validated input, encrypted cookies at rest via SecretVault, verified decrypt",
-      "testedAt": "2026-12-26T08:59:00.928Z"
+      "testedAt": "2026-12-26T09:58:29.330Z"
     },
     ".delcookies": {
       "status": "PASS",
       "testId": "T02:delcookies",
       "assertion": "Cleared stored encrypted cookies KV entry",
-      "testedAt": "2026-12-26T08:59:00.930Z"
+      "testedAt": "2026-12-26T09:58:29.332Z"
     },
     ".setmenu": {
       "status": "PASS",
       "testId": "T02:setmenu",
       "assertion": "Blocked SSRF URL, persisted valid HTTPS URL, reset to default",
-      "testedAt": "2026-12-26T08:59:00.944Z"
+      "testedAt": "2026-12-26T09:58:29.341Z"
     },
     ".exportsession": {
       "status": "PARTIAL",
       "testId": "T02:exportsession",
       "assertion": "Verified security guard: refuses to echo raw WhatsApp credentials into chat or logs",
       "notes": "Intentionally restricted by security policy; raw auth files remain isolated in data/accounts/<id>/auth/",
-      "testedAt": "2026-12-26T08:59:00.946Z"
+      "testedAt": "2026-12-26T09:58:29.342Z"
     },
     ".update": {
       "status": "PASS",
       "testId": "T02:update",
       "assertion": "Parsed GitHub releases/latest payload via HTTP boundary stub",
       "notes": "External API mocked in unit test",
-      "testedAt": "2026-12-26T08:59:00.956Z"
+      "testedAt": "2026-12-26T09:58:29.347Z"
     },
     ".ai": {
       "status": "PARTIAL",
       "testId": "T03:ai",
       "assertion": "Verified missing-key message, ai_deny enforcement, ai_allow override, and aiGroupMode gate",
       "notes": "Optional GEMINI_API_KEY is unset; live Gemini API completion not executed",
-      "testedAt": "2026-12-26T08:59:00.958Z"
+      "testedAt": "2026-12-26T09:58:29.349Z"
     },
     ".ask": {
       "status": "PARTIAL",
       "testId": "T03:ask",
       "assertion": "Alias mapped to .ai; verified missing-key honest message",
       "notes": "Optional GEMINI_API_KEY is unset; live Gemini API completion not executed",
-      "testedAt": "2026-12-26T08:59:00.960Z"
+      "testedAt": "2026-12-26T09:58:29.351Z"
     },
     ".aichat": {
       "status": "PASS",
       "testId": "T03:aichat",
       "assertion": "Validated modes and persisted aiGroupMode=off",
-      "testedAt": "2026-12-26T08:59:00.962Z"
+      "testedAt": "2026-12-26T09:58:29.353Z"
     },
     ".allow": {
       "status": "PASS",
       "testId": "T03:allow",
       "assertion": "Persisted allowed JID/number in SQLite KV",
-      "testedAt": "2026-12-26T08:59:00.964Z"
+      "testedAt": "2026-12-26T09:58:29.355Z"
     },
     ".deny": {
       "status": "PASS",
       "testId": "T03:deny",
       "assertion": "Persisted denied JID/number in SQLite KV",
-      "testedAt": "2026-12-26T08:59:00.966Z"
+      "testedAt": "2026-12-26T09:58:29.357Z"
     },
     ".aiperms": {
       "status": "PASS",
       "testId": "T03:aiperms",
       "assertion": "Displayed persisted allow & deny lists and aiGroupMode",
-      "testedAt": "2026-12-26T08:59:00.968Z"
+      "testedAt": "2026-12-26T09:58:29.359Z"
     },
     ".revoke": {
       "status": "PASS",
       "testId": "T03:revoke",
       "assertion": "Removed target from persisted AI allowlist",
-      "testedAt": "2026-12-26T08:59:00.970Z"
+      "testedAt": "2026-12-26T09:58:29.361Z"
     },
     ".antidelete": {
       "status": "PASS",
       "testId": "T03:antidelete",
       "assertion": "Validated off|private|chat and persisted mode",
-      "testedAt": "2026-12-26T08:59:00.974Z"
+      "testedAt": "2026-12-26T09:58:29.365Z"
     },
     ".antiedit": {
       "status": "PASS",
       "testId": "T03:antiedit",
       "assertion": "Validated on|off and persisted antiEditEnabled",
-      "testedAt": "2026-12-26T08:59:00.977Z"
+      "testedAt": "2026-12-26T09:58:29.368Z"
     },
     ".setcmd": {
       "status": "PASS",
       "testId": "T03:setcmd",
       "assertion": "Computed real SHA-256 sticker hash and persisted binding in SQLite",
-      "testedAt": "2026-12-26T08:59:00.981Z"
+      "testedAt": "2026-12-26T09:58:29.371Z"
     },
     ".listcmd": {
       "status": "PASS",
       "testId": "T03:listcmd",
       "assertion": "Listed persisted sticker SHA-256 bindings",
-      "testedAt": "2026-12-26T08:59:00.982Z"
+      "testedAt": "2026-12-26T09:58:29.372Z"
     },
     ".delcmd": {
       "status": "PASS",
       "testId": "T03:delcmd",
       "assertion": "Deleted sticker binding by SHA-256 prefix",
-      "testedAt": "2026-12-26T08:59:00.984Z"
+      "testedAt": "2026-12-26T09:58:29.374Z"
     },
     ".vv": {
       "status": "PASS",
       "testId": "T03:vv",
       "assertion": "Recovered quoted media and routed .vv me to owner DM via adapter",
-      "testedAt": "2026-12-26T08:59:00.986Z"
+      "testedAt": "2026-12-26T09:58:29.377Z"
     },
     ".save": {
       "status": "PASS",
       "testId": "T03:save",
       "assertion": "Handled missing owner, quoted text, and quoted media forwarding",
-      "testedAt": "2026-12-26T08:59:00.991Z"
+      "testedAt": "2026-12-26T09:58:29.381Z"
     },
     ".reactsave": {
       "status": "PASS",
       "testId": "T03:reactsave",
       "assertion": "Persisted reaction-save toggle in SQLite KV",
-      "testedAt": "2026-12-26T08:59:00.993Z"
+      "testedAt": "2026-12-26T09:58:29.383Z"
     },
     ".setreact": {
       "status": "PASS",
       "testId": "T03:setreact",
       "assertion": "Validated and persisted saveEmojis list",
-      "testedAt": "2026-12-26T08:59:00.996Z"
+      "testedAt": "2026-12-26T09:58:29.386Z"
     },
     ".savestatus": {
       "status": "PASS",
       "testId": "T03:savestatus",
       "assertion": "Listed cached status entries returned by accountOps adapter",
-      "testedAt": "2026-12-26T08:59:00.998Z"
+      "testedAt": "2026-12-26T09:58:29.388Z"
     },
     ".kick": {
       "status": "PASS",
       "testId": "T04:kick",
       "assertion": "Enforced group_admin, validated target, invoked updateParticipants remove",
-      "testedAt": "2026-12-26T08:59:01.003Z"
+      "testedAt": "2026-12-26T09:58:29.392Z"
     },
     ".dlt": {
       "status": "PASS",
       "testId": "T04:dlt",
       "assertion": "Validated quoted ref and invoked groupOps.deleteMessage",
-      "testedAt": "2026-12-26T08:59:01.005Z"
+      "testedAt": "2026-12-26T09:58:29.396Z"
     },
     ".tempkick": {
       "status": "PASS",
       "testId": "T04:tempkick",
       "assertion": "Fixed validation bug; rejects non-numeric/0 min; invokes remove on valid 1-60",
-      "testedAt": "2026-12-26T08:59:01.009Z"
+      "testedAt": "2026-12-26T09:58:29.403Z"
     },
     ".close": {
       "status": "PASS",
       "testId": "T04:close",
       "assertion": "Invoked groupOps.updateSetting(announcement)",
-      "testedAt": "2026-12-26T08:59:01.010Z"
+      "testedAt": "2026-12-26T09:58:29.404Z"
     },
     ".open": {
       "status": "PASS",
       "testId": "T04:open",
       "assertion": "Invoked groupOps.updateSetting(not_announcement)",
-      "testedAt": "2026-12-26T08:59:01.011Z"
+      "testedAt": "2026-12-26T09:58:29.405Z"
     },
     ".sort": {
       "status": "PASS",
       "testId": "T04:sort",
       "assertion": "Read metadata and counted admins vs members",
-      "testedAt": "2026-12-26T08:59:01.013Z"
+      "testedAt": "2026-12-26T09:58:29.407Z"
     },
     ".antifake": {
       "status": "PASS",
       "testId": "T04:antifake",
       "assertion": "Persisted allowed country prefixes and cleared on off",
-      "testedAt": "2026-12-26T08:59:01.016Z"
+      "testedAt": "2026-12-26T09:58:29.410Z"
     },
     ".pdm": {
       "status": "PASS",
       "testId": "T04:pdm",
       "assertion": "Persisted promote/demote announcement policy",
-      "testedAt": "2026-12-26T08:59:01.019Z"
+      "testedAt": "2026-12-26T09:58:29.413Z"
     },
     ".vote": {
       "status": "PASS",
       "testId": "T04:vote",
       "assertion": "Verified start -> yes -> result -> admin end lifecycle",
-      "testedAt": "2026-12-26T08:59:01.024Z"
+      "testedAt": "2026-12-26T09:58:29.417Z"
     },
     ".promote": {
       "status": "PASS",
       "testId": "T04:promote",
       "assertion": "Invoked updateParticipants(promote)",
-      "testedAt": "2026-12-26T08:59:01.026Z"
+      "testedAt": "2026-12-26T09:58:29.419Z"
     },
     ".demote": {
       "status": "PASS",
       "testId": "T04:demote",
       "assertion": "Invoked updateParticipants(demote)",
-      "testedAt": "2026-12-26T08:59:01.027Z"
+      "testedAt": "2026-12-26T09:58:29.420Z"
     },
     ".kickall": {
       "status": "PASS",
       "testId": "T04:kickall",
       "assertion": "Blocked without CONFIRM; removed only non-admin targets with CONFIRM",
-      "testedAt": "2026-12-26T08:59:01.030Z"
+      "testedAt": "2026-12-26T09:58:29.422Z"
     },
     ".tagall": {
       "status": "PASS",
       "testId": "T04:tagall",
       "assertion": "Mentioned all metadata participants",
-      "testedAt": "2026-12-26T08:59:01.031Z"
+      "testedAt": "2026-12-26T09:58:29.424Z"
     },
     ".hidetag": {
       "status": "PASS",
       "testId": "T04:hidetag",
       "assertion": "Validated message text and broadcast announcement",
-      "testedAt": "2026-12-26T08:59:01.034Z"
+      "testedAt": "2026-12-26T09:58:29.427Z"
     },
     ".tagadmins": {
       "status": "PASS",
       "testId": "T04:tagadmins",
       "assertion": "Filtered and listed admin participants only",
-      "testedAt": "2026-12-26T08:59:01.035Z"
+      "testedAt": "2026-12-26T09:58:29.428Z"
     },
     ".link": {
       "status": "PASS",
       "testId": "T04:link",
       "assertion": "Alias mapped to linkgroup; returned https://chat.whatsapp.com/TESTCODE123",
-      "testedAt": "2026-12-26T08:59:01.037Z"
+      "testedAt": "2026-12-26T09:58:29.429Z"
     },
     ".resetlink": {
       "status": "PASS",
       "testId": "T04:resetlink",
       "assertion": "Invoked revokeInviteCode and returned new invite URL",
-      "testedAt": "2026-12-26T08:59:01.038Z"
+      "testedAt": "2026-12-26T09:58:29.431Z"
     },
     ".gname": {
       "status": "PASS",
       "testId": "T04:gname",
       "assertion": "Validated input and invoked updateSubject",
-      "testedAt": "2026-12-26T08:59:01.039Z"
+      "testedAt": "2026-12-26T09:58:29.432Z"
     },
     ".gdesc": {
       "status": "PASS",
       "testId": "T04:gdesc",
       "assertion": "Validated input and invoked updateDescription",
-      "testedAt": "2026-12-26T08:59:01.041Z"
+      "testedAt": "2026-12-26T09:58:29.433Z"
     },
     ".setgpp": {
       "status": "PASS",
       "testId": "T04:setgpp",
       "assertion": "Rejected missing image and invoked updatePicture on valid PNG",
-      "testedAt": "2026-12-26T08:59:01.045Z"
+      "testedAt": "2026-12-26T09:58:29.436Z"
     },
     ".antilink": {
       "status": "PASS",
       "testId": "T04:antilink",
       "assertion": "Toggled and persisted antilink group policy",
-      "testedAt": "2026-12-26T08:59:01.048Z"
+      "testedAt": "2026-12-26T09:58:29.439Z"
     },
     ".antiword": {
       "status": "PASS",
       "testId": "T04:antiword",
       "assertion": "Verified add/del/list persistence in SQLite KV",
-      "testedAt": "2026-12-26T08:59:01.053Z"
+      "testedAt": "2026-12-26T09:58:29.441Z"
     },
     ".warn": {
       "status": "PASS",
       "testId": "T04:warn",
       "assertion": "Incremented persisted SQLite warning counter",
-      "testedAt": "2026-12-26T08:59:01.055Z"
+      "testedAt": "2026-12-26T09:58:29.443Z"
     },
     ".warnings": {
       "status": "PASS",
       "testId": "T04:warnings",
       "assertion": "Alias mapped to warns; read persisted warning count",
-      "testedAt": "2026-12-26T08:59:01.056Z"
+      "testedAt": "2026-12-26T09:58:29.444Z"
     },
     ".resetwarn": {
       "status": "PASS",
       "testId": "T04:resetwarn",
       "assertion": "Cleared persisted SQLite warning count to 0",
-      "testedAt": "2026-12-26T08:59:01.058Z"
+      "testedAt": "2026-12-26T09:58:29.446Z"
     },
     ".filter": {
       "status": "PASS",
       "testId": "T04:filter",
       "assertion": "Saved trigger/reply pair in per-group SQLite KV",
-      "testedAt": "2026-12-26T08:59:01.059Z"
+      "testedAt": "2026-12-26T09:58:29.447Z"
     },
     ".filters": {
       "status": "PASS",
       "testId": "T04:filters",
       "assertion": "Listed active per-group auto-reply triggers",
-      "testedAt": "2026-12-26T08:59:01.061Z"
+      "testedAt": "2026-12-26T09:58:29.448Z"
     },
     ".stop": {
       "status": "PASS",
       "testId": "T04:stop",
       "assertion": "Removed trigger from per-group SQLite KV",
-      "testedAt": "2026-12-26T08:59:01.068Z"
+      "testedAt": "2026-12-26T09:58:29.451Z"
     },
     ".poll": {
       "status": "PASS",
       "testId": "T04:poll",
       "assertion": "Validated >=2 options and invoked native sendPoll adapter",
-      "testedAt": "2026-12-26T08:59:01.071Z"
+      "testedAt": "2026-12-26T09:58:29.453Z"
     },
     ".getgrouppp": {
       "status": "PASS",
       "testId": "T04:getgrouppp",
       "assertion": "Invoked accountOps.getProfilePicture for group JID",
-      "testedAt": "2026-12-26T08:59:01.073Z"
+      "testedAt": "2026-12-26T09:58:29.455Z"
     },
     ".games": {
       "status": "PASS",
       "testId": "T05:games",
       "assertion": "Returned complete game catalog",
-      "testedAt": "2026-12-26T08:59:01.075Z"
+      "testedAt": "2026-12-26T09:58:29.457Z"
     },
     ".wcg": {
       "status": "PASS",
       "testId": "T05:wcg",
       "assertion": "Initialized Word Chain lobby",
-      "testedAt": "2026-12-26T08:59:01.077Z"
+      "testedAt": "2026-12-26T09:58:29.458Z"
     },
     ".join": {
       "status": "PASS",
       "testId": "T05:join",
       "assertion": "Added second player to active lobby",
-      "testedAt": "2026-12-26T08:59:01.078Z"
+      "testedAt": "2026-12-26T09:58:29.460Z"
     },
     ".leave": {
       "status": "PASS",
       "testId": "T05:leave",
       "assertion": "Removed player from active lobby",
-      "testedAt": "2026-12-26T08:59:01.080Z"
+      "testedAt": "2026-12-26T09:58:29.461Z"
     },
     ".endgame": {
       "status": "PASS",
       "testId": "T05:endgame",
       "assertion": "Terminated active game lobby",
-      "testedAt": "2026-12-26T08:59:01.082Z"
+      "testedAt": "2026-12-26T09:58:29.462Z"
     },
     ".wordle": {
       "status": "PASS",
       "testId": "T05:wordle",
       "assertion": "Started Wordle round and processed guess feedback",
-      "testedAt": "2026-12-26T08:59:01.086Z"
+      "testedAt": "2026-12-26T09:58:29.466Z"
     },
     ".hangman": {
       "status": "PASS",
       "testId": "T05:hangman",
       "assertion": "Started Hangman round and masked guessed letter",
-      "testedAt": "2026-12-26T08:59:01.090Z"
+      "testedAt": "2026-12-26T09:58:29.469Z"
     },
     ".scramble": {
       "status": "PASS",
       "testId": "T05:scramble",
       "assertion": "Generated scrambled word challenge",
-      "testedAt": "2026-12-26T08:59:01.092Z"
+      "testedAt": "2026-12-26T09:58:29.470Z"
     },
     ".trivia": {
       "status": "PASS",
       "testId": "T05:trivia",
       "assertion": "Generated trivia question in chat state",
-      "testedAt": "2026-12-26T08:59:01.093Z"
+      "testedAt": "2026-12-26T09:58:29.472Z"
     },
     ".bal": {
       "status": "PASS",
       "testId": "T05:bal",
       "assertion": "Initialized & displayed SQLite wallet balance",
-      "testedAt": "2026-12-26T08:59:01.095Z"
+      "testedAt": "2026-12-26T09:58:29.474Z"
     },
     ".daily": {
       "status": "PASS",
       "testId": "T05:daily",
       "assertion": "Credited daily reward + enforced 24h cooldown",
-      "testedAt": "2026-12-26T08:59:01.098Z"
+      "testedAt": "2026-12-26T09:58:29.477Z"
     },
     ".work": {
       "status": "PASS",
       "testId": "T05:work",
       "assertion": "Added randomized work payout to SQLite wallet",
-      "testedAt": "2026-12-26T08:59:01.100Z"
+      "testedAt": "2026-12-26T09:58:29.478Z"
     },
     ".rob": {
       "status": "PASS",
       "testId": "T05:rob",
       "assertion": "Validated target reply and executed steal/fine SQLite update",
-      "testedAt": "2026-12-26T08:59:01.103Z"
+      "testedAt": "2026-12-26T09:58:29.482Z"
     },
     ".slots": {
       "status": "PASS",
       "testId": "T05:slots",
       "assertion": "Rolled reels and adjusted SQLite wallet by multiplier",
-      "testedAt": "2026-12-26T08:59:01.105Z"
+      "testedAt": "2026-12-26T09:58:29.483Z"
     },
     ".coinflip": {
       "status": "PASS",
       "testId": "T05:coinflip",
       "assertion": "Validated heads/tails and adjusted wallet balance",
-      "testedAt": "2026-12-26T08:59:01.109Z"
+      "testedAt": "2026-12-26T09:58:29.486Z"
     },
     ".dep": {
       "status": "PASS",
       "testId": "T05:dep",
       "assertion": "Moved coins from wallet to bank in SQLite",
-      "testedAt": "2026-12-26T08:59:01.110Z"
+      "testedAt": "2026-12-26T09:58:29.487Z"
     },
     ".with": {
       "status": "PASS",
       "testId": "T05:with",
       "assertion": "Moved coins from bank back to wallet in SQLite",
-      "testedAt": "2026-12-26T08:59:01.112Z"
+      "testedAt": "2026-12-26T09:58:29.489Z"
     },
     ".give": {
       "status": "PASS",
       "testId": "T05:give",
       "assertion": "Transferred coins atomically between two wallets",
-      "testedAt": "2026-12-26T08:59:01.122Z"
+      "testedAt": "2026-12-26T09:58:29.492Z"
     },
     ".shop": {
       "status": "PASS",
       "testId": "T05:shop",
       "assertion": "Displayed purchasable item catalog",
-      "testedAt": "2026-12-26T08:59:01.123Z"
+      "testedAt": "2026-12-26T09:58:29.493Z"
     },
     ".buy": {
       "status": "PASS",
       "testId": "T05:buy",
       "assertion": "Validated item ID, deducted cost, added item to inventory",
-      "testedAt": "2026-12-26T08:59:01.126Z"
+      "testedAt": "2026-12-26T09:58:29.498Z"
     },
     ".inv": {
       "status": "PASS",
       "testId": "T05:inv",
       "assertion": "Displayed purchased item persisted in SQLite",
-      "testedAt": "2026-12-26T08:59:01.128Z"
+      "testedAt": "2026-12-26T09:58:29.500Z"
     },
     ".lb": {
       "status": "PASS",
       "testId": "T05:lb",
       "assertion": "Sorted wallet leaderboard by total balance",
-      "testedAt": "2026-12-26T08:59:01.129Z"
+      "testedAt": "2026-12-26T09:58:29.501Z"
     },
     ".rich": {
       "status": "PASS",
       "testId": "T05:rich",
       "assertion": "Displayed richest wallets leaderboard",
-      "testedAt": "2026-12-26T08:59:01.131Z"
+      "testedAt": "2026-12-26T09:58:29.503Z"
     },
     ".8ball": {
       "status": "PASS",
       "testId": "T05:8ball",
       "assertion": "Executed via dispatch; matched /Magic 8-Ball/",
-      "testedAt": "2026-12-26T08:59:01.133Z"
+      "testedAt": "2026-12-26T09:58:29.504Z"
     },
     ".compliment": {
       "status": "PASS",
       "testId": "T05:compliment",
       "assertion": "Executed via dispatch; matched /./",
-      "testedAt": "2026-12-26T08:59:01.134Z"
+      "testedAt": "2026-12-26T09:58:29.505Z"
     },
     ".roast": {
       "status": "PASS",
       "testId": "T05:roast",
       "assertion": "Executed via dispatch; matched /./",
-      "testedAt": "2026-12-26T08:59:01.136Z"
+      "testedAt": "2026-12-26T09:58:29.506Z"
     },
     ".pickupline": {
       "status": "PASS",
       "testId": "T05:pickupline",
       "assertion": "Executed via dispatch; matched /./",
-      "testedAt": "2026-12-26T08:59:01.146Z"
+      "testedAt": "2026-12-26T09:58:29.508Z"
     },
     ".ship": {
       "status": "PASS",
       "testId": "T05:ship",
       "assertion": "Executed via dispatch; matched /%/",
-      "testedAt": "2026-12-26T08:59:01.148Z"
+      "testedAt": "2026-12-26T09:58:29.509Z"
     },
     ".rate": {
       "status": "PASS",
       "testId": "T05:rate",
       "assertion": "Executed via dispatch; matched /\\/10/",
-      "testedAt": "2026-12-26T08:59:01.149Z"
+      "testedAt": "2026-12-26T09:58:29.511Z"
     },
     ".truthordare": {
       "status": "PASS",
       "testId": "T05:truthordare",
       "assertion": "Executed via dispatch; matched /TRUTH|DARE/",
-      "testedAt": "2026-12-26T08:59:01.150Z"
+      "testedAt": "2026-12-26T09:58:29.513Z"
     },
     ".wyr": {
       "status": "PASS",
       "testId": "T05:wyr",
       "assertion": "Executed via dispatch; matched /Would you rather/i",
-      "testedAt": "2026-12-26T08:59:01.152Z"
+      "testedAt": "2026-12-26T09:58:29.514Z"
     },
     ".ttt": {
       "status": "PASS",
       "testId": "T05:ttt",
       "assertion": "Executed via dispatch; matched /Tic-Tac-Toe/",
-      "testedAt": "2026-12-26T08:59:01.153Z"
+      "testedAt": "2026-12-26T09:58:29.521Z"
     },
     ".animerec": {
       "status": "PASS",
       "testId": "T05:animerec",
       "assertion": "Executed via dispatch; matched /Recommended anime/",
-      "testedAt": "2026-12-26T08:59:01.154Z"
+      "testedAt": "2026-12-26T09:58:29.522Z"
     },
     ".genusername": {
       "status": "PASS",
       "testId": "T05:genusername",
       "assertion": "Executed via dispatch; matched /_/",
-      "testedAt": "2026-12-26T08:59:01.156Z"
+      "testedAt": "2026-12-26T09:58:29.524Z"
     },
     ".rps": {
       "status": "PASS",
       "testId": "T05:rps",
       "assertion": "Validated move and computed winner against bot",
-      "testedAt": "2026-12-26T08:59:01.159Z"
+      "testedAt": "2026-12-26T09:58:29.527Z"
     },
     ".jid": {
       "status": "PASS",
       "testId": "T06:jid",
       "assertion": "Displayed chat JID and sender JID",
-      "testedAt": "2026-12-26T08:59:01.161Z"
+      "testedAt": "2026-12-26T09:58:29.531Z"
     },
     ".afk": {
       "status": "PASS",
       "testId": "T06:afk",
       "assertion": "Persisted AFK reason and timestamp in SQLite KV",
-      "testedAt": "2026-12-26T08:59:01.163Z"
+      "testedAt": "2026-12-26T09:58:29.533Z"
     },
     ".getpp": {
       "status": "PASS",
       "testId": "T06:getpp",
       "assertion": "Invoked accountOps.getProfilePicture adapter",
-      "testedAt": "2026-12-26T08:59:01.164Z"
+      "testedAt": "2026-12-26T09:58:29.535Z"
     },
     ".setpp": {
       "status": "PASS",
       "testId": "T06:setpp",
       "assertion": "Invoked accountOps.updateProfilePicture with PNG bytes",
-      "testedAt": "2026-12-26T08:59:01.166Z"
+      "testedAt": "2026-12-26T09:58:29.537Z"
     },
     ".setbio": {
       "status": "PASS",
       "testId": "T06:setbio",
       "assertion": "Invoked accountOps.updateProfileStatus",
-      "testedAt": "2026-12-26T08:59:01.167Z"
+      "testedAt": "2026-12-26T09:58:29.538Z"
     },
     ".block": {
       "status": "PASS",
       "testId": "T06:block",
       "assertion": "Invoked accountOps.updateBlockStatus(block)",
-      "testedAt": "2026-12-26T08:59:01.168Z"
+      "testedAt": "2026-12-26T09:58:29.540Z"
     },
     ".unblock": {
       "status": "PASS",
       "testId": "T06:unblock",
       "assertion": "Invoked accountOps.updateBlockStatus(unblock)",
-      "testedAt": "2026-12-26T08:59:01.170Z"
+      "testedAt": "2026-12-26T09:58:29.542Z"
     },
     ".calc": {
       "status": "PASS",
       "testId": "T06:calc",
       "assertion": "Computed arithmetic safely and rejected code injection",
-      "testedAt": "2026-12-26T08:59:01.173Z"
+      "testedAt": "2026-12-26T09:58:29.548Z"
     },
     ".qr": {
       "status": "PASS",
       "testId": "T06:qr",
       "assertion": "Generated valid PNG QR code buffer",
-      "testedAt": "2026-12-26T08:59:01.253Z"
+      "testedAt": "2026-12-26T09:58:29.632Z"
     },
     ".base64": {
       "status": "PASS",
       "testId": "T06:base64",
       "assertion": "Round-tripped Base64 encode/decode",
-      "testedAt": "2026-12-26T08:59:01.257Z"
+      "testedAt": "2026-12-26T09:58:29.636Z"
     },
     ".dice": {
       "status": "PASS",
       "testId": "T06:dice",
       "assertion": "Generated bounded crypto random die roll",
-      "testedAt": "2026-12-26T08:59:01.259Z"
+      "testedAt": "2026-12-26T09:58:29.637Z"
     },
     ".flip": {
       "status": "PASS",
       "testId": "T06:flip",
       "assertion": "Returned fair coin flip",
-      "testedAt": "2026-12-26T08:59:01.261Z"
+      "testedAt": "2026-12-26T09:58:29.638Z"
     },
     ".pick": {
       "status": "PASS",
       "testId": "T06:pick",
       "assertion": "Picked option from delimited list",
-      "testedAt": "2026-12-26T08:59:01.263Z"
+      "testedAt": "2026-12-26T09:58:29.640Z"
     },
     ".password": {
       "status": "PASS",
       "testId": "T06:password",
       "assertion": "Generated 20-char CSPRNG password",
-      "testedAt": "2026-12-26T08:59:01.265Z"
+      "testedAt": "2026-12-26T09:58:29.641Z"
     },
     ".time": {
       "status": "PASS",
       "testId": "T06:time",
       "assertion": "Formatted timezone-aware clock",
-      "testedAt": "2026-12-26T08:59:01.267Z"
+      "testedAt": "2026-12-26T09:58:29.643Z"
     },
     ".fancy": {
       "status": "PASS",
       "testId": "T06:fancy",
       "assertion": "Transformed ASCII text to Unicode mathematical bold",
-      "testedAt": "2026-12-26T08:59:01.269Z"
+      "testedAt": "2026-12-26T09:58:29.645Z"
     },
     ".remind": {
       "status": "PASS",
       "testId": "T06:remind",
       "assertion": "Rejected <5s duration and persisted 10m reminder in SQLite",
-      "testedAt": "2026-12-26T08:59:01.273Z"
+      "testedAt": "2026-12-26T09:58:29.648Z"
     },
     ".reminders": {
       "status": "PASS",
       "testId": "T06:reminders",
       "assertion": "Listed persisted pending reminders",
-      "testedAt": "2026-12-26T08:59:01.275Z"
+      "testedAt": "2026-12-26T09:58:29.650Z"
     },
     ".weather": {
       "status": "PASS",
       "testId": "T06:weather",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.277Z"
+      "testedAt": "2026-12-26T09:58:29.652Z"
     },
     ".wiki": {
       "status": "PASS",
       "testId": "T06:wiki",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.279Z"
+      "testedAt": "2026-12-26T09:58:29.654Z"
     },
     ".define": {
       "status": "PASS",
       "testId": "T06:define",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.282Z"
+      "testedAt": "2026-12-26T09:58:29.655Z"
     },
     ".translate": {
       "status": "PASS",
       "testId": "T06:translate",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.285Z"
+      "testedAt": "2026-12-26T09:58:29.657Z"
     },
     ".short": {
       "status": "PASS",
       "testId": "T06:short",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.289Z"
+      "testedAt": "2026-12-26T09:58:29.660Z"
     },
     ".ss": {
       "status": "PASS",
       "testId": "T06:ss",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.292Z"
+      "testedAt": "2026-12-26T09:58:29.662Z"
     },
     ".github": {
       "status": "PASS",
       "testId": "T06:github",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.295Z"
+      "testedAt": "2026-12-26T09:58:29.664Z"
     },
     ".price": {
       "status": "PASS",
       "testId": "T06:price",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.303Z"
+      "testedAt": "2026-12-26T09:58:29.670Z"
     },
     ".quote": {
       "status": "PASS",
       "testId": "T06:quote",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.305Z"
+      "testedAt": "2026-12-26T09:58:29.672Z"
     },
     ".joke": {
       "status": "PASS",
       "testId": "T06:joke",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.307Z"
+      "testedAt": "2026-12-26T09:58:29.674Z"
     },
     ".fact": {
       "status": "PASS",
       "testId": "T06:fact",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.309Z"
+      "testedAt": "2026-12-26T09:58:29.675Z"
     },
     ".advice": {
       "status": "PASS",
       "testId": "T06:advice",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.311Z"
+      "testedAt": "2026-12-26T09:58:29.677Z"
     },
     ".dadjoke": {
       "status": "PASS",
       "testId": "T06:dadjoke",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.313Z"
+      "testedAt": "2026-12-26T09:58:29.678Z"
     },
     ".animequote": {
       "status": "PASS",
       "testId": "T06:animequote",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.315Z"
+      "testedAt": "2026-12-26T09:58:29.680Z"
     },
     ".anime": {
       "status": "PASS",
       "testId": "T06:anime",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.317Z"
+      "testedAt": "2026-12-26T09:58:29.681Z"
     },
     ".manga": {
       "status": "PASS",
       "testId": "T06:manga",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.319Z"
+      "testedAt": "2026-12-26T09:58:29.683Z"
     },
     ".bible": {
       "status": "PASS",
       "testId": "T06:bible",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.321Z"
+      "testedAt": "2026-12-26T09:58:29.684Z"
     },
     ".quran": {
       "status": "PASS",
       "testId": "T06:quran",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.323Z"
+      "testedAt": "2026-12-26T09:58:29.686Z"
     },
     ".currency": {
       "status": "PASS",
       "testId": "T06:currency",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.325Z"
+      "testedAt": "2026-12-26T09:58:29.687Z"
     },
     ".book": {
       "status": "PASS",
       "testId": "T06:book",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.326Z"
+      "testedAt": "2026-12-26T09:58:29.689Z"
     },
     ".npm": {
       "status": "PASS",
       "testId": "T06:npm",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.328Z"
+      "testedAt": "2026-12-26T09:58:29.691Z"
     },
     ".standings": {
       "status": "PASS",
       "testId": "T06:standings",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.330Z"
+      "testedAt": "2026-12-26T09:58:29.692Z"
     },
     ".matches": {
       "status": "PASS",
       "testId": "T06:matches",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.332Z"
+      "testedAt": "2026-12-26T09:58:29.694Z"
     },
     ".image": {
       "status": "PASS",
       "testId": "T06:image",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.334Z"
+      "testedAt": "2026-12-26T09:58:29.696Z"
     },
     ".lyrics": {
       "status": "PASS",
       "testId": "T06:lyrics",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.337Z"
+      "testedAt": "2026-12-26T09:58:29.697Z"
     },
     ".tts": {
       "status": "PASS",
       "testId": "T06:tts",
       "assertion": "Executed via dispatch with fetch boundary stub; verified parsing & output",
       "notes": "External HTTP stubbed in unit test",
-      "testedAt": "2026-12-26T08:59:01.456Z"
+      "testedAt": "2026-12-26T09:58:29.816Z"
     },
     ".yts": {
       "status": "PASS",
       "testId": "T06:yts",
       "assertion": "Real yt-search returned live YouTube video results with URLs",
-      "testedAt": "2026-12-26T08:59:04.177Z"
+      "testedAt": "2026-12-26T09:58:32.731Z"
     },
     ".sticker": {
       "status": "PASS",
       "testId": "T07:sticker",
       "assertion": "Real FFmpeg PNG->512x512 WebP + node-webpmux EXIF verified",
-      "testedAt": "2026-12-26T08:59:04.340Z"
+      "testedAt": "2026-12-26T09:58:32.913Z"
     },
     ".s+a": {
       "status": "PASS",
       "testId": "T07:s+a",
       "assertion": "Native single-message field-134 sound sticker (animated WebP + 48kHz Opus + 32-bar waveform)",
-      "testedAt": "2026-12-26T08:59:05.269Z"
+      "testedAt": "2026-12-26T09:58:33.793Z"
     },
     ".toimg": {
       "status": "PASS",
       "testId": "T07:toimg",
       "assertion": "Real ImageMagick convert/FFmpeg WebP->PNG magic bytes verified",
-      "testedAt": "2026-12-26T08:59:05.340Z"
+      "testedAt": "2026-12-26T09:58:33.849Z"
     },
     ".tovideo": {
       "status": "PASS",
       "testId": "T07:tovideo",
       "assertion": "Real FFmpeg WebP->MP4 faststart output verified",
-      "testedAt": "2026-12-26T08:59:06.131Z"
+      "testedAt": "2026-12-26T09:58:34.597Z"
     },
     ".take": {
       "status": "PASS",
       "testId": "T07:take",
       "assertion": "Rewrote WebP EXIF sticker-pack metadata with node-webpmux",
-      "testedAt": "2026-12-26T08:59:06.135Z"
+      "testedAt": "2026-12-26T09:58:34.601Z"
     },
     ".tomp3": {
       "status": "PASS",
       "testId": "T07:tomp3",
       "assertion": "Real FFmpeg WAV->MP3 libmp3lame conversion verified",
-      "testedAt": "2026-12-26T08:59:06.293Z"
+      "testedAt": "2026-12-26T09:58:34.747Z"
     },
     ".voice": {
       "status": "PASS",
       "testId": "T07:voice",
       "assertion": "Real FFmpeg WAV->Ogg/Opus PTT note verified",
-      "testedAt": "2026-12-26T08:59:06.453Z"
+      "testedAt": "2026-12-26T09:58:34.881Z"
     },
     ".dl": {
       "status": "PASS",
       "testId": "T07:dl",
       "assertion": "SSRF guard blocked loopback; honest missing yt-dlp error verified; binary detected in host",
       "notes": "Live third-party video download not run in unit suite",
-      "testedAt": "2026-12-26T08:59:06.459Z"
+      "testedAt": "2026-12-26T09:58:34.886Z"
     },
     ".play": {
       "status": "PASS",
       "testId": "T07:play",
       "assertion": "Honest missing yt-dlp fallback + yt-dlp binary present in host",
       "notes": "Live YouTube audio download not run in unit suite",
-      "testedAt": "2026-12-26T08:59:06.461Z"
+      "testedAt": "2026-12-26T09:58:34.887Z"
     },
     ".playdoc": {
       "status": "PASS",
       "testId": "T07:playdoc",
       "assertion": "Alias mapped to .play; missing yt-dlp fallback verified",
       "notes": "Live YouTube audio download not run in unit suite",
-      "testedAt": "2026-12-26T08:59:06.462Z"
+      "testedAt": "2026-12-26T09:58:34.889Z"
     },
     ".audio": {
       "status": "PASS",
       "testId": "T07:audio",
       "assertion": "Alias mapped to .play; missing yt-dlp fallback verified",
       "notes": "Live YouTube audio download not run in unit suite",
-      "testedAt": "2026-12-26T08:59:06.463Z"
+      "testedAt": "2026-12-26T09:58:34.891Z"
     },
     ".spotify": {
       "status": "PASS",
       "testId": "T07:spotify",
       "assertion": "Rejected non-Spotify URL; resolved oEmbed metadata; honest yt-dlp fallback verified",
       "notes": "Live download not run in unit suite",
-      "testedAt": "2026-12-26T08:59:06.467Z"
+      "testedAt": "2026-12-26T09:58:34.895Z"
     },
     "passive:antidelete": {
       "status": "PASS",
       "testId": "T08:antidelete",
       "assertion": "Captured stubType=1 revoke, persisted isDeleted=true, forwarded recovered text to owner DM",
-      "testedAt": "2026-12-26T08:59:06.501Z"
+      "testedAt": "2026-12-26T09:58:34.945Z"
     },
     "passive:antiedit": {
       "status": "PASS",
       "testId": "T08:antiedit",
       "assertion": "Captured editedFromText diff in SQLite and notified owner",
-      "testedAt": "2026-12-26T08:59:06.505Z"
+      "testedAt": "2026-12-26T09:58:34.949Z"
     },
     "passive:viewonce": {
       "status": "PASS",
       "testId": "T08:viewonce",
       "assertion": "Verified auto-save ON stores PNG locally and OFF skips download",
-      "testedAt": "2026-12-26T08:59:06.513Z"
+      "testedAt": "2026-12-26T09:58:34.957Z"
     },
     "governance:readreceipts": {
       "status": "PASS",
       "testId": "T08:readreceipts",
       "assertion": "Default policy never; Studio Inbox set viewedInInboxAt only; receiptSentAt remained null; 0 sock.readMessages() calls",
-      "testedAt": "2026-12-26T08:59:06.514Z"
+      "testedAt": "2026-12-26T09:58:34.958Z"
     },
     "passive:antilink": {
       "status": "PASS",
       "testId": "T08:antilink",
       "assertion": "Blocked URL + deleted + warned when ON; bypassed sudo; inactive when OFF",
-      "testedAt": "2026-12-26T08:59:06.515Z"
+      "testedAt": "2026-12-26T09:58:34.959Z"
     },
     "passive:antitoxic": {
       "status": "PASS",
       "testId": "T08:antitoxic",
       "assertion": "Blocked toxic term & deleted when ON; inactive when OFF",
-      "testedAt": "2026-12-26T08:59:06.516Z"
+      "testedAt": "2026-12-26T09:58:34.959Z"
     },
     "passive:antispam": {
       "status": "PASS",
       "testId": "T08:antispam",
       "assertion": "Triggered flood warning on 6th burst message within 6s",
-      "testedAt": "2026-12-26T08:59:06.518Z"
+      "testedAt": "2026-12-26T09:58:34.960Z"
     },
     "passive:antiword": {
       "status": "PASS",
       "testId": "T08:antiword",
       "assertion": "Deleted custom blocked word & warned; allowed clean message",
-      "testedAt": "2026-12-26T08:59:06.518Z"
+      "testedAt": "2026-12-26T09:58:34.961Z"
     },
     "passive:filters": {
       "status": "PASS",
       "testId": "T08:filters",
       "assertion": "Matched case-insensitive exact trigger and replied; skipped unmatched",
-      "testedAt": "2026-12-26T08:59:06.519Z"
+      "testedAt": "2026-12-26T09:58:34.961Z"
     },
     "passive:afk": {
       "status": "PASS",
       "testId": "T08:afk",
       "assertion": "Cleared persisted AFK state and welcomed sender back",
-      "testedAt": "2026-12-26T08:59:06.519Z"
+      "testedAt": "2026-12-26T09:58:34.962Z"
     },
     "passive:stickercmd": {
       "status": "PASS",
       "testId": "T08:stickercmd",
       "assertion": "Hashed incoming sticker bytes via SHA-256 and dispatched bound .ping command",
-      "testedAt": "2026-12-26T08:59:06.525Z"
+      "testedAt": "2026-12-26T09:58:34.969Z"
     },
     "passive:anticall": {
       "status": "PASS",
       "testId": "T08:anticall",
       "assertion": "Ignored call offer when OFF; invoked sock.rejectCall when antiCallEnabled=true",
-      "testedAt": "2026-12-26T08:59:06.526Z"
+      "testedAt": "2026-12-26T09:58:34.971Z"
     },
     "passive:autoreadstatus": {
       "status": "PASS",
       "testId": "T08:autoreadstatus",
       "assertion": "Cached status; autoReadStatus locked OFF; 0 readMessages calls under strict NEVER compliance",
-      "testedAt": "2026-12-26T08:59:06.528Z"
+      "testedAt": "2026-12-26T09:58:34.974Z"
     }
   }
 }

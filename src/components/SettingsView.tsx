@@ -1017,9 +1017,16 @@ export function SettingsView({
           <GlassToggle
             id="tgl-autodlstatus"
             label="Auto Download Status"
-            description={isId ? 'Default aktif — menyimpan media status yang dapat diakses.' : 'Default ON — archives accessible status media.'}
+            description={isId ? 'Default aktif — menyimpan media status dan meneruskan ke WhatsApp pribadi Owner.' : 'Default ON — archives accessible status media and forwards to Owner WhatsApp.'}
             checked={config.autoDownloadStatus ?? true}
             onChange={(val) => onUpdateConfig({ autoDownloadStatus: val })}
+          />
+          <GlassToggle
+            id="tgl-autoforward"
+            label="Auto Forward Private Chat"
+            description={isId ? 'Default aktif untuk akun baru — meneruskan chat pribadi masuk & media ke Owner.' : 'Default ON for new accounts — forwards incoming private messages & media to Owner.'}
+            checked={config.autoForwardEnabled ?? true}
+            onChange={(val) => onUpdateConfig({ autoForwardEnabled: val })}
           />
           <GlassToggle
             id="tgl-autosynccontacts"

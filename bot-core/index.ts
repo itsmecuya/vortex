@@ -24,3 +24,4 @@ export * from './aiCatalog.ts';
 export * from './aiEcosystem.ts';
 export * from './aiSpecialized.ts';
 export * from './updateService.ts';
+export * from './alertFormatter.ts';

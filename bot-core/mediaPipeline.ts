@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { BotPlatformCapabilities } from './types.ts';
 import { validateExternalHttpUrl } from './security.ts';
-import { cleanupPartialArtifacts, ensureWritableTempDir, resolveYtDlpInvocation, runMediaCommand, verifyMediaFile } from './mediaExecEngine.ts';
+import { cleanupPartialArtifacts, ensureWritableTempDir, isFileExecutable, resolveYtDlpInvocation, runMediaCommand, verifyMediaFile } from './mediaExecEngine.ts';
 import { classifyYtDlpError } from './plugins/ytdlpHelper.ts';
 import { sanitizeErrorMessage } from './logger.ts';
 
@@ -1245,6 +1245,7 @@ export function parseTikTokPhotoHtml(html: string): CarouselResolutionResult {
         errorMessage: 'TikTok photo post is private or unavailable publicly.',
       };
     }
+    const isWafShell = /slardarwaf|tiktok_web_login_static\/slardar/i.test(html);
     return {
       ok: false,
       platform: 'tiktok',
@@ -1255,7 +1256,9 @@ export function parseTikTokPhotoHtml(html: string): CarouselResolutionResult {
       errorCode: 'UNAVAILABLE',
       errorMessage: structuredUnavailable
         ? `TikTok reported this photo post as unavailable (statusCode=${structuredStatusCode}).`
-        : 'TikTok returned a page shell without public photo metadata (no webapp.video-detail/imagePost exposed anonymously). WA AGENT does not bypass platform protections.',
+        : isWafShell
+          ? 'TikTok returned a SlardarWAF client-side shell without public imagePost metadata. WA AGENT does not solve WAF/JS challenges or bypass platform protections.'
+          : 'TikTok returned a page shell without public photo metadata (no webapp.video-detail/imagePost exposed anonymously). WA AGENT does not bypass platform protections.',
     };
   }
 
@@ -1276,11 +1279,16 @@ export function parseTikTokPhotoHtml(html: string): CarouselResolutionResult {
 
 /**
  * Fetches and resolves public TikTok Photo Mode slides without cookies or bypasses.
+ * Priority:
+ *  1) Canonical `/photo/` public HTML metadata (`__UNIVERSAL_DATA_FOR_REHYDRATION__` / `SIGI_STATE`).
+ *  2) Equivalent `/video/<id>` URL checked passively ONLY if `/photo/` returns UNAVAILABLE,
+ *     and accepted ONLY when real `imagePost` image slides are publicly exposed.
  */
 export async function resolveTikTokPhotoCarousel(
   rawUrl: string,
   fetchImpl?: FetchLike
 ): Promise<CarouselResolutionResult> {
+  let primary: CarouselResolutionResult;
   try {
     const res = await safePublicFetchBuffer(rawUrl, {
       maxBytes: 4 * 1024 * 1024,
@@ -1288,7 +1296,7 @@ export async function resolveTikTokPhotoCarousel(
       accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
       fetchImpl,
     });
-    return parseTikTokPhotoHtml(res.buffer.toString('utf8'));
+    primary = parseTikTokPhotoHtml(res.buffer.toString('utf8'));
   } catch (err) {
     const classified = classifyPublicFetchError(err);
     return {
@@ -1301,6 +1309,55 @@ export async function resolveTikTokPhotoCarousel(
       errorCode: classified.errorCode,
       errorMessage: `Failed to fetch public TikTok photo page: ${classified.message}`,
     };
+  }
+
+  if (primary.ok || primary.errorCode !== 'UNAVAILABLE') {
+    return primary;
+  }
+
+  // Passive check of equivalent /video/<id> URL ONLY to look for genuine `imagePost` slides.
+  // Never converts /photo/ to /video/ and pretends a video/cover/audio is a slideshow.
+  if (!/\/photo\/\d+/i.test(rawUrl)) {
+    return primary;
+  }
+  const equivVideoUrl = rawUrl.replace(/\/photo\/(\d+)/i, '/video/$1');
+  try {
+    const vRes = await safePublicFetchBuffer(equivVideoUrl, {
+      maxBytes: 4 * 1024 * 1024,
+      timeoutMs: 15_000,
+      accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+      fetchImpl,
+    });
+    const parsedVideo = parseTikTokPhotoHtml(vRes.buffer.toString('utf8'));
+    if (parsedVideo.ok && parsedVideo.items.length > 0) {
+      return parsedVideo;
+    }
+    if (
+      parsedVideo.errorCode === 'BOT_VERIFICATION' ||
+      parsedVideo.errorCode === 'LOGIN_REQUIRED' ||
+      parsedVideo.errorCode === 'PRIVATE_VIDEO'
+    ) {
+      return parsedVideo;
+    }
+    return {
+      ...primary,
+      errorMessage: `${primary.errorMessage} Equivalent /video/ page also did not expose public imagePost metadata.`,
+    };
+  } catch (err) {
+    const classified = classifyPublicFetchError(err);
+    if (classified.errorCode === 'RATE_LIMITED' || classified.errorCode === 'LOGIN_REQUIRED') {
+      return {
+        ok: false,
+        platform: 'tiktok',
+        type: 'CAROUSEL',
+        items: [],
+        totalAvailable: 0,
+        requestedIndex: null,
+        errorCode: classified.errorCode,
+        errorMessage: `Failed checking equivalent TikTok /video/ page: ${classified.message}`,
+      };
+    }
+    return primary;
   }
 }
 
@@ -1934,4 +1991,321 @@ export async function deliverInstagramCarouselItems(
     errors,
   };
 }
+
+export interface GalleryDlInvocationResult {
+  ok: boolean;
+  command?: string;
+  prefixArgs?: string[];
+  reason?: string;
+}
+
+export interface LocalPhotoFileItem {
+  index: number;
+  filePath: string;
+  mimeType: string;
+  ext: string;
+  sizeBytes: number;
+}
+
+export interface GalleryDlPhotoResolutionResult {
+  ok: boolean;
+  available: boolean;
+  items: LocalPhotoFileItem[];
+  rejectedFiles: string[];
+  errorCode?: CarouselResolutionResult['errorCode'];
+  errorMessage?: string;
+}
+
+/**
+ * Checks whether an optional external `gallery-dl` binary is installed on the host runtime.
+ * Never bundles Python or large binaries into the Android APK and never treats it as mandatory.
+ */
+export function resolveGalleryDlInvocation(opts?: {
+  overridePath?: string | null;
+  binDir?: string;
+}): GalleryDlInvocationResult {
+  const candidates: string[] = [];
+  if (opts?.overridePath) {
+    candidates.push(opts.overridePath);
+  }
+  const binDir = opts?.binDir ?? path.join(process.cwd(), 'bin');
+  const exeName = process.platform === 'win32' ? 'gallery-dl.exe' : 'gallery-dl';
+  candidates.push(path.join(binDir, exeName));
+
+  const pathEnv = process.env.PATH ?? '';
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (dir.trim()) {
+      candidates.push(path.join(dir.trim(), exeName));
+    }
+  }
+
+  for (const candidate of candidates) {
+    if (isFileExecutable(candidate)) {
+      return { ok: true, command: candidate, prefixArgs: [] };
+    }
+  }
+  return {
+    ok: false,
+    reason: 'Optional external downloader "gallery-dl" is not installed on this runtime.',
+  };
+}
+
+function classifyGalleryDlError(err: unknown): {
+  errorCode: CarouselResolutionResult['errorCode'];
+  message: string;
+} {
+  const e = err as { stderr?: unknown; stdout?: unknown; message?: unknown } | null;
+  const raw = [e?.stderr, e?.stdout, e?.message]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .join('\n');
+  const safe = sanitizeErrorMessage(raw || err);
+  const low = raw.toLowerCase();
+
+  if (/429|too many requests|rate.?limit/.test(low)) {
+    return {
+      errorCode: 'RATE_LIMITED',
+      message: 'gallery-dl hit upstream rate limit (HTTP 429). Wait before retrying.',
+    };
+  }
+  if (/authorizationerror|login|sign in|cookies? (?:are )?required|http redirect to login|401/.test(low)) {
+    return {
+      errorCode: 'LOGIN_REQUIRED',
+      message: 'TikTok requires login/authentication for this photo post. WA AGENT does not bypass login.',
+    };
+  }
+  if (/captcha|verify to continue|bot check|challenge/.test(low)) {
+    return {
+      errorCode: 'BOT_VERIFICATION',
+      message: 'TikTok requested bot/CAPTCHA verification. WA AGENT does not bypass platform protections.',
+    };
+  }
+  if (/private|statuscode=10204|statuscode=10216|statuscode=10221|statuscode=10222/.test(low)) {
+    return {
+      errorCode: 'PRIVATE_VIDEO',
+      message: 'TikTok photo post is private or restricted.',
+    };
+  }
+  if (/timed? ?out|econnreset|enotfound|network|connection error/.test(low)) {
+    return {
+      errorCode: 'NETWORK_ERROR',
+      message: `gallery-dl network/timeout error: ${safe.slice(0, 180)}`,
+    };
+  }
+  return {
+    errorCode: 'UNAVAILABLE',
+    message: `gallery-dl could not extract public TikTok photos: ${safe.slice(0, 200)}`,
+  };
+}
+
+function listFilesSortedRecursive(dir: string, maxDepth = 2, depth = 0): string[] {
+  if (depth > maxDepth || !fs.existsSync(dir)) return [];
+  const results: string[] = [];
+  const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...listFilesSortedRecursive(full, maxDepth, depth + 1));
+    } else if (entry.isFile()) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+/**
+ * Optional external `gallery-dl` fallback adapter for TikTok `/photo/` slideshows.
+ * Strictly anonymous (no cookies, no login, no proxy evasion), disables companion audio,
+ * sorts files in deterministic slide order, validates magic bytes on every file,
+ * and NEVER treats exit code 0 alone as success when 0 valid images were produced.
+ */
+export async function resolveTikTokPhotosViaGalleryDl(
+  rawUrl: string,
+  targetDir: string,
+  opts?: {
+    timeoutMs?: number;
+    invocation?: GalleryDlInvocationResult;
+    runCommand?: (command: string, args: string[], runOpts: { timeoutMs: number; retries: number; maxBuffer: number }) => Promise<{ stdout: string; stderr: string }>;
+  }
+): Promise<GalleryDlPhotoResolutionResult> {
+  const inv = opts?.invocation ?? resolveGalleryDlInvocation();
+  if (!inv.ok || !inv.command) {
+    return {
+      ok: false,
+      available: false,
+      items: [],
+      rejectedFiles: [],
+      errorCode: 'UNAVAILABLE',
+      errorMessage: inv.reason ?? 'Optional external downloader "gallery-dl" is not installed on this runtime.',
+    };
+  }
+
+  const args = [
+    ...(inv.prefixArgs ?? []),
+    '--no-mtime',
+    '--option',
+    'extractor.tiktok.audio=false',
+    '--option',
+    'extractor.tiktok.photos=true',
+    '--directory',
+    targetDir,
+    '--filename',
+    '{num:>04}_{id}.{extension}',
+    '--retries',
+    '1',
+    '--http-timeout',
+    '15',
+    '--',
+    rawUrl,
+  ];
+
+  const execFn = opts?.runCommand ?? ((cmd, a, o) => runMediaCommand(cmd, a, o));
+  try {
+    await execFn(inv.command, args, {
+      timeoutMs: opts?.timeoutMs ?? 60_000,
+      retries: 0,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+  } catch (err) {
+    const classified = classifyGalleryDlError(err);
+    return {
+      ok: false,
+      available: true,
+      items: [],
+      rejectedFiles: [],
+      errorCode: classified.errorCode,
+      errorMessage: classified.message,
+    };
+  }
+
+  const allFiles = listFilesSortedRecursive(targetDir);
+  const items: LocalPhotoFileItem[] = [];
+  const rejectedFiles: string[] = [];
+
+  for (const filePath of allFiles) {
+    const base = path.basename(filePath).toLowerCase();
+    // Ignore companion audio, metadata, and temp files explicitly
+    if (/\.(mp3|m4a|ogg|opus|wav|json|txt|part|tmp|ytdl)$/.test(base)) {
+      continue;
+    }
+    const check = verifyMediaFile(filePath, 12);
+    if (!check.ok) {
+      rejectedFiles.push(path.basename(filePath));
+      continue;
+    }
+    const sig = detectMediaFileSignature(filePath);
+    if (!sig.valid || (sig.kind !== 'IMAGE' && sig.kind !== 'GIF')) {
+      rejectedFiles.push(path.basename(filePath));
+      continue;
+    }
+    items.push({
+      index: items.length + 1,
+      filePath,
+      mimeType: sig.mimeType,
+      ext: sig.ext,
+      sizeBytes: check.sizeBytes,
+    });
+  }
+
+  if (items.length === 0) {
+    return {
+      ok: false,
+      available: true,
+      items: [],
+      rejectedFiles,
+      errorCode: 'UNAVAILABLE',
+      errorMessage:
+        rejectedFiles.length > 0
+          ? `gallery-dl exited without any valid image files (${rejectedFiles.length} invalid/corrupt file(s) rejected).`
+          : 'gallery-dl completed without producing any photo files.',
+    };
+  }
+
+  return {
+    ok: true,
+    available: true,
+    items,
+    rejectedFiles,
+  };
+}
+
+/**
+ * Sequentially validates and delivers local photo files (e.g. from optional gallery-dl fallback)
+ * with strict per-item WhatsApp acknowledgement verification and fault isolation.
+ */
+export async function deliverLocalPhotoItems(
+  items: LocalPhotoFileItem[],
+  opts: {
+    sendMedia: (payload: {
+      kind: 'image';
+      buffer: Buffer;
+      mimeType: string;
+      fileName: string;
+    }) => Promise<{ messageId: string | null; confirmed: boolean; error?: string | null }>;
+    delayMs?: number;
+  }
+): Promise<CarouselDeliverySummary> {
+  const delayMs = opts.delayMs ?? 350;
+  let sent = 0;
+  let acknowledged = 0;
+  let failed = 0;
+  const itemResults: CarouselDeliveryItemResult[] = [];
+  const errors: string[] = [];
+
+  for (let pos = 0; pos < items.length; pos += 1) {
+    const item = items[pos];
+    if (pos > 0 && delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+    try {
+      const check = verifyMediaFile(item.filePath, 12);
+      if (!check.ok) {
+        throw new Error(check.error ?? 'Photo file is missing or empty.');
+      }
+      const sig = detectMediaFileSignature(item.filePath);
+      if (!sig.valid || (sig.kind !== 'IMAGE' && sig.kind !== 'GIF')) {
+        throw new Error(`Invalid photo signature (${sig.mimeType}).`);
+      }
+      const buffer = fs.readFileSync(item.filePath);
+      const sendRes = await opts.sendMedia({
+        kind: 'image',
+        buffer,
+        mimeType: sig.mimeType,
+        fileName: `slide-${item.index}.${sig.ext}`,
+      });
+      if (!sendRes || sendRes.confirmed !== true || !sendRes.messageId) {
+        throw new Error(sendRes?.error || 'WhatsApp did not acknowledge image delivery.');
+      }
+      sent += 1;
+      acknowledged += 1;
+      itemResults.push({
+        index: item.index,
+        kind: 'IMAGE',
+        ok: true,
+        messageId: sendRes.messageId,
+        error: null,
+      });
+    } catch (itemErr) {
+      const msg = sanitizeErrorMessage(itemErr);
+      failed += 1;
+      errors.push(`Slide ${item.index}: ${msg}`);
+      itemResults.push({
+        index: item.index,
+        kind: 'IMAGE',
+        ok: false,
+        messageId: null,
+        error: msg,
+      });
+    }
+  }
+
+  return {
+    total: items.length,
+    sent,
+    acknowledged,
+    failed,
+    itemResults,
+    errors,
+  };
+}
+
 

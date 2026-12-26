@@ -18,6 +18,7 @@ import {
   type ContactRecord,
   type ConversationCounts,
   type ConversationSummary,
+  type ForwardingFeatureKey,
   type GroupListItem,
   type GroupPolicyRecord,
   type MediaFilterRuleRecord,
@@ -779,6 +780,32 @@ export class VortexDatabase {
             ON mcp_execution_logs(account_id, created_at DESC);
         `);
         recordStmt.run(9, Date.now());
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+
+    if (!applied.has(10)) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const ensureColumn = (table: string, col: string, ddl: string) => {
+          const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+          if (!cols.some((c) => c.name === col)) {
+            this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+          }
+        };
+        ensureColumn('conversations', 'member_count', 'member_count INTEGER');
+        ensureColumn('auto_forward_logs', 'feature', "feature TEXT");
+        ensureColumn('auto_forward_logs', 'source_type', "source_type TEXT");
+        ensureColumn('auto_forward_logs', 'destination_label', "destination_label TEXT");
+        ensureColumn('auto_forward_logs', 'wa_message_id', "wa_message_id TEXT");
+        this.db.exec(
+          `CREATE INDEX IF NOT EXISTS idx_auto_forward_logs_filter
+           ON auto_forward_logs(account_id, feature, status, created_at DESC)`
+        );
+        recordStmt.run(10, Date.now());
         this.db.exec('COMMIT');
       } catch (err) {
         this.db.exec('ROLLBACK');
@@ -2839,6 +2866,7 @@ export class VortexDatabase {
           c.chat_id,
           c.display_name,
           c.last_message_at,
+          c.member_count,
           (SELECT COUNT(*) FROM messages m WHERE m.account_id = c.account_id AND m.chat_id = c.chat_id) AS msg_cnt,
           av.local_file AS avatar_local_file,
           av.url AS avatar_url,
@@ -2865,11 +2893,35 @@ export class VortexDatabase {
           displayName: String(r.display_name).includes('@g.us') ? 'Grup WhatsApp' : String(r.display_name),
           messageCount: Number(r.msg_cnt ?? 0),
           lastMessageAt: Number(r.last_message_at ?? 0),
+          participantCount: typeof r.member_count === 'number' ? r.member_count : r.member_count != null ? Number(r.member_count) : null,
           avatarUrl,
           avatarStatus: (r.avatar_status ? String(r.avatar_status) : 'unknown') as AvatarStatus,
         };
       }),
     };
+  }
+
+  upsertGroupDirectoryEntry(
+    accountId: string,
+    groupJid: string,
+    displayName: string,
+    participantCount: number | null
+  ): void {
+    const cleanJid = groupJid.trim();
+    if (!cleanJid.endsWith('@g.us')) return;
+    const cleanName = displayName.trim();
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO conversations (account_id, chat_id, chat_type, display_name, last_message_text, last_message_kind, last_message_from_me, last_message_at, updated_at, member_count)
+         VALUES (?, ?, 'GROUP', ?, '', 'TEXT', 0, 0, ?, ?)
+         ON CONFLICT(account_id, chat_id) DO UPDATE SET
+           chat_type = 'GROUP',
+           display_name = CASE WHEN excluded.display_name != '' AND excluded.display_name NOT LIKE '%@g.us' THEN excluded.display_name ELSE conversations.display_name END,
+           member_count = COALESCE(excluded.member_count, conversations.member_count),
+           updated_at = excluded.updated_at`
+      )
+      .run(accountId, cleanJid, cleanName || cleanJid, now, participantCount);
   }
 
   listMediaLibrary(
@@ -3294,7 +3346,11 @@ export class VortexDatabase {
 
   hasAutoForwardSent(accountId: string, sourceMessageId: string, destinationJid: string): boolean {
     const row = this.db
-      .prepare('SELECT id FROM auto_forward_logs WHERE account_id = ? AND source_message_id = ? AND destination_jid = ?')
+      .prepare(
+        `SELECT id FROM auto_forward_logs
+         WHERE account_id = ? AND source_message_id = ? AND destination_jid = ?
+           AND status IN ('SUCCESS', 'SENT', 'SKIPPED_DUPLICATE')`
+      )
       .get(accountId, sourceMessageId, destinationJid);
     return Boolean(row);
   }
@@ -3302,8 +3358,16 @@ export class VortexDatabase {
   addAutoForwardLog(input: Omit<AutoForwardLogRecord, 'createdAt'>): void {
     this.db
       .prepare(
-        `INSERT OR IGNORE INTO auto_forward_logs (id, account_id, source_chat_id, source_message_id, sender_jid, destination_jid, kind, status, error, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO auto_forward_logs (id, account_id, source_chat_id, source_message_id, sender_jid, destination_jid, kind, status, error, feature, source_type, destination_label, wa_message_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(account_id, source_message_id, destination_jid) DO UPDATE SET
+           status = CASE WHEN auto_forward_logs.status IN ('SUCCESS', 'SENT', 'SKIPPED_DUPLICATE') THEN auto_forward_logs.status ELSE excluded.status END,
+           error = CASE WHEN auto_forward_logs.status IN ('SUCCESS', 'SENT', 'SKIPPED_DUPLICATE') THEN auto_forward_logs.error ELSE excluded.error END,
+           feature = COALESCE(excluded.feature, auto_forward_logs.feature),
+           source_type = COALESCE(excluded.source_type, auto_forward_logs.source_type),
+           destination_label = COALESCE(excluded.destination_label, auto_forward_logs.destination_label),
+           wa_message_id = COALESCE(excluded.wa_message_id, auto_forward_logs.wa_message_id),
+           created_at = CASE WHEN auto_forward_logs.status IN ('SUCCESS', 'SENT', 'SKIPPED_DUPLICATE') THEN auto_forward_logs.created_at ELSE excluded.created_at END`
       )
       .run(
         input.id,
@@ -3315,27 +3379,127 @@ export class VortexDatabase {
         input.kind,
         input.status,
         input.error,
+        input.feature ?? null,
+        input.sourceType ?? null,
+        input.destinationLabel ?? null,
+        input.waMessageId ?? null,
         Date.now()
       );
   }
 
-  listAutoForwardLogs(accountId: string, limit = 100): AutoForwardLogRecord[] {
+  resolveContactDisplayForAlert(
+    accountId: string,
+    jid: string | null | undefined
+  ): { phone: string | null; name: string | null } {
+    const clean = (jid ?? '').trim();
+    if (!clean) return { phone: null, name: null };
+    const bare = clean.replace(/:\d+(@)/, '$1');
+    const digits = canonicalizePhoneDigits(bare.endsWith('@s.whatsapp.net') ? bare : '');
+    const row = this.db
+      .prepare(
+        `SELECT phone_number, name, notify, verified_name, is_saved FROM contacts
+         WHERE account_id = ? AND (
+           LOWER(jid) = LOWER(?)
+           OR LOWER(COALESCE(lid, '')) = LOWER(?)
+           OR (? != '' AND phone_number = ?)
+         )
+         ORDER BY is_saved DESC, updated_at DESC
+         LIMIT 1`
+      )
+      .get(accountId, bare, bare, digits, digits) as Record<string, unknown> | undefined;
+    if (!row) {
+      return { phone: digits || null, name: null };
+    }
+    const phone = canonicalizePhoneDigits(String(row.phone_number ?? '')) || digits || null;
+    const savedName = Number(row.is_saved) === 1 && row.name ? String(row.name).trim() : '';
+    const profileName = String(row.notify ?? row.verified_name ?? row.name ?? '').trim();
+    return {
+      phone,
+      name: savedName || profileName || null,
+    };
+  }
+
+  getConversationDisplayName(accountId: string, chatId: string | null | undefined): string | null {
+    const clean = (chatId ?? '').trim();
+    if (!clean) return null;
+    const row = this.db
+      .prepare('SELECT display_name FROM conversations WHERE account_id = ? AND chat_id = ? LIMIT 1')
+      .get(accountId, clean) as { display_name?: string | null } | undefined;
+    const name = (row?.display_name ?? '').trim();
+    return name || null;
+  }
+
+  listAutoForwardLogs(
+    accountId: string,
+    limit = 100,
+    opts?: { feature?: ForwardingFeatureKey | 'all'; status?: 'ALL' | 'SUCCESS' | 'PROCESSING' | 'FAILED' | 'BLOCKED_CONFIG' }
+  ): AutoForwardLogRecord[] {
     const safeLimit = Math.max(1, Math.min(300, limit));
+    const where: string[] = ['account_id = ?'];
+    const params: Array<string | number> = [accountId];
+
+    if (opts?.feature && opts.feature !== 'all') {
+      if (opts.feature === 'auto_forward') {
+        where.push("(feature = 'auto_forward' OR (feature IS NULL AND source_message_id NOT LIKE 'antidelete:%' AND source_message_id NOT LIKE 'antiedit:%' AND source_message_id NOT LIKE 'status:%' AND source_message_id NOT LIKE 'viewonce:%'))");
+      } else if (opts.feature === 'anti_delete') {
+        where.push("(feature = 'anti_delete' OR (feature IS NULL AND source_message_id LIKE 'antidelete:%'))");
+      } else if (opts.feature === 'anti_edit') {
+        where.push("(feature = 'anti_edit' OR (feature IS NULL AND source_message_id LIKE 'antiedit:%'))");
+      } else if (opts.feature === 'status_download') {
+        where.push("(feature = 'status_download' OR (feature IS NULL AND source_message_id LIKE 'status:%'))");
+      } else if (opts.feature === 'view_once') {
+        where.push("(feature = 'view_once' OR (feature IS NULL AND source_message_id LIKE 'viewonce:%'))");
+      }
+    }
+
+    if (opts?.status && opts.status !== 'ALL') {
+      if (opts.status === 'SUCCESS') {
+        where.push("status IN ('SUCCESS', 'SENT', 'SKIPPED_DUPLICATE')");
+      } else {
+        where.push('status = ?');
+        params.push(opts.status);
+      }
+    }
+
     const rows = this.db
-      .prepare('SELECT * FROM auto_forward_logs WHERE account_id = ? ORDER BY created_at DESC LIMIT ?')
-      .all(accountId, safeLimit) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      id: String(r.id),
-      accountId: String(r.account_id),
-      sourceChatId: String(r.source_chat_id),
-      sourceMessageId: String(r.source_message_id),
-      senderJid: String(r.sender_jid),
-      destinationJid: String(r.destination_jid),
-      kind: String(r.kind) as MessageKind,
-      status: String(r.status) as AutoForwardLogRecord['status'],
-      error: r.error ? String(r.error) : null,
-      createdAt: Number(r.created_at),
-    }));
+      .prepare(`SELECT * FROM auto_forward_logs WHERE ${where.join(' AND ')} ORDER BY created_at DESC LIMIT ?`)
+      .all(...params, safeLimit) as Array<Record<string, unknown>>;
+
+    return rows.map((r) => {
+      const srcMsgId = String(r.source_message_id);
+      const inferredFeature: ForwardingFeatureKey =
+        (r.feature as ForwardingFeatureKey | null) ||
+        (srcMsgId.startsWith('antidelete:')
+          ? 'anti_delete'
+          : srcMsgId.startsWith('antiedit:')
+            ? 'anti_edit'
+            : srcMsgId.startsWith('status:')
+              ? 'status_download'
+              : srcMsgId.startsWith('viewonce:')
+                ? 'view_once'
+                : 'auto_forward');
+      const srcChat = String(r.source_chat_id);
+      const inferredSourceType: 'private' | 'group' | 'status' =
+        (r.source_type as 'private' | 'group' | 'status' | null) ||
+        (srcChat === 'status@broadcast' ? 'status' : srcChat.endsWith('@g.us') ? 'group' : 'private');
+      const rawStatus = String(r.status);
+      return {
+        id: String(r.id),
+        accountId: String(r.account_id),
+        sourceChatId: srcChat,
+        sourceMessageId: srcMsgId,
+        senderJid: String(r.sender_jid),
+        destinationJid: String(r.destination_jid),
+        kind: String(r.kind) as MessageKind,
+        status: rawStatus as AutoForwardLogRecord['status'],
+        error: r.error ? String(r.error) : null,
+        feature: inferredFeature,
+        sourceType: inferredSourceType,
+        destinationLabel: r.destination_label ? String(r.destination_label) : null,
+        waMessageId: r.wa_message_id ? String(r.wa_message_id) : null,
+        createdAt: Number(r.created_at),
+      };
+    });
   }
 
   // --- Media Filter Rules ---

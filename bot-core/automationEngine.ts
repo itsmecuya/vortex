@@ -1,4 +1,12 @@
-import type { AccountConfig, AutoForwardTarget, AutomationRule, ViewOnceDestinationMode } from './types.ts';
+import type {
+  AccountConfig,
+  AutoForwardTarget,
+  AutomationRule,
+  FeatureForwardingRule,
+  ForwardingFeatureKey,
+  ForwardingTarget,
+  ViewOnceDestinationMode,
+} from './types.ts';
 import { canonicalizePhoneDigits, normalizeDigits } from './commandParser.ts';
 
 const PLACEHOLDER_OWNER_DIGITS = new Set([
@@ -146,6 +154,18 @@ export interface NotificationReadinessSummary {
     destinationJid: string | null;
     reason: string | null;
   };
+  autoDownloadStatus?: {
+    enabled: boolean;
+    status: 'READY' | 'DISABLED' | 'BLOCKED_CONFIG';
+    destinationJid: string | null;
+    reason: string | null;
+  };
+  autoForward?: {
+    enabled: boolean;
+    status: 'READY' | 'DISABLED' | 'BLOCKED_CONFIG';
+    destinationJid: string | null;
+    reason: string | null;
+  };
 }
 
 /**
@@ -234,7 +254,7 @@ export function resolveOwnerDestination(
       mode,
       status: 'BLOCKED_CONFIG',
       reasonCode: 'MISSING_OWNER_NUMBER',
-      error: 'BLOCKED_CONFIG: OWNER_DM belum dikonfigurasi dengan nomor Owner valid (placeholder diblokir). Isi nomor Owner di Pengaturan atau pilih SELF_CHAT / CUSTOM_JID.',
+      error: 'BLOCKED_CONFIG (OWNER_DESTINATION_NOT_CONFIGURED): OWNER_DM belum dikonfigurasi dengan nomor Owner valid. Buka Pengaturan -> Tujuan Penerima Owner untuk mengisi nomor Owner atau pilih SELF_CHAT / CUSTOM_JID.',
       normalizedPhone: null,
       warnings,
     };
@@ -247,7 +267,7 @@ export function resolveOwnerDestination(
       mode,
       status: 'BLOCKED_CONFIG',
       reasonCode: isTooShortOrInvalid ? 'INVALID_OWNER_NUMBER' : 'PLACEHOLDER_OWNER_NUMBER',
-      error: 'BLOCKED_CONFIG: OWNER_DM belum dikonfigurasi dengan nomor Owner valid (placeholder diblokir). Isi nomor Owner di Pengaturan atau pilih SELF_CHAT / CUSTOM_JID.',
+      error: 'BLOCKED_CONFIG (OWNER_DESTINATION_NOT_CONFIGURED): OWNER_DM belum dikonfigurasi dengan nomor Owner valid (placeholder diblokir). Buka Pengaturan -> Tujuan Penerima Owner untuk mengisi nomor Owner atau pilih SELF_CHAT / CUSTOM_JID.',
       normalizedPhone: null,
       warnings,
     };
@@ -258,7 +278,7 @@ export function resolveOwnerDestination(
       mode,
       status: 'BLOCKED_CONFIG',
       reasonCode: 'INVALID_OWNER_NUMBER',
-      error: 'BLOCKED_CONFIG: Format nomor Owner tidak valid (harus 7–16 digit internasional, bukan angka berulang).',
+      error: 'BLOCKED_CONFIG (OWNER_DESTINATION_NOT_CONFIGURED): Format nomor Owner tidak valid (harus 7–16 digit internasional, bukan angka berulang).',
       normalizedPhone: null,
       warnings,
     };
@@ -293,7 +313,7 @@ export function evaluateNotificationReadiness(
     | 'antiEditEnabled'
     | 'startupMessage'
     | 'autoSaveViewOnce'
-  >,
+  > & Partial<Pick<AccountConfig, 'autoDownloadStatus' | 'autoForwardEnabled' | 'autoForwardTargets' | 'autoForwardDestinationJid'>>,
   connectedJid: string | null
 ): NotificationReadinessSummary {
   const ownerDestination = resolveOwnerDestination(config, connectedJid);
@@ -338,6 +358,33 @@ export function evaluateNotificationReadiness(
       ? { enabled: true, status: 'READY' as const, destinationJid: voDest.jid, reason: null }
       : { enabled: true, status: 'BLOCKED_CONFIG' as const, destinationJid: null, reason: voDest.error };
 
+  const statusEnabled = config.autoDownloadStatus !== false;
+  const autoDownloadStatus = !statusEnabled
+    ? { enabled: false, status: 'DISABLED' as const, destinationJid: null, reason: null }
+    : ownerDestination.status === 'READY'
+      ? { enabled: true, status: 'READY' as const, destinationJid: ownerDestination.jid, reason: null }
+      : { enabled: true, status: 'BLOCKED_CONFIG' as const, destinationJid: null, reason: ownerDestination.error };
+
+  const explicitAfTargets =
+    (Array.isArray(config.autoForwardTargets) && config.autoForwardTargets.some((t) => t.type !== 'current_chat' && t.value.trim())) ||
+    Boolean((config.autoForwardDestinationJid ?? '').trim());
+  const afEnabled = Boolean(config.autoForwardEnabled);
+  const autoForward = !afEnabled
+    ? { enabled: false, status: 'DISABLED' as const, destinationJid: null, reason: null }
+    : explicitAfTargets
+      ? {
+          enabled: true,
+          status: 'READY' as const,
+          destinationJid:
+            config.autoForwardTargets?.find((t) => t.type !== 'current_chat' && t.value.trim())?.value ||
+            config.autoForwardDestinationJid ||
+            null,
+          reason: null,
+        }
+      : ownerDestination.status === 'READY'
+        ? { enabled: true, status: 'READY' as const, destinationJid: ownerDestination.jid, reason: null }
+        : { enabled: true, status: 'BLOCKED_CONFIG' as const, destinationJid: null, reason: ownerDestination.error };
+
   return {
     ownerDestination,
     modes,
@@ -345,6 +392,8 @@ export function evaluateNotificationReadiness(
     antiEdit,
     startupNotification,
     viewOnce,
+    autoDownloadStatus,
+    autoForward,
   };
 }
 
@@ -765,6 +814,7 @@ export function shouldAutoForwardMessage(params: {
 export function resolveAutoForwardDestinations(params: {
   targets?: AutoForwardTarget[];
   legacyDestinationJid?: string | null;
+  ownerDestinationJid?: string | null;
   sourceChatId: string;
 }): string[] {
   const sourceNorm = normalizeAccessIdentity(params.sourceChatId);
@@ -789,10 +839,243 @@ export function resolveAutoForwardDestinations(params: {
       }
       pushCandidate(t.value);
     }
-  } else if (params.legacyDestinationJid) {
+  } else if (params.legacyDestinationJid && params.legacyDestinationJid.trim()) {
     pushCandidate(params.legacyDestinationJid);
+  } else if (params.ownerDestinationJid && params.ownerDestinationJid.trim()) {
+    pushCandidate(params.ownerDestinationJid);
   }
 
   return resolved;
 }
+
+export interface ResolvedForwardingDestination {
+  jid: string;
+  label: string;
+  type: ForwardingTarget['type'];
+  phone?: string;
+}
+
+export interface FeatureDestinationResolution {
+  feature: ForwardingFeatureKey;
+  enabled: boolean;
+  mode: 'primary' | 'custom';
+  status: 'READY' | 'DISABLED' | 'BLOCKED_CONFIG';
+  destinations: ResolvedForwardingDestination[];
+  blockedReason: string | null;
+}
+
+/**
+ * Returns the effective per-feature forwarding rule combining explicit `forwardingRouting`
+ * overrides with legacy top-level feature flags (backward-compatible & additive).
+ */
+export function getEffectiveFeatureForwardingRule(
+  config: AccountConfig,
+  feature: ForwardingFeatureKey
+): FeatureForwardingRule {
+  const override = config.forwardingRouting?.[feature];
+  const flagEnabled = (() => {
+    switch (feature) {
+      case 'anti_delete':
+        return config.antiDeleteMode !== 'off';
+      case 'anti_edit':
+        return Boolean(config.antiEditEnabled);
+      case 'status_download':
+        return config.autoDownloadStatus !== false;
+      case 'auto_forward':
+        return Boolean(config.autoForwardEnabled);
+      case 'view_once':
+        return Boolean(config.autoSaveViewOnce);
+    }
+  })();
+
+  if (override) {
+    return {
+      enabled: Boolean(override.enabled && flagEnabled),
+      mode: override.mode === 'custom' ? 'custom' : 'primary',
+      targets: Array.isArray(override.targets) ? override.targets : [],
+    };
+  }
+
+  // Backward-compatibility for legacy accounts with explicit autoForwardTargets / viewOnceCustomJid
+  if (feature === 'auto_forward') {
+    const legacyTargets: ForwardingTarget[] = [];
+    if (Array.isArray(config.autoForwardTargets) && config.autoForwardTargets.length > 0) {
+      for (const t of config.autoForwardTargets) {
+        if (t.type === 'current_chat') continue;
+        legacyTargets.push({
+          type: t.type === 'group' ? 'group' : t.type === 'contact' ? 'contact' : 'phone',
+          value: t.value,
+          label: t.label,
+          phone: t.phone,
+        });
+      }
+    } else if (config.autoForwardDestinationJid && config.autoForwardDestinationJid.trim()) {
+      const bare = normalizeBareJid(config.autoForwardDestinationJid);
+      if (bare) {
+        legacyTargets.push({
+          type: bare.endsWith('@g.us') ? 'group' : 'phone',
+          value: bare,
+          label: bare.split('@')[0],
+        });
+      }
+    }
+    if (legacyTargets.length > 0) {
+      return { enabled: flagEnabled, mode: 'custom', targets: legacyTargets };
+    }
+  }
+
+  return {
+    enabled: flagEnabled,
+    mode: 'primary',
+    targets: [],
+  };
+}
+
+/**
+ * Resolves deduplicated, validated WhatsApp destinations for one of the 5 forwarding features.
+ * Strict privacy invariants:
+ * - Rejects placeholder phone numbers and invalid JIDs.
+ * - Never falls back silently to a wrong chat or bot JID when OWNER_DM / CUSTOM is invalid.
+ * - Enforces anti-loop exclusion when sourceChatId is provided.
+ */
+export function resolveFeatureDestinations(
+  config: AccountConfig,
+  feature: ForwardingFeatureKey,
+  connectedJid: string | null,
+  options?: { sourceChatId?: string | null; connectedName?: string | null }
+): FeatureDestinationResolution {
+  const rule = getEffectiveFeatureForwardingRule(config, feature);
+  if (!rule.enabled) {
+    return {
+      feature,
+      enabled: false,
+      mode: rule.mode,
+      status: 'DISABLED',
+      destinations: [],
+      blockedReason: null,
+    };
+  }
+
+  const sourceNorm = options?.sourceChatId ? normalizeAccessIdentity(options.sourceChatId) : '';
+  const seen = new Set<string>();
+  const destinations: ResolvedForwardingDestination[] = [];
+  const pushTarget = (t: ResolvedForwardingDestination) => {
+    const norm = normalizeAccessIdentity(t.jid);
+    if (!norm || seen.has(norm)) return;
+    if (sourceNorm && norm === sourceNorm) return;
+    seen.add(norm);
+    destinations.push(t);
+  };
+
+  if (rule.mode === 'custom') {
+    for (const target of rule.targets) {
+      if (target.type === 'self') {
+        const selfJid = normalizeBareJid(connectedJid);
+        if (!selfJid || !selfJid.endsWith('@s.whatsapp.net')) continue;
+        const phone = selfJid.split('@')[0];
+        const label =
+          options?.connectedName?.trim()
+            ? `Chat Pribadi Sendiri · ${phone} · ${options.connectedName.trim()}`
+            : `Chat Pribadi Sendiri · ${phone}`;
+        pushTarget({ jid: selfJid, label, type: 'self', phone });
+        continue;
+      }
+
+      const bare = normalizeBareJid(target.value);
+      if (!bare) continue;
+      if (target.type === 'group') {
+        if (!bare.endsWith('@g.us')) continue;
+        pushTarget({
+          jid: bare,
+          label: target.label?.trim() ? `Grup · ${target.label.trim()}` : 'Grup WhatsApp',
+          type: 'group',
+        });
+        continue;
+      }
+
+      if (!bare.endsWith('@s.whatsapp.net')) continue;
+      const digits = canonicalizePhoneDigits(bare);
+      if (!digits || isPlaceholderOwnerNumber(digits) || digits.length < 7 || digits.length > 16 || /^(\d)\1+$/.test(digits)) {
+        continue;
+      }
+      pushTarget({
+        jid: bare,
+        label: target.label?.trim() || digits,
+        type: target.type,
+        phone: digits,
+      });
+    }
+
+    if (destinations.length === 0) {
+      return {
+        feature,
+        enabled: true,
+        mode: 'custom',
+        status: 'BLOCKED_CONFIG',
+        destinations: [],
+        blockedReason:
+          'BLOCKED_CONFIG (OWNER_DESTINATION_NOT_CONFIGURED): Tujuan khusus untuk fitur ini belum dipilih atau belum valid (nomor placeholder/offline diblokir).',
+      };
+    }
+    return {
+      feature,
+      enabled: true,
+      mode: 'custom',
+      status: 'READY',
+      destinations,
+      blockedReason: null,
+    };
+  }
+
+  // Primary destination mode
+  const primary = resolveOwnerDestination(config, connectedJid);
+  if (primary.status !== 'READY' || !primary.jid) {
+    return {
+      feature,
+      enabled: true,
+      mode: 'primary',
+      status: 'BLOCKED_CONFIG',
+      destinations: [],
+      blockedReason: primary.error,
+    };
+  }
+
+  const label =
+    primary.mode === 'SELF_CHAT'
+      ? options?.connectedName?.trim()
+        ? `Chat Pribadi Sendiri · ${primary.normalizedPhone ?? ''} · ${options.connectedName.trim()}`
+        : `Chat Pribadi Sendiri · ${primary.normalizedPhone ?? primary.jid.split('@')[0]}`
+      : primary.jid.endsWith('@g.us')
+        ? 'Grup Utama'
+        : primary.normalizedPhone ?? primary.jid.split('@')[0];
+
+  pushTarget({
+    jid: primary.jid,
+    label,
+    type: primary.mode === 'SELF_CHAT' ? 'self' : primary.jid.endsWith('@g.us') ? 'group' : 'phone',
+    phone: primary.normalizedPhone ?? undefined,
+  });
+
+  if (destinations.length === 0) {
+    // Source chat equalled primary destination (anti-loop skipped)
+    return {
+      feature,
+      enabled: true,
+      mode: 'primary',
+      status: 'READY',
+      destinations: [],
+      blockedReason: null,
+    };
+  }
+
+  return {
+    feature,
+    enabled: true,
+    mode: 'primary',
+    status: 'READY',
+    destinations,
+    blockedReason: null,
+  };
+}
+
 

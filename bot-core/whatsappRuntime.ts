@@ -23,6 +23,8 @@ import type {
   ConversationSummary,
   DesiredRuntimeState,
   DisconnectCategory,
+  ForwardingFeatureKey,
+  GroupListItem,
   HostServiceState,
   MediaSendResult,
   MessageKind,
@@ -60,11 +62,20 @@ import {
   isWithinBusinessHours,
   normalizeBareJid,
   resolveAutoForwardDestinations,
+  resolveFeatureDestinations,
   resolveOwnerDestination,
   resolveViewOnceDestination,
   shouldAutoForwardMessage,
 } from './automationEngine.ts';
 import { VERIFIED_CUYARA_CHANNELS } from './channelsConfig.ts';
+import {
+  buildCompactMediaCaption,
+  canFitAlertInMediaCaption,
+  formatAlertIdentity,
+  formatAlertMediaKindLabel,
+  splitWhatsAppAlertMessage,
+  type WaAgentAlertParams,
+} from './alertFormatter.ts';
 
 // Install Baileys protobuf encode/decode support for field-134 sound stickers once before any socket is created.
 installSoundStickerSupport(proto as never, { warn: () => undefined });
@@ -740,6 +751,385 @@ export class WhatsAppAccountRuntime {
       return { jid: null, mode: 'OWNER_DM' as const, status: 'BLOCKED_CONFIG' as const, error: 'Account not found.' };
     }
     return resolveViewOnceDestination(resolved.config, this.connectedJid);
+  }
+
+  /**
+   * Read-only live WhatsApp group directory for the active paired account.
+   * Falls back honestly to SQLite cached groups when disconnected or unavailable.
+   * Never fabricates group entries or IDs.
+   */
+  async fetchLiveGroupsDirectory(opts?: {
+    search?: string;
+    refresh?: boolean;
+  }): Promise<{
+    connected: boolean;
+    source: 'live' | 'cache';
+    groups: GroupListItem[];
+    total: number;
+    error: string | null;
+  }> {
+    const isConnected = Boolean(this.sock && this.state === 'CONNECTED');
+    let source: 'live' | 'cache' = 'cache';
+    let error: string | null = null;
+
+    if (isConnected && this.sock && typeof (this.sock as { groupFetchAllParticipating?: unknown }).groupFetchAllParticipating === 'function') {
+      try {
+        const participating = await (this.sock as {
+          groupFetchAllParticipating: () => Promise<Record<string, Partial<GroupMetadata> & { id?: string; subject?: string; participants?: unknown[]; size?: number }>>;
+        }).groupFetchAllParticipating();
+
+        if (participating && typeof participating === 'object') {
+          for (const [key, meta] of Object.entries(participating)) {
+            const jid = normalizeBareJid(meta?.id || key);
+            if (!jid || !jid.endsWith('@g.us')) continue;
+            const subject = typeof meta?.subject === 'string' ? meta.subject.trim() : '';
+            const count = Array.isArray(meta?.participants)
+              ? meta.participants.length
+              : typeof meta?.size === 'number' && Number.isFinite(meta.size) && meta.size >= 0
+                ? meta.size
+                : null;
+            this.db.upsertGroupDirectoryEntry(this.accountId, jid, subject, count);
+          }
+          source = 'live';
+        }
+      } catch (err) {
+        error = sanitizeErrorMessage(err);
+        source = 'cache';
+      }
+    } else if (!isConnected) {
+      error = 'Akun WhatsApp belum terhubung. Menampilkan cache grup yang sudah tersimpan.';
+    } else {
+      error = 'Daftar grup langsung tidak tersedia pada koneksi saat ini.';
+    }
+
+    const cached = this.db.listGroups(this.accountId, {
+      search: opts?.search,
+      limit: 250,
+      offset: 0,
+    });
+
+    return {
+      connected: isConnected,
+      source,
+      groups: cached.items,
+      total: cached.total,
+      error,
+    };
+  }
+
+  /**
+   * Strictly read-only international phone validation and optional WhatsApp existence check.
+   * NEVER sends any test message or triggers read receipts.
+   */
+  async verifyForwardingPhone(rawPhone: string): Promise<{
+    valid: boolean;
+    normalizedPhone: string | null;
+    jid: string | null;
+    displayName: string | null;
+    existsOnWhatsApp: boolean | null;
+    source: 'live' | 'contacts' | 'format_only';
+    error: string | null;
+  }> {
+    const trimmed = (rawPhone ?? '').trim();
+    if (!trimmed) {
+      return {
+        valid: false,
+        normalizedPhone: null,
+        jid: null,
+        displayName: null,
+        existsOnWhatsApp: null,
+        source: 'format_only',
+        error: 'Nomor WhatsApp wajib diisi.',
+      };
+    }
+
+    const digits = canonicalizePhoneDigits(trimmed);
+    if (!digits || digits.length < 7 || digits.length > 16 || /^(\d)\1+$/.test(digits)) {
+      return {
+        valid: false,
+        normalizedPhone: digits || null,
+        jid: null,
+        displayName: null,
+        existsOnWhatsApp: null,
+        source: 'format_only',
+        error: 'Format nomor internasional tidak valid (contoh: 6281234567890).',
+      };
+    }
+
+    if (isPlaceholderOwnerNumber(digits)) {
+      return {
+        valid: false,
+        normalizedPhone: digits,
+        jid: null,
+        displayName: null,
+        existsOnWhatsApp: null,
+        source: 'format_only',
+        error: 'Nomor placeholder tidak diizinkan sebagai tujuan penerusan.',
+      };
+    }
+
+    const jid = `${digits}@s.whatsapp.net`;
+    const local = this.db.resolveContactDisplayForAlert(this.accountId, jid);
+    let displayName = local.name || null;
+    let existsOnWhatsApp: boolean | null = null;
+    let source: 'live' | 'contacts' | 'format_only' = local.name ? 'contacts' : 'format_only';
+    let error: string | null = null;
+
+    if (this.sock && this.state === 'CONNECTED' && typeof (this.sock as { onWhatsApp?: unknown }).onWhatsApp === 'function') {
+      try {
+        const res = await (this.sock as {
+          onWhatsApp: (...jids: string[]) => Promise<Array<{ exists?: boolean; jid?: string }>>;
+        }).onWhatsApp(digits);
+        if (Array.isArray(res) && res.length > 0) {
+          existsOnWhatsApp = Boolean(res[0]?.exists);
+          source = 'live';
+          if (!existsOnWhatsApp) {
+            error = 'Nomor tidak terdaftar di WhatsApp.';
+          }
+        }
+      } catch (err) {
+        error = `Verifikasi WhatsApp dilewati: ${sanitizeErrorMessage(err)}`;
+      }
+    }
+
+    return {
+      valid: existsOnWhatsApp !== false,
+      normalizedPhone: digits,
+      jid: existsOnWhatsApp === false ? null : jid,
+      displayName,
+      existsOnWhatsApp,
+      source,
+      error,
+    };
+  }
+
+  private resolveDestinationDisplayLabel(account: AccountRecord, targetJid: string, fallbackLabel?: string | null): string {
+    if (fallbackLabel && fallbackLabel.trim()) return fallbackLabel.trim();
+    const bare = normalizeBareJid(targetJid);
+    const connectedBare = normalizeBareJid(this.connectedJid);
+    if (bare && connectedBare && bare === connectedBare) {
+      const phone = canonicalizePhoneDigits(bare);
+      const name = (this.sock?.user?.name ?? '').trim();
+      return name ? `Chat Pribadi Sendiri · ${phone} · ${name}` : `Chat Pribadi Sendiri · ${phone}`;
+    }
+    if (bare && bare.endsWith('@g.us')) {
+      const groupName = this.db.getConversationDisplayName(this.accountId, bare);
+      return groupName ? `Grup · ${groupName}` : 'Grup WhatsApp';
+    }
+    return this.resolveAlertRecipientLabel(account, targetJid);
+  }
+
+  private recordForwardingHistory(input: {
+    prefix: string;
+    feature: ForwardingFeatureKey;
+    sourceType: 'PRIVATE' | 'GROUP' | 'STATUS';
+    sourceChatId: string;
+    sourceMessageId: string;
+    senderJid: string;
+    destinationJid: string;
+    destinationLabel: string | null;
+    kind: MessageKind;
+    status: 'SUCCESS' | 'PROCESSING' | 'FAILED' | 'BLOCKED_CONFIG' | 'SKIPPED_DUPLICATE';
+    waMessageId?: string | null;
+    error?: string | null;
+  }): void {
+    this.db.addAutoForwardLog({
+      id: `${input.prefix}-${crypto.randomBytes(6).toString('hex')}`,
+      accountId: this.accountId,
+      sourceChatId: input.sourceChatId,
+      sourceMessageId: input.sourceMessageId,
+      senderJid: input.senderJid,
+      destinationJid: input.destinationJid,
+      kind: input.kind,
+      status: input.status,
+      error: input.error ?? null,
+      feature: input.feature,
+      sourceType: input.sourceType.toLowerCase() as 'private' | 'group' | 'status',
+      destinationLabel: input.destinationLabel,
+      waMessageId: input.waMessageId ?? null,
+    });
+  }
+
+  private resolveAlertRecipientLabel(account: AccountRecord, targetJid: string | null): string {
+    const connectedPhone = this.connectedJid
+      ? canonicalizePhoneDigits(this.connectedJid.split(':')[0].split('@')[0])
+      : account.phoneNumber
+        ? canonicalizePhoneDigits(account.phoneNumber)
+        : '';
+    const connectedName = (this.sock?.user?.name ?? '').trim();
+    const targetBare = normalizeBareJid(targetJid);
+    const connectedBare = normalizeBareJid(this.connectedJid);
+
+    if (!targetBare || (connectedBare && targetBare === connectedBare)) {
+      const dbSelf = connectedBare ? this.db.resolveContactDisplayForAlert(this.accountId, connectedBare) : null;
+      const cfgOwnerName =
+        account.config.ownerName && account.config.ownerName.trim() !== 'Owner'
+          ? account.config.ownerName.trim()
+          : '';
+      return formatAlertIdentity({
+        phone: connectedPhone || dbSelf?.phone || null,
+        jid: targetBare ?? connectedBare,
+        name: connectedName || dbSelf?.name || cfgOwnerName || null,
+      });
+    }
+
+    if (targetBare.endsWith('@g.us')) {
+      const groupName = this.db.getConversationDisplayName(this.accountId, targetBare);
+      return groupName || targetBare.split('@')[0];
+    }
+
+    const dbRecipient = this.db.resolveContactDisplayForAlert(this.accountId, targetBare);
+    const cfgOwnerName =
+      account.config.ownerName && account.config.ownerName.trim() !== 'Owner'
+        ? account.config.ownerName.trim()
+        : '';
+    return formatAlertIdentity({
+      phone: dbRecipient.phone || canonicalizePhoneDigits(targetBare),
+      jid: targetBare,
+      name: dbRecipient.name || cfgOwnerName || null,
+    });
+  }
+
+  private resolveAlertSenderLabel(senderJid: string, fallbackName?: string | null): string {
+    const info = this.db.resolveContactDisplayForAlert(this.accountId, senderJid);
+    const cleanedFallback = (fallbackName ?? '').trim();
+    return formatAlertIdentity({
+      phone: info.phone,
+      jid: senderJid,
+      name: info.name || cleanedFallback || null,
+    });
+  }
+
+  private resolveLocalMediaSendPayload(params: {
+    dir: 'media' | 'statuses';
+    localPath: string | null | undefined;
+    kind: MessageKind;
+    mimeType: string | null | undefined;
+    fileName?: string | null;
+  }): {
+    kind: 'image' | 'video' | 'audio' | 'sticker' | 'document';
+    buffer: Buffer;
+    mimeType: string;
+    fileName?: string;
+    ptt?: boolean;
+    gifPlayback?: boolean;
+  } | null {
+    if (!params.localPath) return null;
+    try {
+      const baseDir = params.dir === 'statuses' ? this.getStatusDir() : this.getMediaDir();
+      const absPath = resolveSafeSubpath(baseDir, params.localPath);
+      if (!fs.existsSync(absPath)) return null;
+      const buffer = fs.readFileSync(absPath);
+      if (!buffer || buffer.length === 0) return null;
+      const mimeType = (params.mimeType || '').trim() || 'application/octet-stream';
+      if (params.kind === 'IMAGE') {
+        return { kind: 'image', buffer, mimeType };
+      }
+      if (params.kind === 'GIF') {
+        return { kind: 'video', buffer, mimeType: mimeType.includes('video') ? mimeType : 'video/mp4', gifPlayback: true };
+      }
+      if (params.kind === 'VIDEO') {
+        return { kind: 'video', buffer, mimeType };
+      }
+      if (params.kind === 'VOICE_NOTE') {
+        return { kind: 'audio', buffer, mimeType, ptt: true };
+      }
+      if (params.kind === 'AUDIO') {
+        return { kind: 'audio', buffer, mimeType, ptt: false };
+      }
+      if (params.kind === 'STICKER') {
+        return { kind: 'sticker', buffer, mimeType: mimeType || 'image/webp' };
+      }
+      return {
+        kind: 'document',
+        buffer,
+        mimeType,
+        fileName: params.fileName || params.localPath,
+      };
+    } catch (err) {
+      this.logger.warn(
+        'WhatsAppRuntime',
+        `Failed reading local ${params.dir} file for alert forwarding: ${sanitizeErrorMessage(err)}`,
+        this.accountId
+      );
+      return null;
+    }
+  }
+
+  private async sendAlertWithOptionalMedia(
+    targetJid: string,
+    alertParams: WaAgentAlertParams,
+    mediaPayload: {
+      kind: 'image' | 'video' | 'audio' | 'sticker' | 'document';
+      buffer: Buffer;
+      mimeType: string;
+      fileName?: string;
+      ptt?: boolean;
+      gifPlayback?: boolean;
+    } | null
+  ): Promise<{ confirmed: boolean; messageId: string | null; error: string | null }> {
+    const parts = splitWhatsAppAlertMessage(alertParams);
+    let lastConfirmedId: string | null = null;
+
+    if (!mediaPayload) {
+      for (const part of parts) {
+        const res = await this.sendTextWithAck(targetJid, part, undefined, { isAutomated: true });
+        if (!res.ackConfirmed || !res.waMessageId) {
+          return {
+            confirmed: false,
+            messageId: null,
+            error: 'WhatsApp did not confirm alert delivery (missing message ID).',
+          };
+        }
+        lastConfirmedId = res.waMessageId;
+      }
+      return { confirmed: Boolean(lastConfirmedId), messageId: lastConfirmedId, error: null };
+    }
+
+    const supportsCaption =
+      mediaPayload.kind === 'image' ||
+      mediaPayload.kind === 'video' ||
+      mediaPayload.kind === 'document';
+    const fitsInCaption = supportsCaption && parts.length === 1 && canFitAlertInMediaCaption(parts[0]);
+
+    if (fitsInCaption) {
+      const mediaRes = await this.sendMedia(targetJid, {
+        ...mediaPayload,
+        caption: parts[0],
+      });
+      return {
+        confirmed: mediaRes.confirmed && Boolean(mediaRes.messageId),
+        messageId: mediaRes.messageId,
+        error: mediaRes.error ?? null,
+      };
+    }
+
+    const mediaRes = await this.sendMedia(targetJid, {
+      ...mediaPayload,
+      caption: supportsCaption ? buildCompactMediaCaption(alertParams) : undefined,
+    });
+    if (!mediaRes.confirmed || !mediaRes.messageId) {
+      return {
+        confirmed: false,
+        messageId: null,
+        error: mediaRes.error ?? 'WhatsApp did not confirm media delivery (missing message ID).',
+      };
+    }
+    lastConfirmedId = mediaRes.messageId;
+
+    for (const part of parts) {
+      const txtRes = await this.sendTextWithAck(targetJid, part, undefined, { isAutomated: true });
+      if (!txtRes.ackConfirmed || !txtRes.waMessageId) {
+        return {
+          confirmed: false,
+          messageId: null,
+          error: 'Media sent but follow-up alert text was not confirmed by WhatsApp.',
+        };
+      }
+      lastConfirmedId = txtRes.waMessageId;
+    }
+
+    return { confirmed: true, messageId: lastConfirmedId, error: null };
   }
 
   private isGenuineViewOnceMessage(
@@ -2144,20 +2534,39 @@ export class WhatsAppAccountRuntime {
 
         if (fromMe && !isCommand) continue;
 
-        // Opt-in Auto Forward Private Chat (explicitly disabled by default; supports single or multiple targets, whitelist/blacklist, media/text filter, dedup, anti-loop)
-        if (!fromMe && !isGroup && account.config.autoForwardEnabled && this.sock) {
+        // Auto Forward Private Chat (centralized Pusat Penerusan routing; default ON + SELF_CHAT for new accounts; skips View Once so it is handled solely by View Once routing; supports whitelist/blacklist, media/text filter, dedup, anti-loop, real media)
+        if (!fromMe && !isGroup && !isViewOnce && account.config.autoForwardEnabled && this.sock) {
           const lists = this.db.getEffectiveAccessLists(this.accountId, 'auto_forward');
-          const destinations = resolveAutoForwardDestinations({
-            targets: account.config.autoForwardTargets,
-            legacyDestinationJid: account.config.autoForwardDestinationJid,
+          const resolution = resolveFeatureDestinations(account.config, 'auto_forward', this.connectedJid, {
             sourceChatId: chatId,
+            connectedName: this.sock?.user?.name ?? null,
           });
-          for (const destCandidate of destinations) {
+          if (resolution.status === 'BLOCKED_CONFIG') {
+            this.recordForwardingHistory({
+              prefix: 'af',
+              feature: 'auto_forward',
+              sourceType: 'PRIVATE',
+              sourceChatId: chatId,
+              sourceMessageId: waMessageId,
+              senderJid,
+              destinationJid: 'BLOCKED_CONFIG',
+              destinationLabel: 'Belum dikonfigurasi',
+              kind: classified.kind,
+              status: 'BLOCKED_CONFIG',
+              error: resolution.blockedReason ?? 'OWNER_DESTINATION_NOT_CONFIGURED',
+            });
+            this.logger.warn(
+              'AutoForward',
+              `Auto Forward skipped (${resolution.blockedReason ?? 'OWNER_DESTINATION_NOT_CONFIGURED'}).`,
+              this.accountId
+            );
+          }
+          for (const destItem of resolution.destinations) {
             const fwdCheck = shouldAutoForwardMessage({
               enabled: account.config.autoForwardEnabled,
               fromMe,
               isGroup,
-              destinationJid: destCandidate,
+              destinationJid: destItem.jid,
               chatId,
               senderJid,
               kind: classified.kind,
@@ -2170,45 +2579,92 @@ export class WhatsAppAccountRuntime {
               blacklistEnabled: lists.blacklist.length > 0,
             });
             if (fwdCheck.forward && fwdCheck.destinationJid) {
+              const destLabel = this.resolveDestinationDisplayLabel(account, fwdCheck.destinationJid, destItem.label);
               if (this.db.hasAutoForwardSent(this.accountId, waMessageId, fwdCheck.destinationJid)) {
-                this.db.addAutoForwardLog({
-                  id: `af-${crypto.randomBytes(6).toString('hex')}`,
-                  accountId: this.accountId,
+                this.recordForwardingHistory({
+                  prefix: 'af',
+                  feature: 'auto_forward',
+                  sourceType: 'PRIVATE',
                   sourceChatId: chatId,
                   sourceMessageId: waMessageId,
                   senderJid,
                   destinationJid: fwdCheck.destinationJid,
+                  destinationLabel: destLabel,
                   kind: classified.kind,
                   status: 'SKIPPED_DUPLICATE',
-                  error: null,
                 });
               } else {
+                this.recordForwardingHistory({
+                  prefix: 'af',
+                  feature: 'auto_forward',
+                  sourceType: 'PRIVATE',
+                  sourceChatId: chatId,
+                  sourceMessageId: waMessageId,
+                  senderJid,
+                  destinationJid: fwdCheck.destinationJid,
+                  destinationLabel: destLabel,
+                  kind: classified.kind,
+                  status: 'PROCESSING',
+                });
                 try {
-                  const header = `↪ Auto-Forward (${senderName}):\n`;
-                  if (classified.text) {
-                    await this.sendText(fwdCheck.destinationJid, `${header}${classified.text}`, undefined, { isAutomated: true });
-                  } else {
-                    await this.sendText(fwdCheck.destinationJid, `${header}[${classified.kind}]${classified.caption ? ` ${classified.caption}` : ''}`, undefined, { isAutomated: true });
-                  }
-                  this.db.addAutoForwardLog({
-                    id: `af-${crypto.randomBytes(6).toString('hex')}`,
-                    accountId: this.accountId,
+                  const mediaPayload = savedMedia?.localPath
+                    ? this.resolveLocalMediaSendPayload({
+                        dir: 'media',
+                        localPath: savedMedia.localPath,
+                        kind: classified.kind,
+                        mimeType: savedMedia.mimeType,
+                        fileName: savedMedia.fileName,
+                      })
+                    : null;
+                  const replyContext = classified.quoted
+                    ? `${classified.quoted.senderName || classified.quoted.senderJid.split('@')[0]}: ${
+                        classified.quoted.text || `[${formatAlertMediaKindLabel(classified.quoted.kind)}]`
+                      }`
+                    : null;
+                  const alertParams: WaAgentAlertParams = {
+                    eventType: 'auto_forward',
+                    recipient: this.resolveAlertRecipientLabel(account, fwdCheck.destinationJid),
+                    sender: this.resolveAlertSenderLabel(senderJid, senderName),
+                    sourceLabel: 'Chat pribadi',
+                    destinationLabel: destLabel,
+                    timestampMs: upsertRes.message.timestampMs,
+                    kindLabel: formatAlertMediaKindLabel(classified.kind, { mimeType: classified.mimeType }),
+                    body: classified.kind === 'TEXT' ? classified.text : classified.caption || '',
+                    hasMedia: Boolean(mediaPayload || classified.mimeType),
+                    fileName: savedMedia?.fileName || classified.fileName || null,
+                    mimeType: savedMedia?.mimeType || classified.mimeType || null,
+                    replyContext,
+                  };
+                  const delivery = await this.sendAlertWithOptionalMedia(
+                    fwdCheck.destinationJid,
+                    alertParams,
+                    mediaPayload
+                  );
+                  const ok = Boolean(delivery.confirmed && delivery.messageId);
+                  this.recordForwardingHistory({
+                    prefix: 'af',
+                    feature: 'auto_forward',
+                    sourceType: 'PRIVATE',
                     sourceChatId: chatId,
                     sourceMessageId: waMessageId,
                     senderJid,
                     destinationJid: fwdCheck.destinationJid,
+                    destinationLabel: destLabel,
                     kind: classified.kind,
-                    status: 'SENT',
-                    error: null,
+                    status: ok ? 'SUCCESS' : 'FAILED',
+                    waMessageId: ok ? delivery.messageId : null,
+                    error: ok ? null : delivery.error ?? 'Unconfirmed delivery',
                   });
                 } catch (err) {
-                  this.db.addAutoForwardLog({
-                    id: `af-${crypto.randomBytes(6).toString('hex')}`,
-                    accountId: this.accountId,
+                  this.recordForwardingHistory({
+                    prefix: 'af',
+                    feature: 'auto_forward',
+                    sourceType: 'PRIVATE',
                     sourceChatId: chatId,
                     sourceMessageId: waMessageId,
                     senderJid,
                     destinationJid: fwdCheck.destinationJid,
+                    destinationLabel: destLabel,
                     kind: classified.kind,
                     status: 'FAILED',
                     error: sanitizeErrorMessage(err),
@@ -2849,39 +3305,115 @@ export class WhatsAppAccountRuntime {
             blacklistEnabled: Boolean(account.config.antiDeleteBlacklistEnabled),
           });
           if (allowed.allowed) {
-            const ownerDest = this.getOwnerDestination(account);
-            const target =
-              account.config.antiDeleteMode === 'chat'
-                ? chatId
-                : ownerDest.status === 'READY'
-                  ? ownerDest.jid
-                  : null;
-            if (!target) {
-              this.logger.warn(
-                'WhatsAppRuntime',
-                `Anti-Delete notification skipped (${ownerDest.error ?? 'BLOCKED_CONFIG'}).`,
-                this.accountId
-              );
-            } else {
-              const delivery = await this.sendTextWithAck(
-                target,
-                `Anti-Delete [Recovered Copy] (${deleted.senderName}): ${deleted.text || `[${deleted.kind}]`}`,
-                undefined,
-                { isAutomated: true }
-              ).catch((err) => {
-                this.logger.warn(
-                  'WhatsAppRuntime',
-                  `Anti-Delete delivery failed: ${sanitizeErrorMessage(err)}`,
-                  this.accountId
-                );
-                return null;
-              });
-              if (delivery && !delivery.ackConfirmed) {
-                this.logger.warn(
-                  'WhatsAppRuntime',
-                  `Anti-Delete delivery unacknowledged for ${target}.`,
-                  this.accountId
-                );
+            const customAntiDelete = account.config.forwardingRouting?.anti_delete?.mode === 'custom';
+            const dedupMsgId = `antidelete:${waMessageId}`;
+            const sourceType = deleted.isGroup ? 'GROUP' : 'PRIVATE';
+            const sourceLabel = deleted.isGroup ? 'Grup' : 'Chat pribadi';
+            const resolvedTargets =
+              account.config.antiDeleteMode === 'chat' && !customAntiDelete
+                ? [{ jid: chatId, label: deleted.isGroup ? this.db.getConversationDisplayName(this.accountId, chatId) || 'Grup asal' : 'Chat asal' }]
+                : (() => {
+                    const res = resolveFeatureDestinations(account.config, 'anti_delete', this.connectedJid, {
+                      connectedName: this.sock?.user?.name ?? null,
+                    });
+                    if (res.status === 'BLOCKED_CONFIG') {
+                      this.recordForwardingHistory({
+                        prefix: 'ad',
+                        feature: 'anti_delete',
+                        sourceType,
+                        sourceChatId: chatId,
+                        sourceMessageId: dedupMsgId,
+                        senderJid: deleted.senderJid,
+                        destinationJid: 'BLOCKED_CONFIG',
+                        destinationLabel: 'Belum dikonfigurasi',
+                        kind: deleted.kind,
+                        status: 'BLOCKED_CONFIG',
+                        error: res.blockedReason ?? 'OWNER_DESTINATION_NOT_CONFIGURED',
+                      });
+                      this.logger.warn(
+                        'WhatsAppRuntime',
+                        `Anti-Delete notification skipped (${res.blockedReason ?? 'OWNER_DESTINATION_NOT_CONFIGURED'}).`,
+                        this.accountId
+                      );
+                    }
+                    return res.destinations.map((d) => ({
+                      jid: d.jid,
+                      label: this.resolveDestinationDisplayLabel(account, d.jid, d.label),
+                    }));
+                  })();
+
+            if (resolvedTargets.length > 0) {
+              const mediaPayload = deleted.media?.available
+                ? this.resolveLocalMediaSendPayload({
+                    dir: 'media',
+                    localPath: deleted.media.localPath,
+                    kind: deleted.kind,
+                    mimeType: deleted.media.mimeType,
+                    fileName: deleted.media.fileName,
+                  })
+                : null;
+              const groupName = deleted.isGroup
+                ? this.db.getConversationDisplayName(this.accountId, chatId)
+                : null;
+              for (const targetEntry of resolvedTargets) {
+                const target = targetEntry.jid;
+                if (this.db.hasAutoForwardSent(this.accountId, dedupMsgId, target)) continue;
+                this.recordForwardingHistory({
+                  prefix: 'ad',
+                  feature: 'anti_delete',
+                  sourceType,
+                  sourceChatId: chatId,
+                  sourceMessageId: dedupMsgId,
+                  senderJid: deleted.senderJid,
+                  destinationJid: target,
+                  destinationLabel: targetEntry.label,
+                  kind: deleted.kind,
+                  status: 'PROCESSING',
+                });
+                const alertParams: WaAgentAlertParams = {
+                  eventType: 'anti_delete',
+                  recipient: this.resolveAlertRecipientLabel(account, target),
+                  sender: this.resolveAlertSenderLabel(deleted.senderJid, deleted.senderName),
+                  sourceLabel,
+                  destinationLabel: targetEntry.label,
+                  timestampMs: deleted.timestampMs,
+                  kindLabel: formatAlertMediaKindLabel(deleted.kind, { mimeType: deleted.media?.mimeType }),
+                  body: deleted.caption || deleted.text || '',
+                  hasMedia: Boolean(deleted.media || mediaPayload),
+                  groupName,
+                  fileName: deleted.media?.fileName ?? null,
+                  mimeType: deleted.media?.mimeType ?? null,
+                };
+                const delivery = await this.sendAlertWithOptionalMedia(target, alertParams, mediaPayload).catch((err) => {
+                  this.logger.warn(
+                    'WhatsAppRuntime',
+                    `Anti-Delete delivery failed: ${sanitizeErrorMessage(err)}`,
+                    this.accountId
+                  );
+                  return { confirmed: false, messageId: null, error: sanitizeErrorMessage(err) };
+                });
+                const ok = Boolean(delivery.confirmed && delivery.messageId);
+                this.recordForwardingHistory({
+                  prefix: 'ad',
+                  feature: 'anti_delete',
+                  sourceType,
+                  sourceChatId: chatId,
+                  sourceMessageId: dedupMsgId,
+                  senderJid: deleted.senderJid,
+                  destinationJid: target,
+                  destinationLabel: targetEntry.label,
+                  kind: deleted.kind,
+                  status: ok ? 'SUCCESS' : 'FAILED',
+                  waMessageId: ok ? delivery.messageId : null,
+                  error: ok ? null : delivery.error ?? 'Unconfirmed delivery',
+                });
+                if (!ok) {
+                  this.logger.warn(
+                    'WhatsAppRuntime',
+                    `Anti-Delete delivery unacknowledged for ${target}.`,
+                    this.accountId
+                  );
+                }
               }
             }
           }
@@ -2905,33 +3437,93 @@ export class WhatsAppAccountRuntime {
               blacklistEnabled: Boolean(account.config.antiEditBlacklistEnabled),
             });
             if (allowed.allowed) {
-              const ownerDest = this.getOwnerDestination(account);
-              if (ownerDest.status !== 'READY' || !ownerDest.jid) {
+              const sourceType = diff.message.isGroup ? 'GROUP' : 'PRIVATE';
+              const sourceLabel = diff.message.isGroup ? 'Grup' : 'Chat pribadi';
+              const editHash = crypto.createHash('sha1').update(diff.after).digest('hex').slice(0, 8);
+              const dedupEditId = `antiedit:${waMessageId}:${editHash}`;
+              const res = resolveFeatureDestinations(account.config, 'anti_edit', this.connectedJid, {
+                connectedName: this.sock?.user?.name ?? null,
+              });
+              if (res.status === 'BLOCKED_CONFIG') {
+                this.recordForwardingHistory({
+                  prefix: 'ae',
+                  feature: 'anti_edit',
+                  sourceType,
+                  sourceChatId: chatId,
+                  sourceMessageId: dedupEditId,
+                  senderJid: diff.message.senderJid,
+                  destinationJid: 'BLOCKED_CONFIG',
+                  destinationLabel: 'Belum dikonfigurasi',
+                  kind: diff.message.kind,
+                  status: 'BLOCKED_CONFIG',
+                  error: res.blockedReason ?? 'OWNER_DESTINATION_NOT_CONFIGURED',
+                });
                 this.logger.warn(
                   'WhatsAppRuntime',
-                  `Anti-Edit notification skipped (${ownerDest.error ?? 'BLOCKED_CONFIG'}).`,
+                  `Anti-Edit notification skipped (${res.blockedReason ?? 'OWNER_DESTINATION_NOT_CONFIGURED'}).`,
                   this.accountId
                 );
               } else {
-                const delivery = await this.sendTextWithAck(
-                  ownerDest.jid,
-                  `Anti-Edit [Version Diff] (${diff.message.senderName})\nBefore: ${diff.before}\nAfter: ${diff.after}`,
-                  undefined,
-                  { isAutomated: true }
-                ).catch((err) => {
-                  this.logger.warn(
-                    'WhatsAppRuntime',
-                    `Anti-Edit delivery failed: ${sanitizeErrorMessage(err)}`,
-                    this.accountId
-                  );
-                  return null;
-                });
-                if (delivery && !delivery.ackConfirmed) {
-                  this.logger.warn(
-                    'WhatsAppRuntime',
-                    `Anti-Edit delivery unacknowledged for ${ownerDest.jid}.`,
-                    this.accountId
-                  );
+                const groupName = diff.message.isGroup
+                  ? this.db.getConversationDisplayName(this.accountId, chatId)
+                  : null;
+                for (const destItem of res.destinations) {
+                  if (this.db.hasAutoForwardSent(this.accountId, dedupEditId, destItem.jid)) continue;
+                  const destLabel = this.resolveDestinationDisplayLabel(account, destItem.jid, destItem.label);
+                  this.recordForwardingHistory({
+                    prefix: 'ae',
+                    feature: 'anti_edit',
+                    sourceType,
+                    sourceChatId: chatId,
+                    sourceMessageId: dedupEditId,
+                    senderJid: diff.message.senderJid,
+                    destinationJid: destItem.jid,
+                    destinationLabel: destLabel,
+                    kind: diff.message.kind,
+                    status: 'PROCESSING',
+                  });
+                  const alertParams: WaAgentAlertParams = {
+                    eventType: 'anti_edit',
+                    recipient: this.resolveAlertRecipientLabel(account, destItem.jid),
+                    sender: this.resolveAlertSenderLabel(diff.message.senderJid, diff.message.senderName),
+                    sourceLabel,
+                    destinationLabel: destLabel,
+                    timestampMs: diff.message.timestampMs,
+                    kindLabel: formatAlertMediaKindLabel(diff.message.kind, { mimeType: diff.message.media?.mimeType }),
+                    editBefore: diff.before,
+                    editAfter: diff.after,
+                    groupName,
+                  };
+                  const delivery = await this.sendAlertWithOptionalMedia(destItem.jid, alertParams, null).catch((err) => {
+                    this.logger.warn(
+                      'WhatsAppRuntime',
+                      `Anti-Edit delivery failed: ${sanitizeErrorMessage(err)}`,
+                      this.accountId
+                    );
+                    return { confirmed: false, messageId: null, error: sanitizeErrorMessage(err) };
+                  });
+                  const ok = Boolean(delivery.confirmed && delivery.messageId);
+                  this.recordForwardingHistory({
+                    prefix: 'ae',
+                    feature: 'anti_edit',
+                    sourceType,
+                    sourceChatId: chatId,
+                    sourceMessageId: dedupEditId,
+                    senderJid: diff.message.senderJid,
+                    destinationJid: destItem.jid,
+                    destinationLabel: destLabel,
+                    kind: diff.message.kind,
+                    status: ok ? 'SUCCESS' : 'FAILED',
+                    waMessageId: ok ? delivery.messageId : null,
+                    error: ok ? null : delivery.error ?? 'Unconfirmed delivery',
+                  });
+                  if (!ok) {
+                    this.logger.warn(
+                      'WhatsAppRuntime',
+                      `Anti-Edit delivery unacknowledged for ${destItem.jid}.`,
+                      this.accountId
+                    );
+                  }
                 }
               }
             }
@@ -3197,6 +3789,7 @@ export class WhatsAppAccountRuntime {
       caption?: string;
       fileName?: string;
       ptt?: boolean;
+      gifPlayback?: boolean;
     },
     quoted?: WAMessage
   ): Promise<MediaSendResult> {
@@ -3209,7 +3802,12 @@ export class WhatsAppAccountRuntime {
     if (payload.kind === 'image') {
       content = { image: payload.buffer, caption: payload.caption, mimetype: payload.mimeType };
     } else if (payload.kind === 'video') {
-      content = { video: payload.buffer, caption: payload.caption, mimetype: payload.mimeType };
+      content = {
+        video: payload.buffer,
+        caption: payload.caption,
+        mimetype: payload.mimeType,
+        ...(payload.gifPlayback ? { gifPlayback: true } : {}),
+      };
     } else if (payload.kind === 'audio') {
       content = { audio: payload.buffer, mimetype: payload.mimeType, ptt: Boolean(payload.ptt) };
     } else if (payload.kind === 'sticker') {
@@ -3451,153 +4049,359 @@ export class WhatsAppAccountRuntime {
       return { delivered: false, status: 'NOT_ATTEMPTED', targetJid: null, messageId: null, error: 'Target message is not a View Once message.' };
     }
 
-    const destInfo = this.getViewOnceDestination(account);
-    if (!destInfo.jid) {
+    const customVoRule = account.config.forwardingRouting?.view_once;
+    const voTargets: Array<{ jid: string; label: string; modeLabel: string }> = [];
+    let voBlockedReason: string | null = null;
+
+    if (customVoRule?.mode === 'custom') {
+      if (!customVoRule.enabled) {
+        return { delivered: false, status: 'NOT_ATTEMPTED', targetJid: null, messageId: null, error: 'View Once forwarding is disabled.' };
+      }
+      const res = resolveFeatureDestinations(account.config, 'view_once', this.connectedJid, {
+        connectedName: this.sock?.user?.name ?? null,
+      });
+      if (res.status !== 'READY' || res.destinations.length === 0) {
+        voBlockedReason = res.blockedReason ?? 'OWNER_DESTINATION_NOT_CONFIGURED';
+      } else {
+        for (const d of res.destinations) {
+          voTargets.push({
+            jid: d.jid,
+            label: this.resolveDestinationDisplayLabel(account, d.jid, d.label),
+            modeLabel: `CUSTOM:${d.type}`,
+          });
+        }
+      }
+    } else {
+      const destInfo = this.getViewOnceDestination(account);
+      if (!destInfo.jid) {
+        voBlockedReason = destInfo.error ?? 'OWNER_DESTINATION_NOT_CONFIGURED';
+      } else {
+        voTargets.push({
+          jid: destInfo.jid,
+          label: this.resolveDestinationDisplayLabel(account, destInfo.jid),
+          modeLabel: destInfo.mode,
+        });
+      }
+    }
+
+    if (voTargets.length === 0) {
       this.setViewOnceDeliveryStatus(targetId, {
         status: 'DESTINATION_UNRESOLVED',
         trigger,
         targetJid: null,
         messageId: null,
-        error: destInfo.error,
+        error: voBlockedReason,
       });
-      this.logger.warn('ViewOnceDelivery', `${trigger} skipped for ${targetId}: ${destInfo.error}`, this.accountId);
-      return { delivered: false, status: 'DESTINATION_UNRESOLVED', targetJid: null, messageId: null, error: destInfo.error };
-    }
-
-    const dest = destInfo.jid;
-    const dedupKey = `${targetId}|${dest}`;
-
-    if (this.viewOnceDelivered.has(dedupKey)) {
-      const prev = this.viewOnceDelivered.get(dedupKey)!;
-      this.setViewOnceDeliveryStatus(targetId, {
-        status: 'SKIPPED_DUPLICATE',
-        trigger,
-        targetJid: dest,
-        messageId: prev.messageId,
-        error: null,
+      this.recordForwardingHistory({
+        prefix: 'vo',
+        feature: 'view_once',
+        sourceType: remoteJid.endsWith('@g.us') ? 'GROUP' : 'PRIVATE',
+        sourceChatId: remoteJid,
+        sourceMessageId: `viewonce:${targetId}`,
+        senderJid: remoteJid,
+        destinationJid: 'BLOCKED_CONFIG',
+        destinationLabel: 'Belum dikonfigurasi',
+        kind: 'IMAGE',
+        status: 'BLOCKED_CONFIG',
+        error: voBlockedReason,
       });
-      return { delivered: true, status: 'SKIPPED_DUPLICATE', targetJid: dest, messageId: prev.messageId, error: null };
+      this.logger.warn('ViewOnceDelivery', `${trigger} skipped for ${targetId}: ${voBlockedReason}`, this.accountId);
+      return { delivered: false, status: 'DESTINATION_UNRESOLVED', targetJid: null, messageId: null, error: voBlockedReason };
     }
 
-    const existingSend = this.viewOnceSendInFlight.get(dedupKey);
-    if (existingSend) {
-      const awaited = await existingSend.catch((err) => ({
-        messageId: null,
-        confirmed: false,
-        targetJid: dest,
-        error: sanitizeErrorMessage(err),
-      }));
-      return {
-        delivered: awaited.confirmed,
-        status: awaited.confirmed ? 'SKIPPED_DUPLICATE' : 'SEND_FAILED',
-        targetJid: dest,
-        messageId: awaited.messageId,
-        error: awaited.error ?? null,
-      };
-    }
+    const voIsGroup = remoteJid.endsWith('@g.us');
+    const sourceType: 'GROUP' | 'PRIVATE' = voIsGroup ? 'GROUP' : 'PRIVATE';
+    const sourceLabel = voIsGroup ? 'Grup' : 'Chat pribadi';
+    const primaryTarget = voTargets[0];
+    let anyDelivered = false;
+    let lastStatus: ViewOnceDeliveryStatus = 'NOT_ATTEMPTED';
+    let lastMessageId: string | null = null;
+    let lastError: string | null = null;
 
     const inFlightDl = this.viewOnceInFlight.get(targetId);
     if (inFlightDl) await inFlightDl.catch(() => null);
 
-    this.setViewOnceDeliveryStatus(targetId, {
-      status: 'PENDING',
-      trigger,
-      targetJid: dest,
-      messageId: null,
-      error: null,
-    });
+    // Pre-resolve payload once so multi-target delivery never downloads twice.
+    const storedVo = this.db.getMessageByWaId(this.accountId, remoteJid, targetId);
+    const cachedMsgMeta = this.msgCache.get(remoteJid, targetId) ?? this.msgCache.find(targetId);
+    const voSenderJid =
+      storedVo?.senderJid ||
+      cachedMsgMeta?.key?.participant ||
+      (voIsGroup ? 'unknown@s.whatsapp.net' : remoteJid);
+    const voSenderName = storedVo?.senderName || cachedMsgMeta?.pushName || null;
+    const voTimestampMs =
+      storedVo?.timestampMs ||
+      (typeof cachedMsgMeta?.messageTimestamp === 'number'
+        ? cachedMsgMeta.messageTimestamp * 1000
+        : Number(cachedMsgMeta?.messageTimestamp ?? 0) * 1000) ||
+      Date.now();
+    const voGroupName = voIsGroup ? this.db.getConversationDisplayName(this.accountId, remoteJid) : null;
 
-    const sendTask = (async (): Promise<MediaSendResult> => {
-      try {
-        const voBuf = await this.voCache.read(targetId);
-        const voEntry = this.voCache.get(targetId);
-        if (voBuf && voBuf.length > 0 && voEntry) {
-          const sendKind =
-            voEntry.type === 'video' ? 'video' : voEntry.type === 'audio' ? 'audio' : voEntry.type === 'document' ? 'document' : 'image';
-          return await this.sendMedia(dest, {
-            kind: sendKind,
-            buffer: voBuf,
+    let preparedMedia: {
+      kind: 'image' | 'video' | 'audio' | 'sticker' | 'document';
+      buffer: Buffer;
+      mimeType: string;
+      fileName?: string;
+      ptt?: boolean;
+      kindLabel: string;
+      caption: string;
+      msgKind: MessageKind;
+    } | null = null;
+    let prepError: string | null = null;
+
+    try {
+      const voBuf = await this.voCache.read(targetId);
+      const voEntry = this.voCache.get(targetId);
+      if (voBuf && voBuf.length > 0 && voEntry) {
+        preparedMedia = {
+          kind:
+            voEntry.type === 'video' ? 'video' : voEntry.type === 'audio' ? 'audio' : voEntry.type === 'document' ? 'document' : 'image',
+          buffer: voBuf,
+          mimeType: voEntry.mimeType,
+          fileName: voEntry.fileName ?? undefined,
+          ptt: voEntry.ptt,
+          kindLabel: formatAlertMediaKindLabel(voEntry.kind, {
+            isViewOnce: true,
             mimeType: voEntry.mimeType,
-            caption: voEntry.caption ?? `Saved View Once (${voEntry.type}) via ${trigger}`,
-            fileName: voEntry.fileName ?? undefined,
             ptt: voEntry.ptt,
-          });
-        }
-
-        const cachedMsg = this.msgCache.get(remoteJid, targetId) ?? this.msgCache.find(targetId);
+          }),
+          caption: voEntry.caption ?? '',
+          msgKind: voEntry.kind,
+        };
+      } else {
+        const cachedMsg = cachedMsgMeta;
         const rawSource = cachedMsg?.message ?? quotedRaw;
         if (!rawSource) {
-          return { messageId: null, confirmed: false, targetJid: dest, error: 'Original View Once payload is unavailable or expired.' };
+          prepError = 'Original View Once payload is unavailable or expired.';
+        } else {
+          const unwrapped = unwrapMessageContent(rawSource);
+          const cls = classifyMessage(unwrapped.content);
+          const field = this.detectMediaField(unwrapped.content);
+          if (!field || field === 'stickerMessage') {
+            prepError = 'Unsupported View Once media type.';
+          } else {
+            const dlMsg =
+              cachedMsg ??
+              ({
+                key: { remoteJid, id: targetId },
+                message: unwrapped.content as WAMessage['message'],
+              } as WAMessage);
+            const buf = await this.downloadAndCacheViewOnce(dlMsg, targetId, unwrapped.content, cls, account.config.maxMb);
+            if (buf && buf.length > 0) {
+              const t = this.mediaFieldToType(field);
+              const innerObj = getInnerMediaObject(unwrapped.content);
+              const isPtt = Boolean(innerObj?.ptt);
+              preparedMedia = {
+                kind: t === 'sticker' ? 'sticker' : t,
+                buffer: buf,
+                mimeType: cls.mimeType ?? 'application/octet-stream',
+                fileName: cls.fileName ?? undefined,
+                ptt: isPtt,
+                kindLabel: formatAlertMediaKindLabel(cls.kind, {
+                  isViewOnce: true,
+                  mimeType: cls.mimeType,
+                  ptt: isPtt,
+                }),
+                caption: cls.caption ?? '',
+                msgKind: cls.kind,
+              };
+            } else {
+              const dlState = this.viewOnceStates.get(targetId);
+              prepError =
+                dlState?.error ??
+                `View Once media bytes unavailable [${dlState?.status ?? 'DOWNLOAD_FAILED'}]. No message was sent.`;
+            }
+          }
         }
-        const unwrapped = unwrapMessageContent(rawSource);
-        const cls = classifyMessage(unwrapped.content);
-        const field = this.detectMediaField(unwrapped.content);
-        if (!field || field === 'stickerMessage') {
-          return { messageId: null, confirmed: false, targetJid: dest, error: 'Unsupported View Once media type.' };
-        }
+      }
+    } catch (err) {
+      prepError = sanitizeErrorMessage(err);
+    }
 
-        const dlMsg = cachedMsg ?? ({
-          key: { remoteJid, id: targetId },
-          message: unwrapped.content as WAMessage['message'],
-        } as WAMessage);
-        const buf = await this.downloadAndCacheViewOnce(dlMsg, targetId, unwrapped.content, cls, account.config.maxMb);
-        if (buf && buf.length > 0) {
-          const t = this.mediaFieldToType(field);
-          return await this.sendMedia(dest, {
-            kind: t === 'sticker' ? 'sticker' : t,
-            buffer: buf,
-            mimeType: cls.mimeType ?? 'application/octet-stream',
-            caption: cls.caption ?? `Saved View Once (${t}) via ${trigger}`,
-            fileName: cls.fileName ?? undefined,
-          });
-        }
+    for (const target of voTargets) {
+      const dest = target.jid;
+      const dedupKey = `${targetId}|${dest}`;
+      const historyMsgId = `viewonce:${targetId}`;
 
-        // Do NOT speculatively call sock.relayMessage() when download fails or expires:
-        // Baileys relayMessage only forwards the same dead URL/directPath/mediaKey descriptor
-        // and does not recover bytes, risking broken sends and false SENT_CONFIRMED status.
-        const dlState = this.viewOnceStates.get(targetId);
-        return {
+      if (this.viewOnceDelivered.has(dedupKey)) {
+        const prev = this.viewOnceDelivered.get(dedupKey)!;
+        anyDelivered = true;
+        lastStatus = 'SKIPPED_DUPLICATE';
+        lastMessageId = prev.messageId;
+        this.setViewOnceDeliveryStatus(targetId, {
+          status: 'SKIPPED_DUPLICATE',
+          trigger,
+          targetJid: dest,
+          messageId: prev.messageId,
+          error: null,
+        });
+        continue;
+      }
+
+      const existingSend = this.viewOnceSendInFlight.get(dedupKey);
+      if (existingSend) {
+        const awaited = await existingSend.catch((err) => ({
           messageId: null,
           confirmed: false,
           targetJid: dest,
-          error:
-            dlState?.error ??
-            `View Once media bytes unavailable [${dlState?.status ?? 'DOWNLOAD_FAILED'}]. No message was sent.`,
-        };
-      } catch (err) {
-        return { messageId: null, confirmed: false, targetJid: dest, error: sanitizeErrorMessage(err) };
+          error: sanitizeErrorMessage(err),
+        }));
+        if (awaited.confirmed) anyDelivered = true;
+        lastStatus = awaited.confirmed ? 'SKIPPED_DUPLICATE' : 'SEND_FAILED';
+        lastMessageId = awaited.messageId;
+        lastError = awaited.error ?? null;
+        continue;
       }
-    })();
 
-    this.viewOnceSendInFlight.set(dedupKey, sendTask);
-    try {
-      const result = await sendTask;
-      if (result.confirmed && result.messageId) {
-        this.viewOnceDelivered.set(dedupKey, { at: Date.now(), messageId: result.messageId });
+      if (!preparedMedia) {
+        lastStatus = 'SEND_FAILED';
+        lastError = prepError ?? 'View Once media bytes unavailable.';
         this.setViewOnceDeliveryStatus(targetId, {
-          status: 'SENT_CONFIRMED',
+          status: 'SEND_FAILED',
           trigger,
           targetJid: dest,
-          messageId: result.messageId,
-          error: null,
+          messageId: null,
+          error: lastError,
         });
-        this.logger.media('ViewOnceDelivery', `Delivered ${targetId} via ${trigger} to ${destInfo.mode} (id: ${result.messageId}).`, this.accountId);
-        return { delivered: true, status: 'SENT_CONFIRMED', targetJid: dest, messageId: result.messageId, error: null };
+        this.recordForwardingHistory({
+          prefix: 'vo',
+          feature: 'view_once',
+          sourceType,
+          sourceChatId: remoteJid,
+          sourceMessageId: historyMsgId,
+          senderJid: voSenderJid,
+          destinationJid: dest,
+          destinationLabel: target.label,
+          kind: storedVo?.kind ?? 'IMAGE',
+          status: 'FAILED',
+          error: lastError,
+        });
+        continue;
       }
+
       this.setViewOnceDeliveryStatus(targetId, {
-        status: 'SEND_FAILED',
+        status: 'PENDING',
         trigger,
         targetJid: dest,
         messageId: null,
-        error: result.error ?? 'Delivery not confirmed by WhatsApp.',
+        error: null,
       });
-      this.logger.warn('ViewOnceDelivery', `Failed delivering ${targetId} via ${trigger}: ${result.error ?? 'unconfirmed'}`, this.accountId);
-      return { delivered: false, status: 'SEND_FAILED', targetJid: dest, messageId: null, error: result.error ?? 'unconfirmed' };
-    } finally {
-      if (this.viewOnceSendInFlight.get(dedupKey) === sendTask) {
-        this.viewOnceSendInFlight.delete(dedupKey);
+      this.recordForwardingHistory({
+        prefix: 'vo',
+        feature: 'view_once',
+        sourceType,
+        sourceChatId: remoteJid,
+        sourceMessageId: historyMsgId,
+        senderJid: voSenderJid,
+        destinationJid: dest,
+        destinationLabel: target.label,
+        kind: preparedMedia.msgKind,
+        status: 'PROCESSING',
+      });
+
+      const mediaToSend = preparedMedia;
+      const sendTask = (async (): Promise<MediaSendResult> => {
+        try {
+          const voAlert: WaAgentAlertParams = {
+            eventType: 'view_once',
+            recipient: this.resolveAlertRecipientLabel(account, dest),
+            sender: this.resolveAlertSenderLabel(voSenderJid, voSenderName),
+            sourceLabel,
+            destinationLabel: target.label,
+            timestampMs: voTimestampMs,
+            kindLabel: mediaToSend.kindLabel,
+            body: mediaToSend.caption,
+            hasMedia: true,
+            groupName: voGroupName,
+            fileName: mediaToSend.fileName ?? null,
+            mimeType: mediaToSend.mimeType,
+          };
+          const res = await this.sendAlertWithOptionalMedia(dest, voAlert, {
+            kind: mediaToSend.kind,
+            buffer: mediaToSend.buffer,
+            mimeType: mediaToSend.mimeType,
+            fileName: mediaToSend.fileName,
+            ptt: mediaToSend.ptt,
+          });
+          return {
+            messageId: res.messageId,
+            confirmed: res.confirmed,
+            targetJid: dest,
+            error: res.error,
+          };
+        } catch (err) {
+          return { messageId: null, confirmed: false, targetJid: dest, error: sanitizeErrorMessage(err) };
+        }
+      })();
+
+      this.viewOnceSendInFlight.set(dedupKey, sendTask);
+      try {
+        const result = await sendTask;
+        if (result.confirmed && result.messageId) {
+          anyDelivered = true;
+          lastStatus = 'SENT_CONFIRMED';
+          lastMessageId = result.messageId;
+          this.viewOnceDelivered.set(dedupKey, { at: Date.now(), messageId: result.messageId });
+          this.setViewOnceDeliveryStatus(targetId, {
+            status: 'SENT_CONFIRMED',
+            trigger,
+            targetJid: dest,
+            messageId: result.messageId,
+            error: null,
+          });
+          this.recordForwardingHistory({
+            prefix: 'vo',
+            feature: 'view_once',
+            sourceType,
+            sourceChatId: remoteJid,
+            sourceMessageId: historyMsgId,
+            senderJid: voSenderJid,
+            destinationJid: dest,
+            destinationLabel: target.label,
+            kind: mediaToSend.msgKind,
+            status: 'SUCCESS',
+            waMessageId: result.messageId,
+          });
+          this.logger.media('ViewOnceDelivery', `Delivered ${targetId} via ${trigger} to ${target.modeLabel} (id: ${result.messageId}).`, this.accountId);
+        } else {
+          lastStatus = 'SEND_FAILED';
+          lastError = result.error ?? 'Delivery not confirmed by WhatsApp.';
+          this.setViewOnceDeliveryStatus(targetId, {
+            status: 'SEND_FAILED',
+            trigger,
+            targetJid: dest,
+            messageId: null,
+            error: lastError,
+          });
+          this.recordForwardingHistory({
+            prefix: 'vo',
+            feature: 'view_once',
+            sourceType,
+            sourceChatId: remoteJid,
+            sourceMessageId: historyMsgId,
+            senderJid: voSenderJid,
+            destinationJid: dest,
+            destinationLabel: target.label,
+            kind: mediaToSend.msgKind,
+            status: 'FAILED',
+            error: lastError,
+          });
+          this.logger.warn('ViewOnceDelivery', `Failed delivering ${targetId} via ${trigger}: ${lastError}`, this.accountId);
+        }
+      } finally {
+        if (this.viewOnceSendInFlight.get(dedupKey) === sendTask) {
+          this.viewOnceSendInFlight.delete(dedupKey);
+        }
       }
     }
+
+    return {
+      delivered: anyDelivered,
+      status: lastStatus,
+      targetJid: primaryTarget.jid,
+      messageId: lastMessageId,
+      error: anyDelivered ? null : lastError,
+    };
   }
 
   // Read receipts are strictly disabled (policy: NEVER).
@@ -3876,18 +4680,24 @@ export class WhatsAppAccountRuntime {
       }
     }
 
-    // 2. Auto Download Status (per-account photo/video filter, whitelist/blacklist, dedup)
+    // 2. Auto Download Status (per-account photo/video filter, whitelist/blacklist, dedup, AND forward real media to Owner)
     let downloaded = existing?.downloaded ?? false;
     let localPath = existing?.localPath ?? null;
     let fileName = existing?.fileName ?? null;
     let mimeType = existing?.mimeType ?? classified.mimeType;
     let sizeBytes = existing?.sizeBytes ?? 0;
+    let freshBuffer: Buffer | null = null;
 
     const kindMatch =
       (classified.kind === 'IMAGE' && account.config.autoDownloadStatusPhoto !== false) ||
       (classified.kind === 'VIDEO' && account.config.autoDownloadStatusVideo !== false);
 
-    if (account.config.autoDownloadStatus && kindMatch && !downloaded && this.sock) {
+    const statusTimestampMs =
+      typeof waMsg.messageTimestamp === 'number'
+        ? waMsg.messageTimestamp * 1000
+        : Number(waMsg.messageTimestamp ?? 0) * 1000 || existing?.createdAt || Date.now();
+
+    if (account.config.autoDownloadStatus && kindMatch && this.sock) {
       const dlLists = this.db.getEffectiveAccessLists(this.accountId, 'auto_download');
       const dlAllowed = evaluateAccessList({
         target: posterJid,
@@ -3896,19 +4706,23 @@ export class WhatsAppAccountRuntime {
         whitelistEnabled: Boolean(account.config.autoDownloadStatusWhitelistEnabled),
         blacklistEnabled: Boolean(account.config.autoDownloadStatusBlacklistEnabled),
       });
-      if (dlAllowed.allowed) {
+      if (dlAllowed.allowed && !downloaded) {
         try {
-          const buf = (await downloadMediaMessage(
-            { ...waMsg, message: content as WAMessage['message'] },
-            'buffer',
-            {},
-            { logger: this.silentLogger as never, reuploadRequest: this.sock.updateMediaMessage }
-          )) as Buffer;
+          const wrappedStatusMsg = { ...waMsg, message: content as WAMessage['message'] };
+          const buf = this.mediaDownloader
+            ? await this.mediaDownloader(wrappedStatusMsg)
+            : ((await downloadMediaMessage(
+                wrappedStatusMsg,
+                'buffer',
+                {},
+                { logger: this.silentLogger as never, reuploadRequest: this.sock.updateMediaMessage }
+              )) as Buffer);
           if (buf && buf.length > 0) {
             const ext = extFromMime(classified.mimeType || (classified.kind === 'VIDEO' ? 'video/mp4' : 'image/jpeg'));
             const diskName = `st-${statusId.replace(/[^A-Za-z0-9_-]/g, '')}.${ext}`;
             const absPath = resolveSafeSubpath(this.getStatusDir(), diskName);
             fs.writeFileSync(absPath, buf);
+            freshBuffer = buf;
             localPath = diskName;
             fileName = diskName;
             mimeType = classified.mimeType || (classified.kind === 'VIDEO' ? 'video/mp4' : 'image/jpeg');
@@ -3917,6 +4731,106 @@ export class WhatsAppAccountRuntime {
           }
         } catch (err) {
           this.logger.warn('AutoDownloadStatus', `Failed downloading status ${statusId}: ${sanitizeErrorMessage(err)}`, this.accountId);
+        }
+      }
+
+      // Forward downloaded status media + metadata via centralized Pusat Penerusan routing (deduped across reconnects)
+      if (dlAllowed.allowed && downloaded && localPath && !key.fromMe) {
+        const dedupStatusKey = `status:${statusId}`;
+        const res = resolveFeatureDestinations(account.config, 'status_download', this.connectedJid, {
+          connectedName: this.sock?.user?.name ?? null,
+        });
+        if (res.status === 'BLOCKED_CONFIG') {
+          this.recordForwardingHistory({
+            prefix: 'stf',
+            feature: 'status_download',
+            sourceType: 'STATUS',
+            sourceChatId: 'status@broadcast',
+            sourceMessageId: dedupStatusKey,
+            senderJid: posterJid,
+            destinationJid: 'BLOCKED_CONFIG',
+            destinationLabel: 'Belum dikonfigurasi',
+            kind: classified.kind,
+            status: 'BLOCKED_CONFIG',
+            error: res.blockedReason ?? 'OWNER_DESTINATION_NOT_CONFIGURED',
+          });
+          this.logger.warn(
+            'AutoDownloadStatus',
+            `Status forward skipped (${res.blockedReason ?? 'OWNER_DESTINATION_NOT_CONFIGURED'}).`,
+            this.accountId
+          );
+        } else if (res.destinations.length > 0) {
+          const resolvedMime = mimeType || (classified.kind === 'VIDEO' ? 'video/mp4' : 'image/jpeg');
+          const mediaPayload = freshBuffer
+            ? {
+                kind: classified.kind === 'VIDEO' ? ('video' as const) : ('image' as const),
+                buffer: freshBuffer,
+                mimeType: resolvedMime,
+                fileName: fileName ?? undefined,
+              }
+            : this.resolveLocalMediaSendPayload({
+                dir: 'statuses',
+                localPath,
+                kind: classified.kind,
+                mimeType: resolvedMime,
+                fileName,
+              });
+          if (mediaPayload) {
+            const statusCaption = classified.caption || existing?.caption || '';
+            for (const destItem of res.destinations) {
+              if (this.db.hasAutoForwardSent(this.accountId, dedupStatusKey, destItem.jid)) continue;
+              const destLabel = this.resolveDestinationDisplayLabel(account, destItem.jid, destItem.label);
+              this.recordForwardingHistory({
+                prefix: 'stf',
+                feature: 'status_download',
+                sourceType: 'STATUS',
+                sourceChatId: 'status@broadcast',
+                sourceMessageId: dedupStatusKey,
+                senderJid: posterJid,
+                destinationJid: destItem.jid,
+                destinationLabel: destLabel,
+                kind: classified.kind,
+                status: 'PROCESSING',
+              });
+              const statusAlert: WaAgentAlertParams = {
+                eventType: 'status_download',
+                recipient: this.resolveAlertRecipientLabel(account, destItem.jid),
+                sender: this.resolveAlertSenderLabel(posterJid, posterName),
+                sourceLabel: 'Status WhatsApp',
+                destinationLabel: destLabel,
+                timestampMs: statusTimestampMs,
+                kindLabel: formatAlertMediaKindLabel(classified.kind, { isStatus: true, mimeType: resolvedMime }),
+                body: statusCaption,
+                hasMedia: true,
+                mimeType: resolvedMime,
+              };
+              const delivery = await this.sendAlertWithOptionalMedia(destItem.jid, statusAlert, mediaPayload).catch(
+                (err) => {
+                  this.logger.warn(
+                    'AutoDownloadStatus',
+                    `Failed forwarding status ${statusId}: ${sanitizeErrorMessage(err)}`,
+                    this.accountId
+                  );
+                  return { confirmed: false, messageId: null, error: sanitizeErrorMessage(err) };
+                }
+              );
+              const ok = Boolean(delivery.confirmed && delivery.messageId);
+              this.recordForwardingHistory({
+                prefix: 'stf',
+                feature: 'status_download',
+                sourceType: 'STATUS',
+                sourceChatId: 'status@broadcast',
+                sourceMessageId: dedupStatusKey,
+                senderJid: posterJid,
+                destinationJid: destItem.jid,
+                destinationLabel: destLabel,
+                kind: classified.kind,
+                status: ok ? 'SUCCESS' : 'FAILED',
+                waMessageId: ok ? delivery.messageId : null,
+                error: ok ? null : delivery.error ?? 'Unconfirmed delivery',
+              });
+            }
+          }
         }
       }
     }

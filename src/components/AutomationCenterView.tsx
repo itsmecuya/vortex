@@ -61,6 +61,7 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
   const [mediaFilters, setMediaFilters] = useState<Awaited<ReturnType<typeof vortexApi.listMediaFilters>>['rules']>([]);
   const [channelsData, setChannelsData] = useState<Awaited<ReturnType<typeof vortexApi.getAccountChannels>> | null>(null);
   const [storyData, setStoryData] = useState<Awaited<ReturnType<typeof vortexApi.listStories>> | null>(null);
+  const [ownerDestStatus, setOwnerDestStatus] = useState<Awaited<ReturnType<typeof vortexApi.getOwnerDestination>> | null>(null);
 
   // Forms
   const [ruleFeature, setRuleFeature] = useState('global');
@@ -105,7 +106,7 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
     if (!account) return;
     setLoading(true);
     try {
-      const [st, ar, fl, ct, sy, rc, mf, ch, sr] = await Promise.all([
+      const [st, ar, fl, ct, sy, rc, mf, ch, sr, od] = await Promise.all([
         vortexApi.listStatusItems(account.id, 100),
         vortexApi.listAccessRules(account.id),
         vortexApi.listAutoForwardLogs(account.id, 100),
@@ -115,9 +116,11 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
         vortexApi.listMediaFilters(account.id),
         vortexApi.getAccountChannels(account.id),
         vortexApi.listStories(account.id),
+        vortexApi.getOwnerDestination(account.id).catch(() => null),
       ]);
       setStatusItems(st.items);
       setAccessRules(ar.rules);
+      setOwnerDestStatus(od);
       setForwardLogs(fl.logs);
       setContacts(ct.contacts);
       setSyncInfo(sy.sync);
@@ -321,6 +324,13 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
 
           <GlassCard className="space-y-4">
             <h3 className="text-sm font-bold text-[var(--md-on-surface)]">Auto Download Status</h3>
+            {Boolean(account.config.autoDownloadStatus) &&
+              ownerDestStatus?.readiness?.ownerDestination?.status === 'BLOCKED_CONFIG' && (
+                <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
+                  <strong>OWNER_DESTINATION_NOT_CONFIGURED:</strong>{' '}
+                  {ownerDestStatus.readiness.ownerDestination.error}
+                </div>
+              )}
             <label className="flex items-center justify-between text-xs">
               <span>{isId ? 'Unduh Status Otomatis' : 'Auto Download Status'}</span>
               <input
@@ -523,12 +533,20 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
       {tab === 'forward' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <GlassCard className="space-y-3">
-            <h3 className="text-sm font-bold text-[var(--md-on-surface)]">Auto Forward Private Chat (Opt-In)</h3>
+            <h3 className="text-sm font-bold text-[var(--md-on-surface)]">Auto Forward Private Chat</h3>
             <p className="text-xs text-[var(--md-on-surface-muted)]">
               {isId
-                ? 'Nonaktif secara default demi privasi. Hanya meneruskan chat pribadi sesuai izin eksplisit pemilik akun.'
-                : 'Disabled by default for privacy. Forwards private chats only when explicitly enabled by the account owner.'}
+                ? 'Aktif secara default untuk akun baru. Meneruskan pesan & media chat pribadi masuk ke Tujuan Penerima Owner (atau tujuan khusus di bawah ini). Tidak pernah meneruskan pesan keluar sendiri.'
+                : 'Enabled by default for new accounts. Forwards incoming private chat messages & media to the Owner destination (or custom targets below). Never forwards your own outgoing messages.'}
             </p>
+            {Boolean(account.config.autoForwardEnabled) &&
+              forwardTargets.length === 0 &&
+              ownerDestStatus?.readiness?.ownerDestination?.status === 'BLOCKED_CONFIG' && (
+                <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
+                  <strong>OWNER_DESTINATION_NOT_CONFIGURED:</strong>{' '}
+                  {ownerDestStatus.readiness.ownerDestination.error}
+                </div>
+              )}
             <label className="flex items-center justify-between text-xs">
               <span>{isId ? 'Aktifkan Auto Forward' : 'Enable Auto Forward'}</span>
               <input
@@ -556,8 +574,8 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
               {forwardTargets.length === 0 ? (
                 <p className="text-[11px] text-[var(--md-on-surface-muted)] rounded-lg border border-dashed border-[var(--md-outline-variant)] px-3 py-2.5">
                   {isId
-                    ? 'Belum ada tujuan dipilih. Klik "Pilih Tujuan" untuk memilih kontak, grup, nomor telepon, atau beberapa tujuan.'
-                    : 'No destinations selected yet. Click "Select Destinations" to choose contacts, groups, phone numbers, or multiple targets.'}
+                    ? 'Tidak ada tujuan khusus — otomatis mengikuti Tujuan Penerima Owner di Pengaturan.'
+                    : 'No custom targets — automatically follows Owner Destination configured in Settings.'}
                 </p>
               ) : (
                 <div className="flex flex-wrap gap-1.5">

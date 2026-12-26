@@ -40,7 +40,7 @@ test('WA AGENT defaults: autoLikeStatus OFF, autoDownloadStatus ON, autoSyncCont
   assert.equal(DEFAULT_ACCOUNT_CONFIG.autoSyncContacts, true);
   assert.equal(DEFAULT_ACCOUNT_CONFIG.startupMessage, true);
   assert.equal(DEFAULT_ACCOUNT_CONFIG.updateNotify, true);
-  assert.equal(DEFAULT_ACCOUNT_CONFIG.autoForwardEnabled, false);
+  assert.equal(DEFAULT_ACCOUNT_CONFIG.autoForwardEnabled, true);
   assert.equal(DEFAULT_ACCOUNT_CONFIG.unlimitedMedia, true);
   assert.equal(DEFAULT_ACCOUNT_CONFIG.stickerAuthor, '@ITSME.CUYA - SURYA ALFARIZKY');
 });

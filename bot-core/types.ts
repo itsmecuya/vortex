@@ -117,6 +117,52 @@ export interface AutoForwardTarget {
   phone?: string;
 }
 
+export type ForwardingFeatureKey =
+  | 'anti_delete'
+  | 'anti_edit'
+  | 'status_download'
+  | 'auto_forward'
+  | 'view_once';
+
+export type ForwardingTargetMethod = 'self' | 'contact' | 'phone' | 'group';
+
+export interface ForwardingTarget {
+  type: ForwardingTargetMethod;
+  value: string;
+  label: string;
+  phone?: string;
+  participantCount?: number | null;
+  verified?: boolean;
+}
+
+export type FeatureForwardingMode = 'primary' | 'custom';
+
+export interface FeatureForwardingRule {
+  enabled: boolean;
+  mode: FeatureForwardingMode;
+  targets: ForwardingTarget[];
+}
+
+export type ForwardingRoutingMap = Record<ForwardingFeatureKey, FeatureForwardingRule>;
+
+export type ForwardingHistoryStatus = 'SUCCESS' | 'PROCESSING' | 'FAILED' | 'BLOCKED_CONFIG';
+
+export const FORWARDING_FEATURE_KEYS: ForwardingFeatureKey[] = [
+  'anti_delete',
+  'anti_edit',
+  'status_download',
+  'auto_forward',
+  'view_once',
+];
+
+export const DEFAULT_FORWARDING_ROUTING: ForwardingRoutingMap = {
+  anti_delete: { enabled: true, mode: 'primary', targets: [] },
+  anti_edit: { enabled: true, mode: 'primary', targets: [] },
+  status_download: { enabled: true, mode: 'primary', targets: [] },
+  auto_forward: { enabled: true, mode: 'primary', targets: [] },
+  view_once: { enabled: true, mode: 'primary', targets: [] },
+};
+
 export interface AccountConfig {
   botName: string;
   ownerName: string;
@@ -164,6 +210,7 @@ export interface AccountConfig {
   autoForwardTargets?: AutoForwardTarget[];
   autoForwardMediaFilter: MessageKind[];
   autoForwardTextFilter: string;
+  forwardingRouting?: Partial<ForwardingRoutingMap>;
   unlimitedMedia: boolean;
   antiCallEnabled: boolean;
   autoSyncContacts?: boolean;
@@ -187,7 +234,7 @@ export const DEFAULT_ACCOUNT_CONFIG: AccountConfig = {
   botName: 'WA AGENT',
   ownerName: 'Owner',
   ownerNumber: '',
-  ownerDestinationMode: 'OWNER_DM',
+  ownerDestinationMode: 'SELF_CHAT',
   ownerCustomJid: '',
   prefix: '.',
   mode: 'private',
@@ -199,7 +246,7 @@ export const DEFAULT_ACCOUNT_CONFIG: AccountConfig = {
   viewOnceAutoReaction: true,
   viewOnceReactionAnyEmoji: true,
   viewOnceAutoReply: true,
-  viewOnceDestinationMode: 'OWNER_DM',
+  viewOnceDestinationMode: 'SELF_CHAT',
   viewOnceCustomJid: '',
   afkEnabled: false,
   afkMessage: 'Saat ini sedang tidak aktif (AFK). Pesan Anda akan dibalas segera.',
@@ -225,11 +272,18 @@ export const DEFAULT_ACCOUNT_CONFIG: AccountConfig = {
   autoDownloadStatusVideo: true,
   autoDownloadStatusWhitelistEnabled: false,
   autoDownloadStatusBlacklistEnabled: false,
-  autoForwardEnabled: false,
+  autoForwardEnabled: true,
   autoForwardDestinationJid: '',
   autoForwardTargets: [],
   autoForwardMediaFilter: [],
   autoForwardTextFilter: '',
+  forwardingRouting: {
+    anti_delete: { enabled: true, mode: 'primary', targets: [] },
+    anti_edit: { enabled: true, mode: 'primary', targets: [] },
+    status_download: { enabled: true, mode: 'primary', targets: [] },
+    auto_forward: { enabled: true, mode: 'primary', targets: [] },
+    view_once: { enabled: true, mode: 'primary', targets: [] },
+  },
   unlimitedMedia: true,
   antiCallEnabled: false,
   autoSyncContacts: true,
@@ -442,6 +496,7 @@ export interface GroupListItem {
   displayName: string;
   messageCount: number;
   lastMessageAt: number;
+  participantCount?: number | null;
   avatarUrl: string | null;
   avatarStatus: AvatarStatus;
 }
@@ -785,8 +840,12 @@ export interface AutoForwardLogRecord {
   senderJid: string;
   destinationJid: string;
   kind: MessageKind;
-  status: 'SENT' | 'FAILED' | 'SKIPPED_DUPLICATE';
+  status: 'SENT' | 'FAILED' | 'SKIPPED_DUPLICATE' | 'SUCCESS' | 'PROCESSING' | 'BLOCKED_CONFIG';
   error: string | null;
+  feature?: ForwardingFeatureKey;
+  sourceType?: 'private' | 'group' | 'status';
+  destinationLabel?: string | null;
+  waMessageId?: string | null;
   createdAt: number;
 }
 

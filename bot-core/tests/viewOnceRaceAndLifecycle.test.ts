@@ -796,6 +796,7 @@ test('V16: reaction trigger forwards genuine View Once ONLY and ignores normal i
     env.db.updateAccount('acc-v16', {
       config: {
         autoSaveViewOnce: false,
+        autoForwardEnabled: false,
         viewOnceAutoReaction: true,
         viewOnceReactionAnyEmoji: true,
         viewOnceDestinationMode: 'SELF_CHAT',

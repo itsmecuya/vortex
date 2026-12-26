@@ -23,16 +23,19 @@ import {
   classifyPublicFetchError,
   createAccountMediaTempDir,
   deliverInstagramCarouselItems,
+  deliverLocalPhotoItems,
   detectMediaFileSignature,
   detectMediaSignature,
   ensurePlayableWhatsAppMp4,
   fetchValidatedImage,
   parseDlCommandInput,
   resolveCanonicalRedirectUrl,
+  resolveGalleryDlInvocation,
   resolveInstagramMediaItems,
   resolveInstagramMediaViaYtDlp,
   resolveMediaSourceType,
   resolveTikTokPhotoCarousel,
+  resolveTikTokPhotosViaGalleryDl,
   sendCarouselGradually,
 } from '../mediaPipeline.ts';
 import { cleanupPartialArtifacts } from '../mediaExecEngine.ts';
@@ -737,35 +740,85 @@ export function createMediaPlugins(media: MediaEngine, db?: VortexDatabase): Vor
             }
           }
 
-          // 1. TikTok Photo Mode (/photo/) — resolve public slides, never force FFmpeg video/audio
+          // 1. TikTok Photo Mode (/photo/) — resolve public slides, optional gallery-dl fallback, never force FFmpeg video/audio
           if (sourceInfo.isTikTokPhoto) {
             const resolved = await resolveTikTokPhotoCarousel(urlStr);
-            if (!resolved.ok) {
+            if (resolved.ok) {
+              const total = resolved.items.length;
+              let acknowledged = 0;
+              const summary = await sendCarouselGradually(resolved.items, async (img) => {
+                const sendRes = await ctx.sendMedia({
+                  kind: 'image',
+                  buffer: img.buffer,
+                  mimeType: img.mimeType,
+                  fileName: img.fileName,
+                });
+                if (!sendRes || sendRes.confirmed !== true || !sendRes.messageId) {
+                  throw new Error(sendRes?.error || 'WhatsApp did not acknowledge image delivery.');
+                }
+                acknowledged += 1;
+              });
+              if (summary.sent === 0) {
+                await ctx.reply(
+                  `[DOWNLOAD:UNAVAILABLE] Failed to deliver TikTok photo slides (0/${total} sent, ${summary.failed} failed): ${summary.errors[0] ?? 'no valid image bytes'}`
+                );
+              } else if (summary.failed > 0) {
+                await ctx.reply(
+                  `Sent ${summary.sent}/${total} TikTok photo(s) (${acknowledged} acknowledged). ${summary.failed} failed: ${summary.errors.slice(0, 3).join('; ')}`
+                );
+              } else if (total > 1) {
+                await ctx.reply(
+                  `Sent ${summary.sent}/${total} TikTok photo(s) (${acknowledged} acknowledged, 0 failed).`
+                );
+              }
+              return;
+            }
+
+            // Priority 3: Optional external gallery-dl fallback ONLY when UNAVAILABLE and installed on host
+            if (resolved.errorCode === 'UNAVAILABLE') {
+              const gdlInv = resolveGalleryDlInvocation();
+              if (gdlInv.ok) {
+                const ttTempDir = createAccountMediaTempDir(ctx.accountId, 'tt-photo');
+                try {
+                  const gdlRes = await resolveTikTokPhotosViaGalleryDl(urlStr, ttTempDir, { invocation: gdlInv });
+                  if (gdlRes.ok) {
+                    const delivery = await deliverLocalPhotoItems(gdlRes.items, {
+                      sendMedia: (payload) => ctx.sendMedia(payload),
+                    });
+                    const rejectedNote =
+                      gdlRes.rejectedFiles.length > 0 ? ` (${gdlRes.rejectedFiles.length} invalid file(s) skipped)` : '';
+                    if (delivery.sent === 0) {
+                      await ctx.reply(
+                        `[DOWNLOAD:UNAVAILABLE] Failed to deliver TikTok photo slides (0/${delivery.total} sent, ${delivery.failed} failed): ${delivery.errors[0] ?? 'no valid image bytes'}`
+                      );
+                    } else if (delivery.failed > 0) {
+                      await ctx.reply(
+                        `Sent ${delivery.sent}/${delivery.total} TikTok photo(s) (${delivery.acknowledged} acknowledged). ${delivery.failed} failed${rejectedNote}: ${delivery.errors.slice(0, 3).join('; ')}`
+                      );
+                    } else {
+                      await ctx.reply(
+                        `Sent ${delivery.sent}/${delivery.total} TikTok photo(s) (${delivery.acknowledged} acknowledged, 0 failed)${rejectedNote}.`
+                      );
+                    }
+                    return;
+                  }
+                  await ctx.reply(
+                    `[RESOLVER:${gdlRes.errorCode ?? 'UNAVAILABLE'}] ${gdlRes.errorMessage ?? 'TikTok photo post is not publicly accessible.'}`
+                  );
+                  return;
+                } finally {
+                  fs.rmSync(ttTempDir, { recursive: true, force: true });
+                }
+              }
               await ctx.reply(
-                `[RESOLVER:${resolved.errorCode ?? 'UNAVAILABLE'}] ${resolved.errorMessage ?? 'TikTok photo post is not publicly accessible.'}`
+                `[RESOLVER:UNAVAILABLE] ${resolved.errorMessage ?? 'TikTok photo post is not publicly accessible.'} Optional fallback "gallery-dl" is not installed on this runtime.`
               );
               return;
             }
-            const summary = await sendCarouselGradually(resolved.items, async (img) => {
-              const sendRes = await ctx.sendMedia({
-                kind: 'image',
-                buffer: img.buffer,
-                mimeType: img.mimeType,
-                fileName: img.fileName,
-              });
-              if (sendRes && sendRes.confirmed === false) {
-                throw new Error(sendRes.error || 'WhatsApp did not acknowledge image delivery.');
-              }
-            });
-            if (summary.sent === 0) {
-              await ctx.reply(
-                `[DOWNLOAD:UNAVAILABLE] Failed to download/deliver TikTok photo slides (${summary.errors[0] ?? 'no valid image bytes'}).`
-              );
-            } else if (summary.failed > 0) {
-              await ctx.reply(
-                `Sent ${summary.sent}/${resolved.items.length} TikTok photo(s). ${summary.failed} slide(s) failed.`
-              );
-            }
+
+            await ctx.reply(
+              `[RESOLVER:${resolved.errorCode ?? 'UNAVAILABLE'}] ${resolved.errorMessage ?? 'TikTok photo post is not publicly accessible.'}`
+            );
             return;
           }
 

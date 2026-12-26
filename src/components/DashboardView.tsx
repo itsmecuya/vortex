@@ -808,6 +808,16 @@ export function DashboardView({
                 value: activeConfig?.antiEditEnabled ? (isId ? 'Aktif' : 'Enabled') : isId ? 'Nonaktif' : 'Off',
               },
               {
+                label: 'Auto Download Status',
+                value: (activeConfig?.autoDownloadStatus ?? true) ? (isId ? 'Aktif' : 'Enabled') : isId ? 'Nonaktif' : 'Off',
+                tone: (activeConfig?.autoDownloadStatus ?? true) ? 'ok' : undefined,
+              },
+              {
+                label: 'Auto Forward',
+                value: (activeConfig?.autoForwardEnabled ?? true) ? (isId ? 'Aktif' : 'Enabled') : isId ? 'Nonaktif' : 'Off',
+                tone: (activeConfig?.autoForwardEnabled ?? true) ? 'ok' : undefined,
+              },
+              {
                 label: isId ? 'Kebijakan Read Receipt' : 'Read Receipt Policy',
                 value: activeConfig?.readReceiptPolicy ?? 'never',
                 mono: true,

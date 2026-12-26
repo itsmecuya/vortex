@@ -1218,7 +1218,7 @@ describe('Vortex 166-Feature Evidence-Based Parity Suite', () => {
       }]);
       const delMsg = db.listMessages(acc.id, '628111111111@s.whatsapp.net').items[0];
       assert.equal(delMsg.isDeleted, true);
-      assert.ok(sentTexts.some((s) => s.text.includes('Anti-Delete') && s.text.includes('Secret message to revoke')));
+      assert.ok(sentTexts.some((s) => s.text.includes('ANTI DELETE') && s.text.includes('Secret message to revoke')));
       record('passive:antidelete', 'PASS', 'T08:antidelete', 'Captured stubType=1 revoke, persisted isDeleted=true, forwarded recovered text to owner DM');
 
       // 2. Anti-edit diff capture
@@ -1238,7 +1238,7 @@ describe('Vortex 166-Feature Evidence-Based Parity Suite', () => {
       const editedMsg = db.listMessages(acc.id, '628111111111@s.whatsapp.net').items.find((m) => m.waMessageId === 'WAM-EDIT-1')!;
       assert.equal(editedMsg.editedFromText, 'Original text');
       assert.equal(editedMsg.text, 'Edited text');
-      assert.ok(sentTexts.some((s) => s.text.includes('Anti-Edit') && s.text.includes('Original text')));
+      assert.ok(sentTexts.some((s) => s.text.includes('ANTI EDIT') && s.text.includes('Original text')));
       record('passive:antiedit', 'PASS', 'T08:antiedit', 'Captured editedFromText diff in SQLite and notified owner');
 
       // 3. View-once auto-save (ON saves file; OFF skips saving)

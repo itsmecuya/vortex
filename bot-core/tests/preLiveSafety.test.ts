@@ -129,6 +129,8 @@ test('Pre-live safety: 628000000000 placeholder is blocked as BLOCKED_CONFIG acr
         ...DEFAULT_ACCOUNT_CONFIG,
         mode: 'private',
         ownerNumber: '628000000000',
+        ownerDestinationMode: 'OWNER_DM',
+        viewOnceDestinationMode: 'OWNER_DM',
         antiDeleteMode: 'private',
         antiEditEnabled: true,
       },

@@ -291,8 +291,8 @@ test('WhatsAppAccountRuntime: Anti-Delete, Anti-Edit, testOwnerDestination dry-r
       },
     ]);
 
-    const delMsg = sentPayloads.find((p) => p.text.includes('Anti-Delete'));
-    const editMsg = sentPayloads.find((p) => p.text.includes('Anti-Edit'));
+    const delMsg = sentPayloads.find((p) => p.text.includes('ANTI DELETE'));
+    const editMsg = sentPayloads.find((p) => p.text.includes('ANTI EDIT'));
     assert.ok(delMsg && delMsg.jid === '6289988776655@s.whatsapp.net', 'Anti-Delete must route via shared resolver');
     assert.ok(editMsg && editMsg.jid === '6289988776655@s.whatsapp.net', 'Anti-Edit must route via shared resolver');
 

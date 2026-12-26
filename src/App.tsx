@@ -23,6 +23,7 @@ import {
   QrCode,
   ScrollText,
   Search,
+  Send,
   Settings,
   Shield,
   ShieldCheck,
@@ -77,6 +78,7 @@ import { SettingsView } from './components/SettingsView';
 import { FeatureParityView } from './components/FeatureParityView';
 import { AutomationStudioView } from './components/AutomationStudioView';
 import { AutomationCenterView } from './components/AutomationCenterView';
+import { ForwardingCenterView } from './components/ForwardingCenterView';
 import { ContactsGridView } from './components/ContactsGridView';
 import { MediaLibraryView } from './components/MediaLibraryView';
 import { PersonalVaultView } from './components/PersonalVaultView';
@@ -432,6 +434,7 @@ export default function App() {
             autoReadStatus: patch.autoReadStatus,
             autoLikeStatus: patch.autoLikeStatus,
             autoDownloadStatus: patch.autoDownloadStatus,
+            autoForwardEnabled: patch.autoForwardEnabled,
             autoSyncContacts: patch.autoSyncContacts,
             antiCallEnabled: patch.antiCallEnabled,
             reactionCommands: patch.reactionCommands,
@@ -474,6 +477,7 @@ export default function App() {
           { id: 'contacts', labelId: 'Kontak', labelEn: 'Contacts', icon: <Users className="h-4 w-4" /> },
           { id: 'media_library', labelId: 'Galeri Media', labelEn: 'Media Gallery', icon: <Film className="h-4 w-4" /> },
           { id: 'automations', labelId: 'Otomasi', labelEn: 'Automation Studio', icon: <Workflow className="h-4 w-4" /> },
+          { id: 'forwarding', labelId: 'Pusat Penerusan', labelEn: 'Forwarding Center', icon: <Send className="h-4 w-4" /> },
           { id: 'protection', labelId: 'Status & Penerusan', labelEn: 'Status & Forwarding', icon: <ShieldCheck className="h-4 w-4" /> },
           { id: 'vault', labelId: 'Brankas Pribadi', labelEn: 'Personal Vault', icon: <Vault className="h-4 w-4" /> },
           { id: 'commands', labelId: 'Pusat Perintah', labelEn: 'Command Center', icon: <Terminal className="h-4 w-4" /> },
@@ -890,6 +894,16 @@ export default function App() {
               experienceMode={state.experienceMode}
               activeAccount={selectedAccount}
               onRefreshAccounts={() => void refreshBackendState()}
+            />
+          )}
+
+          {route === 'forwarding' && (
+            <ForwardingCenterView
+              language={state.language}
+              accounts={accounts}
+              selectedAccountId={selectedAccountId}
+              onSelectAccount={setSelectedAccountId}
+              onRefreshAccounts={refreshBackendState}
             />
           )}
 

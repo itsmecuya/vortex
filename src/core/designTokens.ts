@@ -82,6 +82,7 @@ export type NavRoute =
   | 'connections'
   | 'inbox'
   | 'automations'
+  | 'forwarding'
   | 'protection'
   | 'vault'
   | 'commands'
@@ -115,6 +116,7 @@ export interface BotRuntimeConfig {
   autoLikeStatus: boolean;
   autoReadStatus: boolean;
   autoDownloadStatus?: boolean;
+  autoForwardEnabled?: boolean;
   autoSyncContacts?: boolean;
   antiCallEnabled: boolean;
   reactionCommands: boolean;
@@ -146,6 +148,7 @@ export const DEFAULT_BOT_CONFIG: BotRuntimeConfig = {
   autoLikeStatus: false,
   autoReadStatus: false,
   autoDownloadStatus: true,
+  autoForwardEnabled: true,
   autoSyncContacts: true,
   antiCallEnabled: false,
   reactionCommands: true,

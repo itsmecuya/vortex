@@ -5,6 +5,7 @@ import {
   Moon,
   QrCode,
   ScrollText,
+  Send,
   Settings,
   ShieldCheck,
   Sun,
@@ -52,6 +53,12 @@ export const MobileQuickActionsSheet: React.FC<MobileQuickActionsSheetProps> = (
     { route: 'automations', label: isId ? 'Otomasi' : 'Automations', icon: <Workflow className="h-4 w-4" /> },
     { route: 'vault', label: 'Vault', icon: <Vault className="h-4 w-4" /> },
     { route: 'logs', label: isId ? 'Log Runtime' : 'Runtime Logs', icon: <ScrollText className="h-4 w-4" /> },
+    {
+      route: 'forwarding',
+      label: isId ? 'Pusat Penerusan' : 'Forwarding Center',
+      icon: <Send className="h-4 w-4" />,
+      wide: true,
+    },
     {
       route: 'protection',
       label: isId ? 'Automation Center' : 'Automation Center',
