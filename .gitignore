@@ -33,4 +33,19 @@ temp/
 .gallery-dl-py/
 bin/gallery-dl
 
+# Android signing keystores & Gradle/build caches (never commit)
+*.jks
+*.keystore
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
+*.apk
+*.aab
 
+# Windows Offline Signer DPAPI vaults & .NET build outputs (never commit)
+*.dpapi
+*.vault.dpapi
+tools/offline-signer/**/bin/
+tools/offline-signer/**/obj/
+tools/offline-signer/publish/
