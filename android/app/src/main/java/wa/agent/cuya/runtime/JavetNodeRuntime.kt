@@ -45,6 +45,30 @@ class JavetNodeRuntime(private val context: Context) {
                 val runtimeDir = AssetExtractor.extractIfNeeded(context)
                 val dataDir = File(context.noBackupFilesDir, "data").apply { mkdirs() }
                 val entryFile = File(runtimeDir, "entry.mjs")
+                val manifestFile = File(runtimeDir, "config/channels.manifest.json")
+                val digestFile = File(runtimeDir, "config/channels.manifest.sha256")
+                val sigFile = File(runtimeDir, "config/channels.manifest.sig")
+
+                // Native Android fail-closed verification BEFORE launching embedded Node.js runtime.
+                // Never touches or deletes dataDir, sessions, WAL/SHM, or archives on verification failure.
+                if (!manifestFile.exists() || !digestFile.exists() || !sigFile.exists()) {
+                    Log.e(
+                        TAG,
+                        "CHANNEL_INTEGRITY_INVALID: Missing bundled channel manifest, digest, or signature inside bot-runtime/config. Blocking runtime start."
+                    )
+                    return@Thread
+                }
+                val integrity = wa.agent.cuya.security.ChannelTrustAnchor.verifyCanonicalManifest(
+                    rawManifestJson = manifestFile.readText(Charsets.UTF_8),
+                    signatureBase64 = sigFile.readText(Charsets.UTF_8).trim(),
+                    digestFileContent = digestFile.readText(Charsets.UTF_8),
+                    requireSignature = false
+                )
+                if (!integrity.ok) {
+                    Log.e(TAG, "${integrity.statusLabel}: ${integrity.reason} (blocking runtime start; data preserved).")
+                    return@Thread
+                }
+
                 val masterKey = getOrCreateMasterKey()
 
                 val ffmpegPath = File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
@@ -62,6 +86,7 @@ class JavetNodeRuntime(private val context: Context) {
                     process.env.VORTEX_DATA_DIR = ${quoteJs(dataDir.absolutePath)};
                     process.env.VORTEX_MASTER_KEY = ${quoteJs(masterKey)};
                     process.env.WA_AGENT_ANDROID_SERVICE = '1';
+                    process.env.WA_AGENT_RUNTIME_DIR = ${quoteJs(runtimeDir.absolutePath)};
                     if (${quoteJs(ffmpegPath)}) process.env.FFMPEG_PATH = ${quoteJs(ffmpegPath)};
                     if (${quoteJs(ffprobePath)}) process.env.FFPROBE_PATH = ${quoteJs(ffprobePath)};
                 """.trimIndent()

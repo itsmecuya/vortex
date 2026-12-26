@@ -5,6 +5,7 @@
 - **`teethaking/Vortex-WhatsApp-AI-Bot`**: Used strictly as a behavioral/feature reference during auditing. Because that repository did not ship a `LICENSE` file, **no source code was copied**; command plugins were re-implemented independently in TypeScript.
 - **`@whiskeysockets/baileys`** (MIT): Unofficial WhatsApp Web multi-device socket library.
 - **`com.caoccao.javet:javet-node-android`** (Apache-2.0): Embedded Node.js / V8 runtime for Android.
+- **`com.google.crypto.tink:tink-android`** (Apache-2.0): Pure-Java Ed25519 signature verification across Android API 26–36.
 - **FFmpeg / FFprobe** (LGPL/GPL depending on build configuration): Optional external media binaries for desktop/Android media conversion.
 - **ImageMagick** (Apache-2.0/ImageMagick License): Optional image conversion utility.
 - **`yt-dlp`** (Unlicense): Optional external media downloader; when absent, `.dl`/`.play` honestly report that it is not installed.

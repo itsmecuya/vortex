@@ -12,6 +12,12 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 process.env.PORT = process.env.PORT || '4822';
 process.env.NODE_ENV = 'production';
 process.env.VORTEX_DATA_DIR = process.env.VORTEX_DATA_DIR || path.join(__dirname, 'data');
+try {
+  process.chdir(__dirname);
+} catch {
+  // Some embedded runtimes restrict chdir; server reads WA_AGENT_RUNTIME_DIR when set.
+}
+process.env.WA_AGENT_RUNTIME_DIR = __dirname;
 
 async function boot() {
   const { pathToFileURL } = await import('node:url');

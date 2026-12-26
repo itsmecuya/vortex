@@ -10,3 +10,6 @@
     @android.webkit.JavascriptInterface <methods>;
 }
 
+# Google Tink optional compile-time annotation warnings (Tink ships its own keep rules inside AAR)
+-dontwarn com.google.errorprone.annotations.**
+-dontwarn javax.annotation.**

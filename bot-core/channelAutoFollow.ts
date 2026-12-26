@@ -15,6 +15,7 @@ import { sanitizeErrorMessage } from './logger.ts';
 import {
   verifyChannelIntegrity,
   type ChannelIntegrityResult,
+  type ChannelStatusLabel,
   type VerifyChannelIntegrityOptions,
 } from '../src/security/channelIntegrity.ts';
 
@@ -44,6 +45,16 @@ export interface BaileysNewsletterSocketLike {
   newsletterFollow?: (jid: string) => Promise<unknown>;
 }
 
+export type SchedulerDecision =
+  | 'RUN'
+  | 'SKIP'
+  | 'ABORT'
+  | 'BLOCKED'
+  | 'DEFERRED'
+  | 'RETRY_SCHEDULED'
+  | 'DEDUPLICATED'
+  | 'RESET';
+
 export interface ChannelAuditEntry {
   at: number;
   accountId: string;
@@ -54,6 +65,12 @@ export interface ChannelAuditEntry {
   attempts: number;
   errorCategory: NewsletterErrorCategory | null;
   message: string;
+  event?: string;
+  integrityStatus?: ChannelStatusLabel;
+  schedulerDecision?: SchedulerDecision;
+  retryCount?: number;
+  timeoutMs?: number;
+  durationMs?: number;
 }
 
 export interface ChannelRunItemState {
@@ -183,19 +200,10 @@ export function classifyNewsletterError(err: unknown): {
     return { category: 'permission', retryable: false, message };
   }
   if (
-    lower.includes('logged out') ||
-    lower.includes('bad session') ||
-    lower.includes('not connected') ||
-    lower.includes('connection closed') ||
-    lower.includes('socket') ||
-    statusCode === 428
-  ) {
-    return { category: 'account_state', retryable: false, message };
-  }
-  if (
     lower.includes('econnreset') ||
     lower.includes('enotfound') ||
     lower.includes('eai_again') ||
+    lower.includes('socket hang up') ||
     lower.includes('network') ||
     lower.includes('unavailable') ||
     statusCode === 502 ||
@@ -204,6 +212,19 @@ export function classifyNewsletterError(err: unknown): {
     return { category: 'network', retryable: true, message };
   }
   if (
+    lower.includes('logged out') ||
+    lower.includes('bad session') ||
+    lower.includes('not connected') ||
+    lower.includes('connection closed') ||
+    lower.includes('socket closed') ||
+    lower.includes('socket not open') ||
+    statusCode === 428
+  ) {
+    return { category: 'account_state', retryable: false, message };
+  }
+  if (
+    lower.includes('is not valid json') ||
+    lower.includes('unexpected token') ||
     lower.includes('unexpected response') ||
     lower.includes('graphql') ||
     lower.includes('json') ||
@@ -212,7 +233,17 @@ export function classifyNewsletterError(err: unknown): {
     lower.includes('protocol') ||
     statusCode === 400
   ) {
-    return { category: 'protocol', retryable: false, message };
+    let readable = message;
+    if (lower.includes('is not valid json') && /[\u0000-\u001f]/.test(message)) {
+      const cleanedSample = message.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+      const hint = /non_exis/i.test(cleanedSample)
+        ? 'WhatsApp w:mex returned binary payload containing "NON_EXISTENT"'
+        : /not\s*allo/i.test(cleanedSample)
+          ? 'WhatsApp w:mex returned binary payload containing "Not Allowed"'
+          : 'WhatsApp w:mex returned a non-JSON binary payload';
+      readable = `${hint}; Baileys executeWMexQuery expected UTF-8 JSON (refusing blind follow).`;
+    }
+    return { category: 'protocol', retryable: false, message: readable };
   }
   return { category: 'unknown', retryable: false, message };
 }
@@ -328,9 +359,27 @@ export function extractSubscriptionStateFromMetadata(raw: unknown): {
     };
   }
 
-  const threadMeta = parsed.data.thread_metadata as { name?: { text?: unknown } | null } | undefined;
-  const fetchedName = typeof threadMeta?.name?.text === 'string' ? threadMeta.name.text.trim() : null;
-  const viewerMeta = parsed.data.viewer_metadata as { role?: unknown } | undefined;
+  // Unwrap Baileys nested `{ result: { id, thread_metadata, viewer_metadata } }` shape if present
+  let payload: Record<string, unknown> = parsed.data;
+  if (
+    !('viewer_metadata' in payload) &&
+    payload.result &&
+    typeof payload.result === 'object' &&
+    !Array.isArray(payload.result)
+  ) {
+    payload = payload.result as Record<string, unknown>;
+  }
+
+  const threadMeta = payload.thread_metadata as { name?: { text?: unknown } | string | null } | undefined;
+  const fetchedName =
+    typeof threadMeta?.name === 'string'
+      ? threadMeta.name.trim()
+      : typeof threadMeta?.name?.text === 'string'
+        ? threadMeta.name.text.trim()
+        : typeof payload.name === 'string'
+          ? payload.name.trim()
+          : null;
+  const viewerMeta = payload.viewer_metadata as { role?: unknown } | null | undefined;
   const rawRole = typeof viewerMeta?.role === 'string' ? viewerMeta.role.trim().toUpperCase() : '';
 
   if (SUBSCRIBED_ROLES.has(rawRole)) {
@@ -398,7 +447,7 @@ export async function runOfficialChannelAutoFollow(
 
   // FAIL-CLOSED: Integrity must pass BEFORE any metadata inspection or follow operation!
   if (!integrity.ok) {
-    const blockedMsg = `${integrity.code}: ${integrity.reason}`;
+    const blockedMsg = sanitizeErrorMessage(`${integrity.code}: ${integrity.reason}`);
     opts.onLog?.('ERROR', `Auto Follow blocked for ${opts.accountId} (${blockedMsg})`);
     const prevKeys = opts.previousStates ? [...opts.previousStates.keys()] : [];
     const displayJids = prevKeys.length > 0 ? prevKeys : ['integrity-manifest'];
@@ -421,11 +470,16 @@ export async function runOfficialChannelAutoFollow(
       auditEntries.push({
         at: startedAt,
         accountId: opts.accountId,
+        event: 'integrity_blocked',
         trigger: opts.trigger,
         channelJid: jid,
         status: 'BLOCKED_INTEGRITY',
+        integrityStatus: integrity.statusLabel,
+        schedulerDecision: 'BLOCKED',
         viewerRole: null,
         attempts: state.attempts,
+        retryCount: 0,
+        timeoutMs,
         errorCategory: 'protocol',
         message: blockedMsg,
       });
@@ -443,12 +497,31 @@ export async function runOfficialChannelAutoFollow(
     };
   }
 
+  auditEntries.push({
+    at: startedAt,
+    accountId: opts.accountId,
+    event: 'scheduler_start',
+    trigger: opts.trigger,
+    channelJid: 'lifecycle',
+    status: 'FOLLOWING',
+    integrityStatus: integrity.statusLabel,
+    schedulerDecision: 'RUN',
+    viewerRole: null,
+    attempts: 0,
+    retryCount: 0,
+    timeoutMs,
+    errorCategory: null,
+    message: `Auto Follow started (trigger=${opts.trigger}, integrity=${integrity.statusLabel}, channels=${integrity.channels.length}, maxRetries=${maxRetries}).`,
+  });
+
   let aborted = false;
+  let abortReason: string | null = null;
   const channels = integrity.channels;
 
   for (let i = 0; i < channels.length; i += 1) {
     if (!opts.socket || !opts.isActive()) {
       aborted = true;
+      abortReason = !opts.socket ? 'socket_missing' : 'socket_inactive_or_replaced';
       break;
     }
 
@@ -485,13 +558,18 @@ export async function runOfficialChannelAutoFollow(
       auditEntries.push({
         at: Date.now(),
         accountId: opts.accountId,
+        event: status === 'FOLLOWED' ? 'channel_follow' : 'channel_check',
         trigger: opts.trigger,
         channelJid: jid,
         status,
+        integrityStatus: integrity.statusLabel,
+        schedulerDecision: 'RUN',
         viewerRole,
         attempts,
+        retryCount,
+        timeoutMs,
         errorCategory,
-        message: logMessage,
+        message: sanitizeErrorMessage(logMessage),
       });
       opts.onPersistState?.({
         channelJid: jid,
@@ -520,6 +598,7 @@ export async function runOfficialChannelAutoFollow(
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
       if (!opts.isActive()) {
         aborted = true;
+        abortReason = 'socket_inactive_or_replaced';
         break;
       }
       try {
@@ -594,6 +673,7 @@ export async function runOfficialChannelAutoFollow(
     // Step 2: Confirmed UNSUBSCRIBED (e.g., GUEST) — perform follow with retry & timeout
     if (!opts.isActive()) {
       aborted = true;
+      abortReason = 'socket_inactive_or_replaced';
       break;
     }
     if (typeof opts.socket.newsletterFollow !== 'function') {
@@ -616,6 +696,7 @@ export async function runOfficialChannelAutoFollow(
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
       if (!opts.isActive()) {
         aborted = true;
+        abortReason = 'socket_inactive_or_replaced';
         break;
       }
       attempts += 1;
@@ -692,12 +773,59 @@ export async function runOfficialChannelAutoFollow(
     }
   }
 
+  const finishedAt = Date.now();
+  const durationMs = Math.max(0, finishedAt - startedAt);
+  if (aborted) {
+    auditEntries.push({
+      at: finishedAt,
+      accountId: opts.accountId,
+      event: 'channel_abort',
+      trigger: opts.trigger,
+      channelJid: 'lifecycle',
+      status: 'UNKNOWN',
+      integrityStatus: integrity.statusLabel,
+      schedulerDecision: 'ABORT',
+      viewerRole: null,
+      attempts: 0,
+      timeoutMs,
+      durationMs,
+      errorCategory: 'account_state',
+      message: `Auto Follow aborted (${abortReason ?? 'socket_inactive_or_replaced'}) after ${items.length}/${channels.length} channels.`,
+    });
+  } else {
+    auditEntries.push({
+      at: finishedAt,
+      accountId: opts.accountId,
+      event: 'scheduler_complete',
+      trigger: opts.trigger,
+      channelJid: 'lifecycle',
+      status:
+        counts.BLOCKED_INTEGRITY > 0
+          ? 'BLOCKED_INTEGRITY'
+          : counts.FAILED > 0
+            ? 'FAILED'
+            : counts.UNKNOWN > 0
+              ? 'UNKNOWN'
+              : counts.FOLLOWED > 0
+                ? 'FOLLOWED'
+                : 'ALREADY_FOLLOWED',
+      integrityStatus: integrity.statusLabel,
+      schedulerDecision: 'RUN',
+      viewerRole: null,
+      attempts: 0,
+      timeoutMs,
+      durationMs,
+      errorCategory: counts.FAILED > 0 ? 'unknown' : null,
+      message: `Auto Follow completed (${opts.trigger}, integrity=${integrity.statusLabel}, duration=${durationMs}ms): FOLLOWED=${counts.FOLLOWED}, ALREADY_FOLLOWED=${counts.ALREADY_FOLLOWED}, UNKNOWN=${counts.UNKNOWN}, FAILED=${counts.FAILED}, BLOCKED=${counts.BLOCKED_INTEGRITY}.`,
+    });
+  }
+
   return {
     accountId: opts.accountId,
     trigger: opts.trigger,
     integrity,
     startedAt,
-    finishedAt: Date.now(),
+    finishedAt,
     aborted,
     counts,
     items,

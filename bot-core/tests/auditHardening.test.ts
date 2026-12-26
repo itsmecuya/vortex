@@ -36,6 +36,9 @@ test('Secret scanner: pinned upstream protococktail token passes only in exact p
     okZip.file('AndroidManifest.xml', '<manifest/>');
     okZip.file('classes.dex', 'dex');
     okZip.file('assets/bot-runtime/entry.mjs', 'export {};');
+    okZip.file('assets/bot-runtime/config/channels.manifest.json', fs.readFileSync(path.resolve(process.cwd(), 'config/channels.manifest.json'), 'utf8'));
+    okZip.file('assets/bot-runtime/config/channels.manifest.sha256', fs.readFileSync(path.resolve(process.cwd(), 'config/channels.manifest.sha256'), 'utf8'));
+    okZip.file('assets/bot-runtime/config/channels.manifest.sig', fs.readFileSync(path.resolve(process.cwd(), 'config/channels.manifest.sig'), 'utf8'));
     okZip.file(
       'assets/bot-runtime/node_modules/protococktail/data/binary.json',
       JSON.stringify({ doubleByteTokens: [[], [], [token]] })

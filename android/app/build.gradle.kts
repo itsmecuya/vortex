@@ -83,4 +83,7 @@ dependencies {
 
     // Embedded Node.js runtime via Javet Node Android (4.1.4 publishes .aar on Maven Central and adds 16 KB alignment)
     implementation("com.caoccao.javet:javet-node-android:4.1.4")
+
+    // Official pure-Java Ed25519 verification on Android API 26–36 (Apache-2.0, zero native .so / 16 KB safe)
+    implementation("com.google.crypto.tink:tink-android:1.24.0")
 }

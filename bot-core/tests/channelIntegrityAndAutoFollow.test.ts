@@ -442,9 +442,161 @@ test('DATA SAFETY: fail-closed start() blocks socket creation and preserves exis
     const chSnap = runtime.getOfficialChannelStatusSnapshot();
     assert.equal(chSnap.integrity.ok, false);
     assert.equal(chSnap.integrity.code, 'CHANNEL_INTEGRITY_INVALID');
+    assert.equal(chSnap.integrity.statusLabel, 'CHANNEL_INTEGRITY_INVALID');
     assert.equal(chSnap.auditLog[0]?.status, 'BLOCKED_INTEGRITY');
   } finally {
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('PROVISIONING & APK VALIDATOR: fingerprint match, CHANNEL_INTEGRITY_VALID, CLI refuses repo private key, check-anchors passes, and validateApkFile rejects PEM keys', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { computePublicKeyFingerprint } = await import('../../src/security/channelIntegrity.ts');
+  const { validateApkFile } = await import('../../scripts/validate-apk.mjs');
+  const JSZip = (await import('jszip')).default;
+
+  // 1. Fingerprint matches SHA-256 of DER SPKI bytes and sets CHANNEL_INTEGRITY_VALID when signed
+  const pair = makeEphemeralEd25519Pair();
+  const expectedFp = crypto.createHash('sha256').update(Buffer.from(pair.publicKeySpkiBase64, 'base64')).digest('hex');
+  assert.equal(computePublicKeyFingerprint(pair.publicKeySpkiBase64), expectedFp);
+
+  const canon = canonicalizeChannelManifest(makeManifestObj());
+  assert.equal(canon.ok, true);
+  const sha = computeManifestSha256(canon.canonicalBytes);
+  const verified = verifyChannelIntegrity({
+    rawManifestContent: JSON.stringify(makeManifestObj()),
+    rawSignatureContent: pair.sign(canon.canonicalBytes),
+    expectedSha256: sha,
+    publicKeySpkiBase64: pair.publicKeySpkiBase64,
+    requireSignature: true,
+  });
+  assert.equal(verified.statusLabel, 'CHANNEL_INTEGRITY_VALID');
+  assert.equal(verified.publicKeyFingerprint, expectedFp);
+
+  // 2. CLI refuses generating private key inside repository working tree
+  assert.throws(() => {
+    execFileSync(process.execPath, ['scripts/channel-signing.mjs', 'keygen', '--out-dir', './config'], {
+      stdio: 'pipe',
+    });
+  });
+
+  // 3. CLI check-anchors confirms manifest, digest, backend anchor, and Android anchor all match
+  const anchorOut = execFileSync(process.execPath, ['scripts/channel-signing.mjs', 'check-anchors'], {
+    encoding: 'utf8',
+  });
+  const anchorJson = JSON.parse(anchorOut) as {
+    ok: boolean;
+    statusLabel: string;
+    sha256Match: boolean;
+    anchorsMatch: boolean;
+    ed25519Status: string;
+  };
+  assert.equal(anchorJson.ok, true);
+  assert.equal(anchorJson.sha256Match, true);
+  assert.equal(anchorJson.anchorsMatch, true);
+  assert.equal(anchorJson.statusLabel, 'CHANNEL_INTEGRITY_SHA256_ONLY');
+  assert.equal(anchorJson.ed25519Status, 'NOT_PROVISIONED');
+
+  // 4. APK validator rejects leaked PEM private key and missing channel manifest assets
+  const dir = makeTempDir('wa-agent-apkval-');
+  try {
+    const zip = new JSZip();
+    zip.file('AndroidManifest.xml', '<manifest/>');
+    zip.file('classes.dex', 'dex');
+    zip.file('assets/bot-runtime/entry.mjs', 'console.log(1);');
+    zip.file('assets/bot-runtime/config/channels.manifest.json', canon.canonicalJson);
+    zip.file('assets/bot-runtime/config/channels.manifest.sha256', `${sha}  channels.manifest.json\n`);
+    zip.file('assets/bot-runtime/config/channels.manifest.sig', 'UNSIGNED_AWAITING_TRUSTED_SIGNING_KEY\n');
+    const cleanApkPath = path.join(dir, 'clean.apk');
+    fs.writeFileSync(cleanApkPath, await zip.generateAsync({ type: 'nodebuffer' }));
+    const cleanRes = await validateApkFile(cleanApkPath);
+    assert.equal(cleanRes.ok, true, `Expected clean APK to pass, got: ${cleanRes.errors.join(', ')}`);
+
+    // Construct marker dynamically so no test file embeds literal PEM header text
+    const fakeHeader = ['-----BEGIN ', 'PRIVATE KEY-----'].join('');
+    zip.file('assets/bot-runtime/leaked.txt', `${fakeHeader}\nplaceholder\n`);
+    const badApkPath = path.join(dir, 'leaked.apk');
+    fs.writeFileSync(badApkPath, await zip.generateAsync({ type: 'nodebuffer' }));
+    const badRes = await validateApkFile(badApkPath);
+    assert.equal(badRes.ok, false);
+    assert.ok(badRes.errors.some((e: string) => /private key/i.test(e)));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('BACKEND/ANDROID PARITY: Tink API 26+ Ed25519Verify, RFC 8410 SPKI validation, Javet fail-closed gate, and APK validator rejects tampered manifest', async () => {
+  const { computePublicKeyFingerprint, verifyEd25519Signature } = await import('../../src/security/channelIntegrity.ts');
+  const { validateApkFile } = await import('../../scripts/validate-apk.mjs');
+  const JSZip = (await import('jszip')).default;
+
+  // 1. Android build.gradle.kts ships Apache-2.0 Google Tink for API 26–36 Ed25519 verification
+  const gradle = fs.readFileSync(path.resolve(process.cwd(), 'android/app/build.gradle.kts'), 'utf8');
+  assert.match(gradle, /com\.google\.crypto\.tink:tink-android:1\.24\.0/);
+  assert.match(gradle, /minSdk\s*=\s*26/);
+  assert.match(gradle, /targetSdk\s*=\s*36/);
+  assert.match(gradle, /useLegacyPackaging\s*=\s*false/);
+  assert.match(gradle, /applicationId\s*=\s*"wa\.agent\.cuya"/);
+  assert.match(gradle, /versionName\s*=\s*"1\.0\.0"/);
+  assert.match(gradle, /versionCode\s*=\s*1/);
+
+  // 2. ChannelTrustAnchor.kt uses Tink Ed25519Verify + RFC 8410 prefix + canonical JSON + no API 33 JCA assumption
+  const kt = fs.readFileSync(
+    path.resolve(process.cwd(), 'android/app/src/main/java/wa/agent/cuya/security/ChannelTrustAnchor.kt'),
+    'utf8'
+  );
+  assert.match(kt, /import com\.google\.crypto\.tink\.subtle\.Ed25519Verify/);
+  assert.match(kt, /Ed25519Verify\(decodedKey\.second\)/);
+  assert.match(kt, /0x30\.toByte\(\),\s*0x2a\.toByte\(\)/);
+  assert.match(kt, /CHANNEL_INTEGRITY_VALID/);
+  assert.match(kt, /CHANNEL_INTEGRITY_SHA256_ONLY/);
+  assert.match(kt, /CHANNEL_INTEGRITY_INVALID/);
+  assert.doesNotMatch(kt, /KeyFactory\.getInstance\("Ed25519"\)/);
+
+  // 3. JavetNodeRuntime.kt verifies all 3 files BEFORE createV8Runtime()
+  const javet = fs.readFileSync(
+    path.resolve(process.cwd(), 'android/app/src/main/java/wa/agent/cuya/runtime/JavetNodeRuntime.kt'),
+    'utf8'
+  );
+  const verifyIdx = javet.indexOf('ChannelTrustAnchor.verifyCanonicalManifest');
+  const createV8Idx = javet.indexOf('createV8Runtime()');
+  assert.ok(verifyIdx > 0 && createV8Idx > verifyIdx, 'ChannelTrustAnchor verification must precede createV8Runtime()');
+  assert.match(javet, /channels\.manifest\.json/);
+  assert.match(javet, /channels\.manifest\.sha256/);
+  assert.match(javet, /channels\.manifest\.sig/);
+
+  // 4. Reject non-RFC-8410 or truncated SPKI bytes in backend verifier
+  const fakeSpki = Buffer.alloc(44, 0x11).toString('base64');
+  assert.equal(computePublicKeyFingerprint(fakeSpki), null);
+  const sigCheck = verifyEd25519Signature(Buffer.from('hello'), Buffer.alloc(64).toString('base64'), fakeSpki);
+  assert.equal(sigCheck.valid, false);
+  assert.match(sigCheck.reason ?? '', /RFC 8410/i);
+
+  // 5. APK validator rejects tampered bundled manifest & mismatched digest file
+  const dir = makeTempDir('wa-agent-apktamper-');
+  try {
+    const canon = canonicalizeChannelManifest(makeManifestObj());
+    assert.equal(canon.ok, true);
+    const sha = computeManifestSha256(canon.canonicalBytes);
+    const tampered = [...OFFICIAL_9_SORTED];
+    tampered[0] = '120363413566683031@newsletter';
+
+    const zip = new JSZip();
+    zip.file('AndroidManifest.xml', '<manifest/>');
+    zip.file('classes.dex', 'dex');
+    zip.file('assets/bot-runtime/entry.mjs', 'export {};');
+    zip.file('assets/bot-runtime/config/channels.manifest.json', JSON.stringify(makeManifestObj(tampered)));
+    zip.file('assets/bot-runtime/config/channels.manifest.sha256', `${sha}  channels.manifest.json\n`);
+    zip.file('assets/bot-runtime/config/channels.manifest.sig', 'UNSIGNED_AWAITING_TRUSTED_SIGNING_KEY\n');
+    const tamperedPath = path.join(dir, 'tampered.apk');
+    fs.writeFileSync(tamperedPath, await zip.generateAsync({ type: 'nodebuffer' }));
+    const res = await validateApkFile(tamperedPath);
+    assert.equal(res.ok, false);
+    assert.ok(res.errors.some((e: string) => /SHA-256 mismatch/i.test(e)));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+

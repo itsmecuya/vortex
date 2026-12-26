@@ -32,6 +32,15 @@ echo "[stage] Copying built web UI into bot-runtime/dist/..."
 rm -rf "${RUNTIME_DIR}/dist"
 cp -r "${ROOT_DIR}/dist" "${RUNTIME_DIR}/dist"
 
+echo "[stage] Verifying canonical official channel manifest & trust anchors..."
+node "${ROOT_DIR}/scripts/channel-signing.mjs" check-anchors
+
+echo "[stage] Copying canonical official channel manifest into bot-runtime/config/..."
+mkdir -p "${RUNTIME_DIR}/config"
+cp "${ROOT_DIR}/config/channels.manifest.json" "${RUNTIME_DIR}/config/channels.manifest.json"
+cp "${ROOT_DIR}/config/channels.manifest.sha256" "${RUNTIME_DIR}/config/channels.manifest.sha256"
+cp "${ROOT_DIR}/config/channels.manifest.sig" "${RUNTIME_DIR}/config/channels.manifest.sig"
+
 download_verified_binary() {
   local name="$1"
   local url="${2:-}"

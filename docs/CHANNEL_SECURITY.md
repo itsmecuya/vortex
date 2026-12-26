@@ -93,15 +93,32 @@ Run these commands locally **outside** the repository tree for the private key d
    - Update `config/channels.manifest.sha256`, `PINNED_MANIFEST_SHA256` in `src/security/channelPublicKey.ts`, and `PINNED_MANIFEST_SHA256` in `ChannelTrustAnchor.kt`.
 4. **Sign the canonical manifest offline:**
    ```bash
-   node scripts/channel-signing.mjs sign --private-key ~/secure-wa-agent-keys/channel-manifest-private.pem
+   node scripts/channel-signing.mjs sign --private-key ~/secure-wa-agent-keys/wa-agent-channel-ed25519.private.pem
    ```
-5. **Verify the signature locally:**
+5. **Verify the signature & cross-check backend + Android trust anchors:**
    ```bash
-   node scripts/channel-signing.mjs verify --public-key ~/secure-wa-agent-keys/channel-manifest-public.spki.b64
+   node scripts/channel-signing.mjs verify --public-key-file ~/secure-wa-agent-keys/wa-agent-channel-ed25519.public.spki.b64 --require-signature
+   node scripts/channel-signing.mjs check-anchors
    ```
-6. Run the full test suite before building a signed release APK.
+   Confirm `statusLabel` reports `CHANNEL_INTEGRITY_VALID` and `anchorsMatch: true`.
+6. Run `npm run lint`, `npm test`, and `npm run build` before building a signed release APK.
 
 ## 6. Trust Boundaries & Limitations
 
 - Source-level SHA-256 and Ed25519 verification protect against corrupted manifests, tampered configuration files, accidental ID edits, and unauthorized replacements of `config/channels.manifest.json`.
 - If an attacker obtains full write access to modify **both** the compiled application binary and its embedded public key anchor, source-level checks alone cannot defeat them. Release-grade tamper resistance requires **Android APK signing (v2/v3 keystore)** and trusted distribution channels in addition to Ed25519 manifest signing.
+- On Android, `ChannelTrustAnchor.kt` uses **Google Tink** (`com.google.crypto.tink:tink-android:1.24.0`, Apache-2.0, pure Java, zero native `.so`) `Ed25519Verify`, providing full Ed25519 verification across **all supported Android versions (API 26–36)** with exact 44-byte RFC 8410 DER SPKI validation and identical canonical JSON serialization as the backend.
+- `scripts/fetch-android-binaries.sh` runs `node scripts/channel-signing.mjs check-anchors` and stages `config/channels.manifest.{json,sha256,sig}` into `assets/bot-runtime/config/`.
+- `scripts/validate-apk.mjs` verifies the presence **and cryptographic integrity** of all three bundled manifest files and rejects any accidentally bundled PEM private keys.
+- Debug and release Android builds compile the exact same `ChannelTrustAnchor.kt` and bundle the exact same manifest assets with zero debug bypass.
+- **Offline provisioning & terminal note:** Standard cross-platform offline Ed25519 signing requires running `scripts/channel-signing.mjs` locally (in a trusted terminal outside the repository or equivalent offline HSM/signing tool). There is no built-in non-terminal GUI inside AI Studio that can safely store or protect a private signing key without sending secrets into a cloud workspace, so offline key generation should remain strictly on your trusted local machine.
+
+## 7. Safe LIVE Verification Procedure (Requires Explicit User Approval)
+
+1. Complete offline Ed25519 provisioning so `check-anchors` reports `CHANNEL_INTEGRITY_VALID`.
+2. Build and install the APK on a dedicated test Android device (do **not** reset existing WhatsApp sessions or databases).
+3. Open **Automation Center → Official Channels** and verify `SHA-256` + `Ed25519 Key Fingerprint` display `CHANNEL_INTEGRITY_VALID`.
+4. Confirm initial pairing triggers **one** automatic check across all 9 channels (skipping already-followed channels, following only confirmed `GUEST`/`NON_SUBSCRIBER` channels, leaving `UNKNOWN` untouched).
+5. Manually unfollow **1** test channel in WhatsApp, trigger a reconnect (e.g., toggle airplane mode), and verify only that channel transitions back to `FOLLOWED` while the other 8 stay `ALREADY_FOLLOWED`.
+6. Inspect the Recent Audit Log to verify zero duplicate follow executions and zero changes to `readReceiptPolicy: never`.
+

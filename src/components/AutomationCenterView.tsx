@@ -1046,8 +1046,8 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
                   {!integrityOk
                     ? 'CHANNEL_INTEGRITY_INVALID'
                     : integrity?.ed25519Active
-                      ? 'SHA-256 + Ed25519'
-                      : 'SHA-256 (Ed25519 awaiting key)'}
+                      ? 'CHANNEL_INTEGRITY_VALID'
+                      : 'CHANNEL_INTEGRITY_SHA256_ONLY'}
                 </StatusPill>
               </div>
             </div>
@@ -1061,6 +1061,23 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
               </div>
             )}
 
+            {integrityOk && !integrity?.ed25519Active && (
+              <div className="rounded-xl px-3.5 py-2.5 bg-[var(--md-surface-container-low)] border border-[var(--lg-glass-border)] text-xs text-[var(--md-on-surface-variant)] space-y-1">
+                <div>
+                  <strong>{isId ? 'Kebijakan Aktif:' : 'Active Policy:'}</strong>{' '}
+                  <code>CHANNEL_INTEGRITY_SHA256_ONLY</code>{' '}
+                  {isId
+                    ? '(manifest kanonis 9 saluran & SHA-256 cocok dengan trust anchor; tanda tangan Ed25519 belum diprovisioning).'
+                    : '(canonical 9-channel manifest & SHA-256 match trust anchor; Ed25519 signature not yet provisioned).'}
+                </div>
+                <div className="text-[11px] text-[var(--md-on-surface-muted)]">
+                  {isId
+                    ? 'Verifikasi fail-closed tetap aktif: manifest yang diubah/rusak (CHANNEL_INTEGRITY_INVALID) atau mode strict Ed25519 selalu diblokir. Status subscription UNKNOWN tidak pernah memicu follow membabi buta.'
+                    : 'Fail-closed verification remains active: tampered/invalid manifests (CHANNEL_INTEGRITY_INVALID) or strict Ed25519 mode always block. UNKNOWN subscription status never triggers blind follow.'}
+                </div>
+              </div>
+            )}
+
             <div className="space-y-1">
               <p className="text-xs text-[var(--md-on-surface-variant)] leading-relaxed">
                 {channelsData?.policy.sourceNote}
@@ -1071,6 +1088,11 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
               {integrity?.sha256 && (
                 <div className="text-[11px] font-mono text-[var(--md-on-surface-muted)] break-all">
                   Manifest SHA-256: {integrity.sha256}
+                </div>
+              )}
+              {integrity?.publicKeyFingerprint && (
+                <div className="text-[11px] font-mono text-[var(--md-on-surface-muted)] break-all">
+                  Ed25519 Key Fingerprint: {integrity.publicKeyFingerprint}
                 </div>
               )}
             </div>
@@ -1163,17 +1185,37 @@ export const AutomationCenterView: React.FC<AutomationCenterViewProps> = ({
                 <div className="text-xs font-semibold text-[var(--md-on-surface)]">
                   {isId ? 'Audit Log Terbaru' : 'Recent Audit Log'}
                 </div>
-                <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
-                  {[...channelsData.auditLog].reverse().slice(0, 15).map((entry, idx) => (
-                    <div
-                      key={`${entry.at}-${entry.channelJid}-${idx}`}
-                      className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono px-2 py-1 rounded-lg bg-[var(--md-surface-container-low)] text-[var(--md-on-surface-variant)]"
-                    >
-                      <span className="truncate">{entry.channelJid} · {entry.trigger}</span>
-                      <span className="truncate">{entry.status}{entry.errorCategory ? ` (${entry.errorCategory})` : ''}</span>
-                      <span>{formatTs(entry.at)}</span>
-                    </div>
-                  ))}
+                <div className="max-h-52 overflow-y-auto space-y-1 pr-1">
+                  {[...channelsData.auditLog].reverse().slice(0, 20).map((entry, idx) => {
+                    const meta = entry as typeof entry & {
+                      event?: string;
+                      schedulerDecision?: string;
+                      integrityStatus?: string;
+                    };
+                    return (
+                      <div
+                        key={`${entry.at}-${entry.channelJid}-${idx}`}
+                        className="flex flex-col gap-0.5 text-[10px] font-mono px-2.5 py-1.5 rounded-lg bg-[var(--md-surface-container-low)] text-[var(--md-on-surface-variant)]"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="truncate font-semibold">
+                            {meta.event ? `${meta.event} · ` : ''}{entry.channelJid} · {entry.trigger}
+                          </span>
+                          <span className="truncate">
+                            {meta.schedulerDecision ? `[${meta.schedulerDecision}] ` : ''}
+                            {entry.status}{entry.errorCategory ? ` (${entry.errorCategory})` : ''}
+                            {meta.integrityStatus ? ` · ${meta.integrityStatus}` : ''}
+                          </span>
+                          <span>{formatTs(entry.at)}</span>
+                        </div>
+                        {entry.message && (
+                          <div className="text-[10px] text-[var(--md-on-surface-muted)] break-words">
+                            {entry.message}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}

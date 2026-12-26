@@ -601,7 +601,18 @@ export class WhatsAppAccountRuntime {
   private readonly businessHoursLastFired = new Map<string, number>();
   private readonly avatarInFlight = new Map<string, Promise<{ url: string | null; status: AvatarStatus }>>();
   private startupNotifiedInSession = false;
-  private channelFollowInFlight: Promise<ChannelReconcileSummary | null> | null = null;
+  private channelFollowInFlight: {
+    jobId: string;
+    generation: number;
+    sock: WASocket;
+    trigger: AutoFollowTrigger;
+    startedAt: number;
+    promise: Promise<ChannelReconcileSummary | null>;
+  } | null = null;
+  private channelFollowRetryTimer: NodeJS.Timeout | null = null;
+  private channelFollowSessionRetries = 0;
+  private readonly maxChannelFollowSessionRetries = 3;
+  private channelFollowJobSeq = 0;
   private lastChannelIntegrity: ChannelIntegrityResult | null = null;
   private channelRunSummary: ChannelReconcileSummary | null = null;
   private channelAuditLog: ChannelAuditEntry[] = [];
@@ -612,6 +623,7 @@ export class WhatsAppAccountRuntime {
     timeoutMs?: number;
     maxRetries?: number;
     backoffBaseMs?: number;
+    retryScheduleBaseMs?: number;
     sleepFn?: (ms: number) => Promise<void>;
   };
   private readonly mediaDownloader?: (waMsg: WAMessage) => Promise<Buffer>;
@@ -634,6 +646,7 @@ export class WhatsAppAccountRuntime {
       timeoutMs?: number;
       maxRetries?: number;
       backoffBaseMs?: number;
+      retryScheduleBaseMs?: number;
       sleepFn?: (ms: number) => Promise<void>;
     };
   }) {
@@ -650,7 +663,7 @@ export class WhatsAppAccountRuntime {
     const accountDir = resolveSafeSubpath(this.db.dataDir, 'accounts', this.accountId);
     this.msgCache = new AccountMessageCache(accountDir);
     this.voCache = new ViewOnceCache(accountDir);
-    // Hydrate persisted desiredState and recovery history from SQLite
+    // Hydrate persisted desiredState, recovery history, and non-sensitive channel audit logs from SQLite
     const persisted = this.db.getAccount(this.accountId);
     if (persisted) {
       this.desiredState = persisted.desiredState;
@@ -658,6 +671,14 @@ export class WhatsAppAccountRuntime {
       this.lastDisconnectReason = persisted.lastDisconnectReason;
       this.reconnectAttempts = persisted.retryCount;
       this.reconnectHistory = persisted.recoveryHistory.slice(0, MAX_RECONNECT_HISTORY);
+    }
+    try {
+      const persistedAudit = this.db.listChannelAuditLogs?.(this.accountId, 200);
+      if (Array.isArray(persistedAudit) && persistedAudit.length > 0) {
+        this.channelAuditLog = persistedAudit as ChannelAuditEntry[];
+      }
+    } catch {
+      // ignore if table not yet available
     }
   }
 
@@ -1333,6 +1354,7 @@ export class WhatsAppAccountRuntime {
       this.sock = null;
       this.socketGeneration += 1;
       this.startInFlight = null;
+      this.clearStaleChannelFollowLock('network_recovery');
       this.cleanupSocket(oldSock);
       void this.start({ resetCrashLock: true, persistDesired: false });
       return;
@@ -1455,10 +1477,74 @@ export class WhatsAppAccountRuntime {
     }
   }
 
+  private clearChannelFollowRetryTimer(): void {
+    if (this.channelFollowRetryTimer) {
+      clearTimeout(this.channelFollowRetryTimer);
+      this.channelFollowRetryTimer = null;
+    }
+  }
+
+  private clearStaleChannelFollowLock(reason: string): void {
+    if (!this.channelFollowInFlight) return;
+    const stale = this.channelFollowInFlight;
+    this.channelFollowInFlight = null;
+    this.appendChannelAudit([
+      {
+        at: Date.now(),
+        accountId: this.accountId,
+        event: 'stale_lock_cleared',
+        trigger: stale.trigger,
+        channelJid: 'lifecycle',
+        status: 'UNKNOWN',
+        integrityStatus: this.lastChannelIntegrity?.statusLabel,
+        schedulerDecision: 'RESET',
+        viewerRole: null,
+        attempts: 0,
+        errorCategory: 'account_state',
+        message: `Cleared stale Auto Follow lock (${stale.jobId}, gen=${stale.generation}) due to ${reason}.`,
+      },
+    ]);
+  }
+
+  private resetChannelLifecycleForLogout(reason: string): void {
+    this.hasOpenedInProcess = false;
+    this.startupNotifiedInSession = false;
+    this.channelFollowSessionRetries = 0;
+    this.channelRunSummary = null;
+    this.clearChannelFollowRetryTimer();
+    this.clearStaleChannelFollowLock(reason);
+    let resetCount = 0;
+    try {
+      resetCount = this.db.resetChannelFollowStatesForRepairing(
+        this.accountId,
+        `Session logged out (${reason}); awaiting fresh verification after re-pairing.`
+      );
+    } catch {
+      // Non-destructive best effort; keep account & archive untouched.
+    }
+    this.appendChannelAudit([
+      {
+        at: Date.now(),
+        accountId: this.accountId,
+        event: 'logout_reset',
+        trigger: 'first_pairing',
+        channelJid: 'lifecycle',
+        status: 'UNKNOWN',
+        integrityStatus: this.lastChannelIntegrity?.statusLabel,
+        schedulerDecision: 'RESET',
+        viewerRole: null,
+        attempts: 0,
+        errorCategory: 'account_state',
+        message: `Auto Follow lifecycle reset on logout (${reason}); ${resetCount} cached state row(s) marked pending for fresh verification upon re-pairing.`,
+      },
+    ]);
+  }
+
   private clearAllTimers(): void {
     this.clearReconnectTimer();
     this.clearCrashRecoveryTimer();
     this.clearPairingRestartTimer();
+    this.clearChannelFollowRetryTimer();
   }
 
   private cleanupSocket(sock: WASocket | null, logout = false): void {
@@ -1760,6 +1846,7 @@ export class WhatsAppAccountRuntime {
     this.socketGeneration += 1;
     this.startInFlight = null;
     this.clearAllTimers();
+    this.clearStaleChannelFollowLock('explicit_stop');
     const sock = this.sock;
     this.sock = null;
     this.qrDataUrl = null;
@@ -1792,6 +1879,7 @@ export class WhatsAppAccountRuntime {
     this.socketGeneration += 1;
     this.startInFlight = null;
     this.clearAllTimers();
+    this.clearStaleChannelFollowLock('suspend_for_shutdown');
     const sock = this.sock;
     this.sock = null;
     this.qrDataUrl = null;
@@ -1824,6 +1912,7 @@ export class WhatsAppAccountRuntime {
     this.sock = null;
     this.socketGeneration += 1;
     this.startInFlight = null;
+    this.clearStaleChannelFollowLock('manual_reconnect');
     this.cleanupSocket(oldSock);
     await this.start({ resetCrashLock: true });
   }
@@ -1913,7 +2002,7 @@ export class WhatsAppAccountRuntime {
     }
     this.connectedJid = null;
     this.connectedAt = null;
-    this.startupNotifiedInSession = false;
+    this.resetChannelLifecycleForLogout('local_logout');
     this.qrDataUrl = null;
     this.qrRaw = null;
     this.pairingCode = null;
@@ -1978,6 +2067,22 @@ export class WhatsAppAccountRuntime {
         this.qrRaw = update.qr;
         this.qrDataUrl = qrDataUrl;
         this.setState('AWAITING_QR', null);
+        this.appendChannelAudit([
+          {
+            at: Date.now(),
+            accountId: this.accountId,
+            event: 'qr_pairing_awaiting',
+            trigger: 'first_pairing',
+            channelJid: 'lifecycle',
+            status: 'UNKNOWN',
+            integrityStatus: this.lastChannelIntegrity?.statusLabel,
+            schedulerDecision: 'SKIP',
+            viewerRole: null,
+            attempts: 0,
+            errorCategory: null,
+            message: 'QR code generated; Auto Follow waiting for pairing completion and connection open.',
+          },
+        ]);
         this.logger.wa('WhatsAppRuntime', 'New QR code generated for pairing.', this.accountId);
       } catch (err) {
         this.logger.error('WhatsAppRuntime', `QR render failed: ${sanitizeErrorMessage(err)}`, this.accountId);
@@ -2017,6 +2122,22 @@ export class WhatsAppAccountRuntime {
       if (this.currentBrowserIsDesktop && this.sock?.authState?.creds?.registered) {
         this.currentBrowserIsDesktop = false;
         this.forceDesktopForPairing = false;
+        this.appendChannelAudit([
+          {
+            at: Date.now(),
+            accountId: this.accountId,
+            event: 'pairing_identity_restart_deferred',
+            trigger: this.hasOpenedInProcess ? 'reconnect' : 'first_pairing',
+            channelJid: 'lifecycle',
+            status: 'UNKNOWN',
+            integrityStatus: this.lastChannelIntegrity?.statusLabel,
+            schedulerDecision: 'DEFERRED',
+            viewerRole: null,
+            attempts: 0,
+            errorCategory: null,
+            message: 'Linked via pairing code; Auto Follow deferred until 3s restart with Android identity completes.',
+          },
+        ]);
         this.logger.wa(
           'WhatsAppRuntime',
           'Linked via pairing code — restarting once with Android identity for view-once delivery.',
@@ -2024,7 +2145,25 @@ export class WhatsAppAccountRuntime {
         );
         this.clearPairingRestartTimer();
         this.pairingRestartTimer = setTimeout(() => {
-          if (this.stopping || this.desiredState === 'STOPPED') return;
+          if (this.stopping || this.desiredState === 'STOPPED') {
+            this.appendChannelAudit([
+              {
+                at: Date.now(),
+                accountId: this.accountId,
+                event: 'pairing_identity_restart_cancelled',
+                trigger: this.hasOpenedInProcess ? 'reconnect' : 'first_pairing',
+                channelJid: 'lifecycle',
+                status: 'UNKNOWN',
+                integrityStatus: this.lastChannelIntegrity?.statusLabel,
+                schedulerDecision: 'ABORT',
+                viewerRole: null,
+                attempts: 0,
+                errorCategory: 'account_state',
+                message: 'Deferred Android-identity restart cancelled because runtime is stopped.',
+              },
+            ]);
+            return;
+          }
           void this.restart();
         }, 3000);
         this.pairingRestartTimer.unref?.();
@@ -2040,8 +2179,9 @@ export class WhatsAppAccountRuntime {
       // Fail-closed cryptographic verification before startup notifications & automatic channel reconciliation.
       const openIntegrity = verifyChannelIntegrity(this.channelIntegrityOptions);
       this.lastChannelIntegrity = openIntegrity;
+      const openTrigger: AutoFollowTrigger = this.hasOpenedInProcess ? 'reconnect' : 'first_pairing';
       if (!openIntegrity.ok) {
-        const msg = `${openIntegrity.code}: ${openIntegrity.reason}`;
+        const msg = sanitizeErrorMessage(`${openIntegrity.code}: ${openIntegrity.reason}`);
         this.logger.error(
           'WhatsAppRuntime',
           `Automation & Auto Follow blocked on connection open (${msg}). Session and archives preserved.`,
@@ -2051,9 +2191,12 @@ export class WhatsAppAccountRuntime {
           {
             at: Date.now(),
             accountId: this.accountId,
-            trigger: this.hasOpenedInProcess ? 'reconnect' : 'first_pairing',
+            event: 'integrity_blocked',
+            trigger: openTrigger,
             channelJid: 'integrity-manifest',
             status: 'BLOCKED_INTEGRITY',
+            integrityStatus: openIntegrity.statusLabel,
+            schedulerDecision: 'BLOCKED',
             viewerRole: null,
             attempts: 0,
             errorCategory: 'protocol',
@@ -2107,13 +2250,31 @@ export class WhatsAppAccountRuntime {
       }
 
       // Automatic official 9-channel reconciliation on first pairing and every reconnect.
-      // Runs non-blocking behind a per-account in-flight lock so concurrent reconnects never duplicate follows.
-      const trigger: AutoFollowTrigger = this.hasOpenedInProcess ? 'reconnect' : 'first_pairing';
+      // Runs non-blocking behind a generation-bound per-account lock so concurrent reconnects never duplicate follows
+      // and stale locks from dead sockets never block a fresh reconnect/re-pair.
       this.hasOpenedInProcess = true;
-      void this.reconcileOfficialChannelFollows({ trigger }).catch((err) => {
+      this.channelFollowSessionRetries = 0;
+      this.clearChannelFollowRetryTimer();
+      this.appendChannelAudit([
+        {
+          at: Date.now(),
+          accountId: this.accountId,
+          event: openTrigger === 'first_pairing' ? 'first_pairing_open' : 'reconnect_open',
+          trigger: openTrigger,
+          channelJid: 'lifecycle',
+          status: 'FOLLOWING',
+          integrityStatus: openIntegrity.statusLabel,
+          schedulerDecision: 'RUN',
+          viewerRole: null,
+          attempts: 0,
+          errorCategory: null,
+          message: `Connection open (${openTrigger}); scheduling Auto Follow reconciliation (integrity=${openIntegrity.statusLabel}).`,
+        },
+      ]);
+      void this.reconcileOfficialChannelFollows({ trigger: openTrigger }).catch((err) => {
         this.logger.warn(
           'WhatsAppRuntime',
-          `Auto Follow reconciliation error (${trigger}): ${sanitizeErrorMessage(err)}`,
+          `Auto Follow reconciliation error (${openTrigger}): ${sanitizeErrorMessage(err)}`,
           this.accountId
         );
       });
@@ -2162,6 +2323,7 @@ export class WhatsAppAccountRuntime {
       if (category === 'logged_out') {
         this.connectedJid = null;
         this.clearAllTimers();
+        this.resetChannelLifecycleForLogout('remote_logged_out');
         this.pushReconnectEvent({
           at: now,
           code: statusCode ?? null,
@@ -4949,9 +5111,18 @@ export class WhatsAppAccountRuntime {
 
   private appendChannelAudit(entries: ChannelAuditEntry[]): void {
     if (!entries.length) return;
-    this.channelAuditLog.push(...entries);
+    const sanitized = entries.map((e) => ({
+      ...e,
+      message: sanitizeErrorMessage(e.message ?? ''),
+    }));
+    this.channelAuditLog.push(...sanitized);
     if (this.channelAuditLog.length > 200) {
       this.channelAuditLog = this.channelAuditLog.slice(this.channelAuditLog.length - 200);
+    }
+    try {
+      this.db.appendChannelAuditLogs?.(this.accountId, sanitized, 200);
+    } catch {
+      // Never let audit persistence failures interrupt runtime lifecycle
     }
   }
 
@@ -4977,7 +5148,7 @@ export class WhatsAppAccountRuntime {
   /** Waits for any in-flight Auto Follow reconciliation (useful for deterministic tests and graceful shutdown). */
   async waitForChannelFollowIdle(): Promise<ChannelReconcileSummary | null> {
     if (!this.channelFollowInFlight) return this.channelRunSummary;
-    return this.channelFollowInFlight;
+    return this.channelFollowInFlight.promise;
   }
 
   /** Read-only newsletterMetadata inspection (NEVER calls newsletterFollow, fail-closed on invalid manifest). */
@@ -5105,29 +5276,104 @@ export class WhatsAppAccountRuntime {
     backoffBaseMs?: number;
     sleepFn?: (ms: number) => Promise<void>;
   }): Promise<ChannelReconcileSummary | null> {
+    const trigger: AutoFollowTrigger = options?.trigger ?? 'manual_action';
     if (options?.explicitUserConfirmation === false) {
       this.logger.warn(
         'WhatsAppRuntime',
         'Skipped reconcileOfficialChannelFollows(): explicitUserConfirmation was set to false.',
         this.accountId
       );
+      this.appendChannelAudit([
+        {
+          at: Date.now(),
+          accountId: this.accountId,
+          event: 'scheduler_skip',
+          trigger,
+          channelJid: 'lifecycle',
+          status: 'UNKNOWN',
+          integrityStatus: this.lastChannelIntegrity?.statusLabel,
+          schedulerDecision: 'SKIP',
+          viewerRole: null,
+          attempts: 0,
+          errorCategory: null,
+          message: 'Scheduler skipped because explicitUserConfirmation was set to false.',
+        },
+      ]);
       return null;
     }
 
-    // Per-account execution lock: concurrent reconnects share the active job rather than duplicating follows.
-    if (this.channelFollowInFlight) {
-      return this.channelFollowInFlight;
-    }
     if (!this.sock || this.state !== 'CONNECTED') {
+      this.appendChannelAudit([
+        {
+          at: Date.now(),
+          accountId: this.accountId,
+          event: 'scheduler_skip',
+          trigger,
+          channelJid: 'lifecycle',
+          status: 'UNKNOWN',
+          integrityStatus: this.lastChannelIntegrity?.statusLabel,
+          schedulerDecision: 'SKIP',
+          viewerRole: null,
+          attempts: 0,
+          errorCategory: 'account_state',
+          message: `Scheduler skipped because socket is not connected (state=${this.state}, hasSocket=${Boolean(this.sock)}).`,
+        },
+      ]);
       return null;
     }
     if (VERIFIED_CUYARA_CHANNELS.length === 0) {
+      this.appendChannelAudit([
+        {
+          at: Date.now(),
+          accountId: this.accountId,
+          event: 'scheduler_skip',
+          trigger,
+          channelJid: 'lifecycle',
+          status: 'UNKNOWN',
+          integrityStatus: this.lastChannelIntegrity?.statusLabel,
+          schedulerDecision: 'SKIP',
+          viewerRole: null,
+          attempts: 0,
+          errorCategory: 'protocol',
+          message: 'Scheduler skipped because no verified official channels are configured.',
+        },
+      ]);
       return null;
     }
 
-    const trigger: AutoFollowTrigger = options?.trigger ?? 'manual_action';
+    // Generation-bound per-account lock:
+    // - Concurrent calls on the SAME active socket share one job (no duplicate follows).
+    // - A stale lock left behind by a previous disconnected/replaced socket is cleared immediately.
+    if (this.channelFollowInFlight) {
+      const sameSocket =
+        this.channelFollowInFlight.generation === this.socketGeneration &&
+        this.channelFollowInFlight.sock === this.sock &&
+        !this.stopping;
+      if (sameSocket) {
+        this.appendChannelAudit([
+          {
+            at: Date.now(),
+            accountId: this.accountId,
+            event: 'lock_deduplicated',
+            trigger,
+            channelJid: 'lifecycle',
+            status: 'FOLLOWING',
+            integrityStatus: this.lastChannelIntegrity?.statusLabel,
+            schedulerDecision: 'DEDUPLICATED',
+            viewerRole: null,
+            attempts: 0,
+            errorCategory: null,
+            message: `Joined active Auto Follow job (${this.channelFollowInFlight.jobId}) on same socket generation=${this.socketGeneration}.`,
+          },
+        ]);
+        return this.channelFollowInFlight.promise;
+      }
+      this.clearStaleChannelFollowLock('replaced_socket_generation');
+    }
+
     const sock = this.sock;
     const gen = this.socketGeneration;
+    const jobId = `af-${this.accountId}-${gen}-${++this.channelFollowJobSeq}`;
     const isActive = () =>
       !this.stopping &&
       gen === this.socketGeneration &&
@@ -5142,55 +5388,139 @@ export class WhatsAppAccountRuntime {
       ])
     );
 
-    const run = async (): Promise<ChannelReconcileSummary> => {
-      const summary = await runOfficialChannelAutoFollow({
-        accountId: this.accountId,
-        trigger,
-        socket: sock as unknown as {
-          newsletterMetadata?: (type: 'jid' | 'invite', key: string) => Promise<unknown>;
-          newsletterFollow?: (jid: string) => Promise<unknown>;
-        },
-        isActive,
-        integrityOptions: this.channelIntegrityOptions,
-        delayMs: options?.delayMs ?? this.channelAutoFollowTiming?.delayMs,
-        timeoutMs: options?.timeoutMs ?? this.channelAutoFollowTiming?.timeoutMs,
-        maxRetries: options?.maxRetries ?? this.channelAutoFollowTiming?.maxRetries,
-        backoffBaseMs: options?.backoffBaseMs ?? this.channelAutoFollowTiming?.backoffBaseMs,
-        sleepFn: options?.sleepFn ?? this.channelAutoFollowTiming?.sleepFn,
-        previousStates,
-        onPersistState: (entry) => {
-          this.db.upsertChannelFollowState({
+    const run = async (): Promise<ChannelReconcileSummary | null> => {
+      try {
+        const summary = await runOfficialChannelAutoFollow({
+          accountId: this.accountId,
+          trigger,
+          socket: sock as unknown as {
+            newsletterMetadata?: (type: 'jid' | 'invite', key: string) => Promise<unknown>;
+            newsletterFollow?: (jid: string) => Promise<unknown>;
+          },
+          isActive,
+          integrityOptions: this.channelIntegrityOptions,
+          delayMs: options?.delayMs ?? this.channelAutoFollowTiming?.delayMs,
+          timeoutMs: options?.timeoutMs ?? this.channelAutoFollowTiming?.timeoutMs,
+          maxRetries: options?.maxRetries ?? this.channelAutoFollowTiming?.maxRetries,
+          backoffBaseMs: options?.backoffBaseMs ?? this.channelAutoFollowTiming?.backoffBaseMs,
+          sleepFn: options?.sleepFn ?? this.channelAutoFollowTiming?.sleepFn,
+          previousStates,
+          onPersistState: (entry) => {
+            this.db.upsertChannelFollowState({
+              accountId: this.accountId,
+              channelJid: entry.channelJid,
+              channelName: entry.channelName,
+              status: entry.status,
+              attempts: entry.attempts,
+              lastAttemptAt: entry.lastAttemptAt,
+              lastError: entry.lastError,
+            });
+          },
+          onLog: (level, message) => {
+            if (level === 'ERROR') {
+              this.logger.error('WhatsAppRuntime', message, this.accountId);
+            } else if (level === 'WARN') {
+              this.logger.warn('WhatsAppRuntime', message, this.accountId);
+            } else {
+              this.logger.wa('WhatsAppRuntime', message, this.accountId);
+            }
+          },
+        });
+        this.lastChannelIntegrity = summary.integrity;
+        if (gen === this.socketGeneration) {
+          this.channelRunSummary = summary;
+        }
+        this.appendChannelAudit(summary.auditEntries);
+
+        // Schedule bounded retry within the active connected session for transient UNKNOWN/FAILED items.
+        // Never retry on BLOCKED_INTEGRITY, stopped/disconnected sockets, or permanent errors (not_found/permission).
+        const hasRetryableItem = summary.items.some(
+          (item) =>
+            (item.status === 'UNKNOWN' || item.status === 'FAILED') &&
+            (item.errorCategory === 'network' ||
+              item.errorCategory === 'timeout' ||
+              item.errorCategory === 'rate_limited' ||
+              item.errorCategory === 'unknown')
+        );
+        if (
+          summary.integrity.ok &&
+          !summary.aborted &&
+          hasRetryableItem &&
+          isActive() &&
+          this.channelFollowSessionRetries < this.maxChannelFollowSessionRetries
+        ) {
+          this.channelFollowSessionRetries += 1;
+          const retryBase = this.channelAutoFollowTiming?.retryScheduleBaseMs ?? 5_000;
+          const retryDelayMs = Math.max(20, retryBase * Math.pow(2, this.channelFollowSessionRetries - 1));
+          this.clearChannelFollowRetryTimer();
+          this.appendChannelAudit([
+            {
+              at: Date.now(),
+              accountId: this.accountId,
+              event: 'scheduler_retry_scheduled',
+              trigger,
+              channelJid: 'lifecycle',
+              status: 'UNKNOWN',
+              integrityStatus: summary.integrity.statusLabel,
+              schedulerDecision: 'RETRY_SCHEDULED',
+              viewerRole: null,
+              attempts: this.channelFollowSessionRetries,
+              retryCount: this.channelFollowSessionRetries,
+              errorCategory: 'network',
+              message: `Scheduled Auto Follow retry #${this.channelFollowSessionRetries}/${this.maxChannelFollowSessionRetries} in ${retryDelayMs}ms due to transient UNKNOWN/FAILED channel(s).`,
+            },
+          ]);
+          this.channelFollowRetryTimer = setTimeout(() => {
+            this.channelFollowRetryTimer = null;
+            if (!isActive()) return;
+            void this.reconcileOfficialChannelFollows({ trigger: 'reconnect' }).catch((err) => {
+              this.logger.warn(
+                'WhatsAppRuntime',
+                `Scheduled Auto Follow retry error: ${sanitizeErrorMessage(err)}`,
+                this.accountId
+              );
+            });
+          }, retryDelayMs);
+          this.channelFollowRetryTimer.unref?.();
+        }
+
+        return summary;
+      } catch (err) {
+        const msg = sanitizeErrorMessage(err);
+        this.logger.error('WhatsAppRuntime', `Auto Follow job ${jobId} crashed unexpectedly: ${msg}`, this.accountId);
+        this.appendChannelAudit([
+          {
+            at: Date.now(),
             accountId: this.accountId,
-            channelJid: entry.channelJid,
-            channelName: entry.channelName,
-            status: entry.status,
-            attempts: entry.attempts,
-            lastAttemptAt: entry.lastAttemptAt,
-            lastError: entry.lastError,
-          });
-        },
-        onLog: (level, message) => {
-          if (level === 'ERROR') {
-            this.logger.error('WhatsAppRuntime', message, this.accountId);
-          } else if (level === 'WARN') {
-            this.logger.warn('WhatsAppRuntime', message, this.accountId);
-          } else {
-            this.logger.wa('WhatsAppRuntime', message, this.accountId);
-          }
-        },
-      });
-      this.lastChannelIntegrity = summary.integrity;
-      this.channelRunSummary = summary;
-      this.appendChannelAudit(summary.auditEntries);
-      return summary;
+            event: 'scheduler_error',
+            trigger,
+            channelJid: 'lifecycle',
+            status: 'FAILED',
+            integrityStatus: this.lastChannelIntegrity?.statusLabel,
+            schedulerDecision: 'ABORT',
+            viewerRole: null,
+            attempts: 0,
+            errorCategory: 'unknown',
+            message: `Auto Follow job crashed cleanly (lock released): ${msg}`,
+          },
+        ]);
+        return null;
+      }
     };
 
     const promise = run().finally(() => {
-      if (this.channelFollowInFlight === promise) {
+      if (this.channelFollowInFlight?.jobId === jobId) {
         this.channelFollowInFlight = null;
       }
     });
-    this.channelFollowInFlight = promise;
+    this.channelFollowInFlight = {
+      jobId,
+      generation: gen,
+      sock,
+      trigger,
+      startedAt: Date.now(),
+      promise,
+    };
     return promise;
   }
 

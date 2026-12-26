@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>WaAgentOfflineSigner</AssemblyName>
+    <RootNamespace>WaAgentOfflineSigner</RootNamespace>
+    <Product>WA AGENT — Offline Security Signer</Product>
+    <Company>@ITSME.CUYA - SURYA ALFARIZKY</Company>
+    <Version>1.0.0</Version>
+    <FileVersion>1.0.0.0</FileVersion>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Official mature Ed25519 / RFC 8410 SPKI / PKCS#8 cryptography library (MIT License) -->
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.1" />
+    <!-- Official Windows DPAPI CurrentUser protection for offline private key storage (MIT License) -->
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+  </ItemGroup>
+
+</Project>

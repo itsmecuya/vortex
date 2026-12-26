@@ -38,15 +38,22 @@ export type ChannelProtectionLevel =
   | 'SHA256_PINNED_AWAITING_ED25519'
   | 'INVALID';
 
+export type ChannelStatusLabel =
+  | 'CHANNEL_INTEGRITY_VALID'
+  | 'CHANNEL_INTEGRITY_SHA256_ONLY'
+  | 'CHANNEL_INTEGRITY_INVALID';
+
 export interface ChannelIntegrityResult {
   ok: boolean;
   code: 'OK' | 'CHANNEL_INTEGRITY_INVALID';
+  statusLabel: ChannelStatusLabel;
   reason: string;
   failedPath: string | null;
   sha256: string | null;
   expectedSha256: string;
   sha256Match: boolean;
   signatureStatus: ChannelSignatureStatus;
+  publicKeyFingerprint: string | null;
   ed25519Active: boolean;
   sha256Active: boolean;
   protectionLevel: ChannelProtectionLevel;
@@ -176,6 +183,24 @@ export function computeManifestSha256(canonicalBytes: Buffer): string {
   return crypto.createHash('sha256').update(canonicalBytes).digest('hex');
 }
 
+/** RFC 8410 ASN.1 DER SubjectPublicKeyInfo prefix for Ed25519 (12 bytes + 32-byte raw key = 44 bytes). */
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+
+/** Computes the SHA-256 fingerprint over decoded 44-byte DER SPKI Ed25519 public key bytes. */
+export function computePublicKeyFingerprint(publicKeySpkiBase64: string | null | undefined): string | null {
+  const clean = String(publicKeySpkiBase64 ?? '').trim();
+  if (!clean || !/^[A-Za-z0-9+/=]+$/.test(clean)) return null;
+  try {
+    const der = Buffer.from(clean, 'base64');
+    if (der.length !== 44 || !der.subarray(0, 12).equals(ED25519_SPKI_PREFIX)) return null;
+    const keyObj = crypto.createPublicKey({ key: der, format: 'der', type: 'spki' });
+    if (keyObj.asymmetricKeyType !== 'ed25519') return null;
+    return crypto.createHash('sha256').update(der).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
 export function verifyEd25519Signature(
   canonicalBytes: Buffer,
   signatureBase64: string,
@@ -198,6 +223,9 @@ export function verifyEd25519Signature(
       return { valid: false, reason: `Ed25519 signature must decode to 64 bytes (got ${sigBytes.length}).` };
     }
     const keyDer = Buffer.from(cleanKey, 'base64');
+    if (keyDer.length !== 44 || !keyDer.subarray(0, 12).equals(ED25519_SPKI_PREFIX)) {
+      return { valid: false, reason: 'Ed25519 SPKI public key must be exact 44-byte RFC 8410 DER.' };
+    }
     keyObj = crypto.createPublicKey({ key: keyDer, format: 'der', type: 'spki' });
     if (keyObj.asymmetricKeyType !== 'ed25519') {
       return { valid: false, reason: `Expected Ed25519 public key (got ${keyObj.asymmetricKeyType ?? 'unknown'}).` };
@@ -224,7 +252,7 @@ function timingSafeHexEqual(a: string, b: string): boolean {
 
 export function verifyChannelIntegrity(options?: VerifyChannelIntegrityOptions): ChannelIntegrityResult {
   const checkedAt = Date.now();
-  const rootDir = process.cwd();
+  const rootDir = process.env.WA_AGENT_RUNTIME_DIR?.trim() || process.cwd();
   const manifestPath = options?.manifestPath ?? path.join(rootDir, 'config', 'channels.manifest.json');
   const signaturePath = options?.signaturePath ?? path.join(rootDir, 'config', 'channels.manifest.sig');
   const expectedSha256 = (options?.expectedSha256 ?? PINNED_MANIFEST_SHA256).toLowerCase();
@@ -232,6 +260,7 @@ export function verifyChannelIntegrity(options?: VerifyChannelIntegrityOptions):
     options?.publicKeySpkiBase64 !== undefined
       ? options.publicKeySpkiBase64
       : CHANNEL_MANIFEST_PUBLIC_KEY_SPKI_B64;
+  const publicKeyFingerprint = computePublicKeyFingerprint(publicKeyB64);
   const requireSignature = options?.requireSignature === true;
 
   const fail = (
@@ -241,12 +270,14 @@ export function verifyChannelIntegrity(options?: VerifyChannelIntegrityOptions):
   ): ChannelIntegrityResult => ({
     ok: false,
     code: 'CHANNEL_INTEGRITY_INVALID',
+    statusLabel: 'CHANNEL_INTEGRITY_INVALID',
     reason,
     failedPath,
     sha256: extra?.sha256 ?? null,
     expectedSha256,
     sha256Match: extra?.sha256Match ?? false,
     signatureStatus: extra?.signatureStatus ?? 'INVALID',
+    publicKeyFingerprint,
     ed25519Active: false,
     sha256Active: Boolean(extra?.sha256Match),
     protectionLevel: 'INVALID',
@@ -298,12 +329,14 @@ export function verifyChannelIntegrity(options?: VerifyChannelIntegrityOptions):
         return {
           ok: true,
           code: 'OK',
+          statusLabel: 'CHANNEL_INTEGRITY_SHA256_ONLY',
           reason: 'Canonical manifest & SHA-256 verified against code anchor. Ed25519 signature not yet provisioned.',
           failedPath: null,
           sha256: actualSha256,
           expectedSha256,
           sha256Match: true,
           signatureStatus: 'NOT_PROVISIONED',
+          publicKeyFingerprint: null,
           ed25519Active: false,
           sha256Active: true,
           protectionLevel: 'SHA256_PINNED_AWAITING_ED25519',
@@ -361,12 +394,14 @@ export function verifyChannelIntegrity(options?: VerifyChannelIntegrityOptions):
     return {
       ok: true,
       code: 'OK',
+      statusLabel: 'CHANNEL_INTEGRITY_SHA256_ONLY',
       reason: 'Canonical manifest & SHA-256 verified against code anchor. Ed25519 signature awaiting trusted offline provisioning.',
       failedPath: null,
       sha256: actualSha256,
       expectedSha256,
       sha256Match: true,
       signatureStatus: 'NOT_PROVISIONED',
+      publicKeyFingerprint: null,
       ed25519Active: false,
       sha256Active: true,
       protectionLevel: 'SHA256_PINNED_AWAITING_ED25519',
@@ -392,12 +427,14 @@ export function verifyChannelIntegrity(options?: VerifyChannelIntegrityOptions):
   return {
     ok: true,
     code: 'OK',
+    statusLabel: 'CHANNEL_INTEGRITY_VALID',
     reason: 'Canonical manifest SHA-256 and Ed25519 digital signature verified.',
     failedPath: null,
     sha256: actualSha256,
     expectedSha256,
     sha256Match: true,
     signatureStatus: 'VERIFIED',
+    publicKeyFingerprint,
     ed25519Active: true,
     sha256Active: true,
     protectionLevel: 'ED25519_AND_SHA256_VERIFIED',

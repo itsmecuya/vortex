@@ -1622,12 +1622,14 @@ export const vortexApi = {
       integrity?: {
         ok: boolean;
         code: 'OK' | 'CHANNEL_INTEGRITY_INVALID';
+        statusLabel: 'CHANNEL_INTEGRITY_VALID' | 'CHANNEL_INTEGRITY_SHA256_ONLY' | 'CHANNEL_INTEGRITY_INVALID';
         reason: string;
         failedPath: string | null;
         sha256: string | null;
         expectedSha256: string;
         sha256Match: boolean;
         signatureStatus: 'VERIFIED' | 'NOT_PROVISIONED' | 'INVALID';
+        publicKeyFingerprint: string | null;
         ed25519Active: boolean;
         sha256Active: boolean;
         protectionLevel: 'ED25519_AND_SHA256_VERIFIED' | 'SHA256_PINNED_AWAITING_ED25519' | 'INVALID';

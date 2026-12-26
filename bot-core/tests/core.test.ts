@@ -267,6 +267,9 @@ test('APK validator flags leaked secrets and accepts valid structure', async () 
     validZip.file('classes.dex', 'dex');
     validZip.file('lib/arm64-v8a/libjavet.so', 'so');
     validZip.file('assets/bot-runtime/entry.mjs', 'console.log("ok")');
+    validZip.file('assets/bot-runtime/config/channels.manifest.json', fs.readFileSync(path.resolve(process.cwd(), 'config/channels.manifest.json'), 'utf8'));
+    validZip.file('assets/bot-runtime/config/channels.manifest.sha256', fs.readFileSync(path.resolve(process.cwd(), 'config/channels.manifest.sha256'), 'utf8'));
+    validZip.file('assets/bot-runtime/config/channels.manifest.sig', fs.readFileSync(path.resolve(process.cwd(), 'config/channels.manifest.sig'), 'utf8'));
     const validPath = path.join(dir, 'valid.apk');
     fs.writeFileSync(validPath, await validZip.generateAsync({ type: 'nodebuffer' }));
     const okRes = await validateApkFile(validPath);

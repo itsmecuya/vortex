@@ -513,6 +513,33 @@ export class VortexDatabase {
             ON ai_audit_logs(account_id, created_at DESC);
         `,
       },
+      {
+        version: 11,
+        sql: `
+          CREATE TABLE IF NOT EXISTS channel_audit_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id TEXT NOT NULL,
+            at INTEGER NOT NULL,
+            event TEXT,
+            trigger TEXT NOT NULL,
+            channel_jid TEXT NOT NULL,
+            status TEXT NOT NULL,
+            integrity_status TEXT,
+            scheduler_decision TEXT,
+            viewer_role TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            retry_count INTEGER,
+            timeout_ms INTEGER,
+            duration_ms INTEGER,
+            error_category TEXT,
+            message TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_channel_audit_account_time
+            ON channel_audit_logs(account_id, at DESC, id DESC);
+        `,
+      },
     ];
 
     const recordStmt = this.db.prepare(
@@ -3610,6 +3637,139 @@ export class VortexDatabase {
         input.lastAttemptAt,
         input.lastError
       );
+  }
+
+  /**
+   * Non-destructively marks cached channel follow states as 'pending' when an account
+   * logs out or unlinks so re-pairing never assumes the new session is already subscribed.
+   * Preserves all rows, attempt counts, and channel names (zero deletes).
+   */
+  resetChannelFollowStatesForRepairing(accountId: string, reason = 'Session logged out; awaiting fresh verification after re-pairing.'): number {
+    const info = this.db
+      .prepare(
+        `UPDATE channel_follow_states
+         SET status = 'pending',
+             last_error = ?
+         WHERE account_id = ? AND status != 'pending'`
+      )
+      .run(reason.slice(0, 500), accountId);
+    return Number(info.changes);
+  }
+
+  appendChannelAuditLogs(
+    accountId: string,
+    entries: Array<{
+      at: number;
+      event?: string;
+      trigger: string;
+      channelJid: string;
+      status: string;
+      integrityStatus?: string;
+      schedulerDecision?: string;
+      viewerRole: string | null;
+      attempts: number;
+      retryCount?: number;
+      timeoutMs?: number;
+      durationMs?: number;
+      errorCategory: string | null;
+      message: string;
+    }>,
+    maxPerAccount = 200
+  ): void {
+    if (!entries.length) return;
+    if (!this.getAccount(accountId)) return;
+    const stmt = this.db.prepare(
+      `INSERT INTO channel_audit_logs (
+        account_id, at, event, trigger, channel_jid, status, integrity_status,
+        scheduler_decision, viewer_role, attempts, retry_count, timeout_ms,
+        duration_ms, error_category, message
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    this.db.exec('BEGIN');
+    try {
+      for (const e of entries) {
+        stmt.run(
+          accountId,
+          e.at,
+          e.event ?? null,
+          e.trigger,
+          e.channelJid,
+          e.status,
+          e.integrityStatus ?? null,
+          e.schedulerDecision ?? null,
+          e.viewerRole ?? null,
+          e.attempts ?? 0,
+          e.retryCount ?? null,
+          e.timeoutMs ?? null,
+          e.durationMs ?? null,
+          e.errorCategory ?? null,
+          (e.message ?? '').slice(0, 500)
+        );
+      }
+      this.db
+        .prepare(
+          `DELETE FROM channel_audit_logs
+           WHERE account_id = ?
+             AND id NOT IN (
+               SELECT id FROM channel_audit_logs
+               WHERE account_id = ?
+               ORDER BY id DESC
+               LIMIT ?
+             )`
+        )
+        .run(accountId, accountId, Math.max(20, Math.floor(maxPerAccount)));
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  listChannelAuditLogs(accountId: string, limit = 200): Array<{
+    at: number;
+    accountId: string;
+    event?: string;
+    trigger: string;
+    channelJid: string;
+    status: string;
+    integrityStatus?: string;
+    schedulerDecision?: string;
+    viewerRole: string | null;
+    attempts: number;
+    retryCount?: number;
+    timeoutMs?: number;
+    durationMs?: number;
+    errorCategory: string | null;
+    message: string;
+  }> {
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM (
+           SELECT * FROM channel_audit_logs
+           WHERE account_id = ?
+           ORDER BY id DESC
+           LIMIT ?
+         ) ORDER BY id ASC`
+      )
+      .all(accountId, safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      at: Number(r.at),
+      accountId: String(r.account_id),
+      ...(r.event ? { event: String(r.event) } : {}),
+      trigger: String(r.trigger),
+      channelJid: String(r.channel_jid),
+      status: String(r.status),
+      ...(r.integrity_status ? { integrityStatus: String(r.integrity_status) } : {}),
+      ...(r.scheduler_decision ? { schedulerDecision: String(r.scheduler_decision) } : {}),
+      viewerRole: r.viewer_role ? String(r.viewer_role) : null,
+      attempts: Number(r.attempts ?? 0),
+      ...(r.retry_count !== null && r.retry_count !== undefined ? { retryCount: Number(r.retry_count) } : {}),
+      ...(r.timeout_ms !== null && r.timeout_ms !== undefined ? { timeoutMs: Number(r.timeout_ms) } : {}),
+      ...(r.duration_ms !== null && r.duration_ms !== undefined ? { durationMs: Number(r.duration_ms) } : {}),
+      errorCategory: r.error_category ? String(r.error_category) : null,
+      message: String(r.message ?? ''),
+    }));
   }
 
   // --- Story Publish History ---
