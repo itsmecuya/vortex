@@ -13,6 +13,11 @@
  */
 import { sanitizeErrorMessage } from './logger.ts';
 import {
+  executeReadOnlyWMexMetadataQuery,
+  isBaileysBinaryMexJsonError,
+  type WMexSocketLike,
+} from './mexProtocol.ts';
+import {
   verifyChannelIntegrity,
   type ChannelIntegrityResult,
   type ChannelStatusLabel,
@@ -43,6 +48,8 @@ export type AutoFollowTrigger = 'first_pairing' | 'reconnect' | 'manual_action';
 export interface BaileysNewsletterSocketLike {
   newsletterMetadata?: (type: 'jid' | 'invite', key: string) => Promise<unknown>;
   newsletterFollow?: (jid: string) => Promise<unknown>;
+  query?: WMexSocketLike['query'];
+  generateMessageTag?: WMexSocketLike['generateMessageTag'];
 }
 
 export type SchedulerDecision =
@@ -336,6 +343,7 @@ export function extractSubscriptionStateFromMetadata(raw: unknown): {
   subscription: 'SUBSCRIBED' | 'UNSUBSCRIBED' | 'UNKNOWN';
   viewerRole: string | null;
   channelName: string | null;
+  channelState?: string | null;
   error: string | null;
   errorCategory: NewsletterErrorCategory | null;
 } {
@@ -345,6 +353,7 @@ export function extractSubscriptionStateFromMetadata(raw: unknown): {
       subscription: 'UNKNOWN',
       viewerRole: null,
       channelName: null,
+      channelState: null,
       error: parsed.error,
       errorCategory: parsed.category,
     };
@@ -354,6 +363,7 @@ export function extractSubscriptionStateFromMetadata(raw: unknown): {
       subscription: 'UNKNOWN',
       viewerRole: null,
       channelName: null,
+      channelState: null,
       error: 'Metadata response was empty; subscription status is UNKNOWN.',
       errorCategory: 'protocol',
     };
@@ -363,11 +373,26 @@ export function extractSubscriptionStateFromMetadata(raw: unknown): {
   let payload: Record<string, unknown> = parsed.data;
   if (
     !('viewer_metadata' in payload) &&
+    !('state' in payload) &&
     payload.result &&
     typeof payload.result === 'object' &&
     !Array.isArray(payload.result)
   ) {
     payload = payload.result as Record<string, unknown>;
+  }
+
+  const rawState = (payload.state as { type?: unknown } | null | undefined)?.type;
+  const channelState = typeof rawState === 'string' && rawState.trim() ? rawState.trim().toUpperCase() : null;
+
+  if (channelState === 'NON_EXISTING' && (payload.thread_metadata === null || payload.thread_metadata === undefined)) {
+    return {
+      subscription: 'UNKNOWN',
+      viewerRole: null,
+      channelName: null,
+      channelState: 'NON_EXISTING',
+      error: 'Channel state is NON_EXISTING on WhatsApp servers (confirmed via Argo w:mex).',
+      errorCategory: 'not_found',
+    };
   }
 
   const threadMeta = payload.thread_metadata as { name?: { text?: unknown } | string | null } | undefined;
@@ -387,6 +412,7 @@ export function extractSubscriptionStateFromMetadata(raw: unknown): {
       subscription: 'SUBSCRIBED',
       viewerRole: rawRole,
       channelName: fetchedName || null,
+      channelState,
       error: null,
       errorCategory: null,
     };
@@ -396,6 +422,7 @@ export function extractSubscriptionStateFromMetadata(raw: unknown): {
       subscription: 'UNSUBSCRIBED',
       viewerRole: rawRole,
       channelName: fetchedName || null,
+      channelState,
       error: null,
       errorCategory: null,
     };
@@ -405,6 +432,7 @@ export function extractSubscriptionStateFromMetadata(raw: unknown): {
     subscription: 'UNKNOWN',
     viewerRole: rawRole || null,
     channelName: fetchedName || null,
+    channelState,
     error: rawRole
       ? `Unrecognized viewer_metadata.role "${rawRole}"; refusing to assume unfollowed.`
       : 'viewer_metadata.role missing from response; subscription status is UNKNOWN.',
@@ -621,11 +649,88 @@ export async function runOfficialChannelAutoFollow(
         }
         break;
       } catch (err) {
+        // Baileys 7.3.1 executeWMexQuery crashes when WhatsApp returns `<result format="argo">`.
+        // Fall back to our strictly read-only Argo decoder via socket.query without ever guessing roles.
+        if (isBaileysBinaryMexJsonError(err) && typeof opts.socket.query === 'function') {
+          try {
+            const fullDecoded = await executeReadOnlyWMexMetadataQuery(opts.socket, jid, {
+              variant: 'full',
+              timeoutMs,
+            });
+            if (fullDecoded.ok) {
+              metaState = extractSubscriptionStateFromMetadata(fullDecoded.data);
+              if (metaState.channelName) channelName = metaState.channelName;
+              break;
+            }
+            if (fullDecoded.format === 'argo_error' && fullDecoded.statusCode === 405) {
+              // Confirm existence/name via strictly read-only no_viewer probe; keep subscription UNKNOWN.
+              let detectedName: string | null = null;
+              let detectedState: string | null = null;
+              let noViewerNotFound = false;
+              try {
+                const infoDecoded = await executeReadOnlyWMexMetadataQuery(opts.socket, jid, {
+                  variant: 'no_viewer',
+                  timeoutMs,
+                });
+                if (infoDecoded.ok) {
+                  const infoState = extractSubscriptionStateFromMetadata(infoDecoded.data);
+                  detectedName = infoState.channelName;
+                  detectedState = infoState.channelState ?? null;
+                  if (detectedName) channelName = detectedName;
+                  noViewerNotFound = infoState.errorCategory === 'not_found';
+                }
+              } catch {
+                // Keep permission error below if secondary read-only probe fails
+              }
+              if (noViewerNotFound) {
+                metaState = {
+                  subscription: 'UNKNOWN',
+                  viewerRole: null,
+                  channelName: null,
+                  channelState: 'NON_EXISTING',
+                  error: 'Channel state is NON_EXISTING on WhatsApp servers (confirmed via Argo w:mex).',
+                  errorCategory: 'not_found',
+                };
+              } else {
+                metaState = {
+                  subscription: 'UNKNOWN',
+                  viewerRole: null,
+                  channelName: detectedName,
+                  channelState: detectedState,
+                  error: `WhatsApp w:mex rejected fetch_viewer_metadata (405 Not Allowed)${detectedState ? `, channel state=${detectedState}` : ''}; viewer_metadata unavailable, refusing blind follow.`,
+                  errorCategory: 'permission',
+                };
+              }
+              break;
+            }
+            metaState = {
+              subscription: 'UNKNOWN',
+              viewerRole: null,
+              channelName: null,
+              channelState: null,
+              error: fullDecoded.error,
+              errorCategory: fullDecoded.category,
+            };
+            break;
+          } catch (fallbackErr) {
+            const fbClassified = classifyNewsletterError(fallbackErr);
+            metaState = {
+              subscription: 'UNKNOWN',
+              viewerRole: null,
+              channelName: null,
+              channelState: null,
+              error: fbClassified.message,
+              errorCategory: fbClassified.category,
+            };
+            break;
+          }
+        }
         const classified = classifyNewsletterError(err);
         metaState = {
           subscription: 'UNKNOWN',
           viewerRole: null,
           channelName: null,
+          channelState: null,
           error: classified.message,
           errorCategory: classified.category,
         };

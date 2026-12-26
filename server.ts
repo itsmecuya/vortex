@@ -3986,7 +3986,20 @@ export async function createApp(options?: {
         res.status(404).json({ error: 'Account not found.' });
         return;
       }
-      const metadata = await rt.inspectOfficialChannelsMetadata();
+      const includeRawDiagnostic =
+        req.query?.diagnostic === '1' ||
+        req.query?.diagnostic === 'true' ||
+        Boolean((req.body as { includeRawDiagnostic?: unknown } | undefined)?.includeRawDiagnostic);
+      const rawVariant = String(
+        req.query?.variant ?? (req.body as { variant?: unknown } | undefined)?.variant ?? 'full'
+      );
+      const variant =
+        rawVariant === 'minimal' || rawVariant === 'no_full_image' || rawVariant === 'no_viewer'
+          ? rawVariant
+          : 'full';
+      const metadata = await rt.inspectOfficialChannelsMetadata(
+        includeRawDiagnostic ? { includeRawDiagnostic: true, variant } : undefined
+      );
       const statusSnap = rt.getOfficialChannelStatusSnapshot();
       res.json({
         accountId,

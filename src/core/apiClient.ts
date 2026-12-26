@@ -1695,8 +1695,9 @@ export const vortexApi = {
       metadata: Array<{
         jid: string;
         channelName: string;
+        channelState?: string | null;
         viewerRole: string | null;
-        status: 'subscribed' | 'not_subscribed' | 'unknown' | 'error';
+        status: 'subscribed' | 'not_subscribed' | 'not_found' | 'unknown' | 'error';
         error: string | null;
       }>;
       states: Array<{

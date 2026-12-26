@@ -69,6 +69,13 @@ import {
 } from './automationEngine.ts';
 import { VERIFIED_CUYARA_CHANNELS } from './channelsConfig.ts';
 import {
+  executeReadOnlyWMexMetadataQuery,
+  isBaileysBinaryMexJsonError,
+  type WMexMetadataVariant,
+  type WMexRawDiagnostic,
+  type WMexSocketLike,
+} from './mexProtocol.ts';
+import {
   extractSubscriptionStateFromMetadata,
   runOfficialChannelAutoFollow,
   type AutoFollowTrigger,
@@ -5152,13 +5159,18 @@ export class WhatsAppAccountRuntime {
   }
 
   /** Read-only newsletterMetadata inspection (NEVER calls newsletterFollow, fail-closed on invalid manifest). */
-  async inspectOfficialChannelsMetadata(): Promise<
+  async inspectOfficialChannelsMetadata(options?: {
+    includeRawDiagnostic?: boolean;
+    variant?: WMexMetadataVariant;
+  }): Promise<
     Array<{
       jid: string;
       channelName: string;
+      channelState?: string | null;
       viewerRole: string | null;
-      status: 'subscribed' | 'not_subscribed' | 'unknown' | 'error';
+      status: 'subscribed' | 'not_subscribed' | 'not_found' | 'unknown' | 'error';
       error: string | null;
+      mexDiagnostic?: WMexRawDiagnostic;
     }>
   > {
     const integrity = verifyChannelIntegrity(this.channelIntegrityOptions);
@@ -5182,25 +5194,108 @@ export class WhatsAppAccountRuntime {
     );
     const sockAny = sock as unknown as {
       newsletterMetadata?: (type: 'jid' | 'invite', key: string) => Promise<unknown>;
-    };
+    } & WMexSocketLike;
 
     const results: Array<{
       jid: string;
       channelName: string;
+      channelState?: string | null;
       viewerRole: string | null;
-      status: 'subscribed' | 'not_subscribed' | 'unknown' | 'error';
+      status: 'subscribed' | 'not_subscribed' | 'not_found' | 'unknown' | 'error';
       error: string | null;
+      mexDiagnostic?: WMexRawDiagnostic;
     }> = [];
+
+    const wantRaw = Boolean(options?.includeRawDiagnostic);
+    const variant: WMexMetadataVariant = options?.variant ?? 'full';
+
+    const runReadOnlyArgoCheck = async (
+      jid: string,
+      initialName: string,
+      probeVariant: WMexMetadataVariant
+    ) => {
+      let channelName = initialName;
+      const decoded = await executeReadOnlyWMexMetadataQuery(sockAny, jid, { variant: probeVariant });
+      if (decoded.ok) {
+        const parsed = extractSubscriptionStateFromMetadata(decoded.data);
+        if (parsed.channelName) channelName = parsed.channelName;
+        const status =
+          parsed.errorCategory === 'not_found'
+            ? 'not_found'
+            : parsed.subscription === 'SUBSCRIBED'
+              ? 'subscribed'
+              : parsed.subscription === 'UNSUBSCRIBED'
+                ? 'not_subscribed'
+                : 'unknown';
+        return {
+          jid,
+          channelName,
+          channelState: parsed.channelState ?? null,
+          viewerRole: parsed.viewerRole,
+          status,
+          error: parsed.error,
+          ...(wantRaw ? { mexDiagnostic: decoded.diagnostic } : {}),
+        } as const;
+      }
+
+      if (!wantRaw && decoded.format === 'argo_error' && decoded.statusCode === 405) {
+        // Confirm existence/name via strictly read-only no_viewer query; keep subscription UNKNOWN.
+        const infoDecoded = await executeReadOnlyWMexMetadataQuery(sockAny, jid, { variant: 'no_viewer' });
+        if (infoDecoded.ok) {
+          const infoParsed = extractSubscriptionStateFromMetadata(infoDecoded.data);
+          if (infoParsed.channelName) channelName = infoParsed.channelName;
+          return {
+            jid,
+            channelName,
+            channelState: infoParsed.channelState ?? null,
+            viewerRole: null,
+            status: infoParsed.errorCategory === 'not_found' ? 'not_found' : 'unknown',
+            error:
+              infoParsed.errorCategory === 'not_found'
+                ? infoParsed.error
+                : `WhatsApp w:mex rejected fetch_viewer_metadata (405 Not Allowed)${infoParsed.channelState ? `, channel state=${infoParsed.channelState}` : ''}; viewer_metadata unavailable, refusing blind follow.`,
+          } as const;
+        }
+      }
+
+      return {
+        jid,
+        channelName,
+        channelState: null,
+        viewerRole: null,
+        status: decoded.category === 'not_found' ? 'not_found' : 'error',
+        error: decoded.error,
+        ...(wantRaw ? { mexDiagnostic: decoded.diagnostic } : {}),
+      } as const;
+    };
 
     for (let i = 0; i < integrity.channels.length; i += 1) {
       if (!isActive()) break;
       const jid = integrity.channels[i];
       const prev = existing.get(jid);
       let channelName = prev?.channelName || `WA AGENT Official Channel #${i + 1}`;
+
+      if (wantRaw && typeof sockAny.query === 'function') {
+        try {
+          results.push(await runReadOnlyArgoCheck(jid, channelName, variant));
+        } catch (err) {
+          results.push({
+            jid,
+            channelName,
+            channelState: null,
+            viewerRole: null,
+            status: 'error',
+            error: sanitizeErrorMessage(err),
+          });
+        }
+        continue;
+      }
+
       if (typeof sockAny.newsletterMetadata !== 'function') {
         results.push({
           jid,
           channelName,
+          channelState: null,
           viewerRole: null,
           status: 'unknown',
           error: 'newsletterMetadata API unavailable in current Baileys socket.',
@@ -5214,19 +5309,39 @@ export class WhatsAppAccountRuntime {
         results.push({
           jid,
           channelName,
+          channelState: parsed.channelState ?? null,
           viewerRole: parsed.viewerRole,
           status:
-            parsed.subscription === 'SUBSCRIBED'
-              ? 'subscribed'
-              : parsed.subscription === 'UNSUBSCRIBED'
-                ? 'not_subscribed'
-                : 'unknown',
+            parsed.errorCategory === 'not_found'
+              ? 'not_found'
+              : parsed.subscription === 'SUBSCRIBED'
+                ? 'subscribed'
+                : parsed.subscription === 'UNSUBSCRIBED'
+                  ? 'not_subscribed'
+                  : 'unknown',
           error: parsed.error,
         });
       } catch (err) {
+        if (isBaileysBinaryMexJsonError(err) && typeof sockAny.query === 'function') {
+          try {
+            results.push(await runReadOnlyArgoCheck(jid, channelName, 'full'));
+            continue;
+          } catch (fallbackErr) {
+            results.push({
+              jid,
+              channelName,
+              channelState: null,
+              viewerRole: null,
+              status: 'error',
+              error: sanitizeErrorMessage(fallbackErr),
+            });
+            continue;
+          }
+        }
         results.push({
           jid,
           channelName,
+          channelState: null,
           viewerRole: null,
           status: 'error',
           error: sanitizeErrorMessage(err),
