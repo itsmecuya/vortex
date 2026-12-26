@@ -49,6 +49,33 @@ jobs:
       - name: Install dependencies (Bun locked)
         run: bun install --frozen-lockfile
 
+      - name: Install verified Linux FFmpeg, FFprobe & ImageMagick for CI tests
+        env:
+          FFMPEG_LINUX_URL: "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-25-12-42/ffmpeg-n8.1.4-49-gaa9f7a5289-linux64-gpl-8.1.tar.xz"
+          FFMPEG_LINUX_SHA256: "9bc5ced59b0e478138c204d305d855a154219a205baccbcb9a9d240aa20c984c"
+        run: |
+          set -euo pipefail
+          TMP_MEDIA="${RUNNER_TEMP}/ci-media"
+          BIN_DIR="${RUNNER_TEMP}/ci-ffmpeg/bin"
+          rm -rf "${TMP_MEDIA}" "${BIN_DIR}"
+          mkdir -p "${TMP_MEDIA}" "${BIN_DIR}"
+          curl -fsSL "${FFMPEG_LINUX_URL}" -o "${TMP_MEDIA}/ffmpeg-linux64.tar.xz"
+          echo "${FFMPEG_LINUX_SHA256}  ${TMP_MEDIA}/ffmpeg-linux64.tar.xz" | sha256sum -c -
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends imagemagick xz-utils
+          tar -xJf "${TMP_MEDIA}/ffmpeg-linux64.tar.xz" -C "${BIN_DIR}" --strip-components=2 --wildcards '*/bin/ffmpeg' '*/bin/ffprobe'
+          chmod 0755 "${BIN_DIR}/ffmpeg" "${BIN_DIR}/ffprobe"
+          echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+          rm -rf "${TMP_MEDIA}"
+
+      - name: Verify CI media test binaries
+        run: |
+          set -euo pipefail
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
+          convert -version | head -n 1
+          python3 --version
+
       - name: Run TypeScript type check
         run: npm run lint
 
